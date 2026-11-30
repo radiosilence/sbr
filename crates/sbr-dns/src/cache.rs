@@ -364,7 +364,7 @@ mod tests {
                 m.add_answer(Record::from_rdata(
                     n.clone(),
                     60,
-                    RData::TXT(TXT::new(vec!["x".repeat(200)])),
+                    RData::TXT(TXT::try_new(std::iter::once("x".repeat(200).into_bytes())).unwrap()),
                 ));
             }
             Arc::new(m)
