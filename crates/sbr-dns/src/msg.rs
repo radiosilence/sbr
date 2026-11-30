@@ -286,7 +286,9 @@ pub fn predefined_record(rec: &DnsRecord, question: &Query) -> io::Result<Record
                 RecordData::Ns(c) => RData::NS(NS(n(c)?)),
                 RecordData::Ptr(c) => RData::PTR(PTR(n(c)?)),
                 RecordData::Mx(p, x) => RData::MX(MX::new(*p, n(x)?)),
-                RecordData::Txt(t) => RData::TXT(TXT::new(t.clone())),
+                RecordData::Txt(t) => {
+                    RData::TXT(TXT::try_new(t.iter().map(|s| s.as_bytes().to_vec())).map_err(io::Error::other)?)
+                }
             };
             let mut r = Record::from_rdata(owner, *ttl, data);
             r.dns_class = DNSClass::IN;
