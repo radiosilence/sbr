@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.1
+
+### Added
+
+- **The command line installs with Homebrew.** `brew install radiosilence/tap/sbr` installs the `sbr` binary on macOS (Apple silicon) and on Linux (x86_64 and arm64, glibc 2.35 or later); each release also carries the binaries as tarballs. The formula sits beside the Mac app's cask, which installs with `--cask`.
+
+### Changed
+
+- **The site's accent is red.** sbr's site uses an intense red where it took the koan app's mint.
+- **The site describes sbr as it is now.** It links the public TestFlight beta for iPhone, iPad and Apple TV and gives the Homebrew cask for the Mac; covers SSH, sing-mux, ECH from DNS HTTPS records, `fragment_split`, retries on the next `urltest` member, the GPUI app and the menu bar; and drops what the GPUI app no longer has (QR scanning, Shortcuts actions, the bulk-download check). The privacy policy now says profiles are kept in the Keychain, which outlives deleting the app on iOS, and that the app no longer reads the Wi-Fi network's name.
+- **mimalloc is the global allocator.** It is faster than musl's allocator under concurrent load and returns freed memory to the system.
+
+### Fixed
+
+- **The Homebrew cask and the release notes require macOS 26.** They said macOS 15, which the app has not supported since the GPUI app in 0.3.0, so Homebrew would install it on a Mac where it cannot run. The cask takes the change at the next release.
+
+### Internal
+
+- **TestFlight builds reach the public beta.** Every upload is added to the "open beta" group and submitted for beta review; uploads had been reaching internal testers only since October.
+- **App Store submission.** `apple/store/push.py` pushes the iOS and tvOS listing, attaches the version's newest processed build and, with `--submit`, sends it to App Review; the `store.yml` workflow runs it by hand, and `just app-store-shots` frames screenshots.
+
 ## 0.5.0
 
 ### Added
