@@ -76,7 +76,8 @@ impl Models {
 pub struct AppModels(
     pub Models,
     Option<koan_kit::app::AnyWindowHandle>,
-    Option<koan_kit::app::WeakEntity<shell::Shell>>,
+    // Read only by the menu bar's Settings, which iOS has no use for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Option<koan_kit::app::WeakEntity<shell::Shell>>,
 );
 
 #[cfg(target_vendor = "apple")]
@@ -129,11 +130,16 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
     }
 }
 
-/// Opens the window on its Settings tab: sbr → Settings… and ⌘,.
+/// Opens the window on its Settings tab: sbr → Settings… and ⌘,. A sheet
+/// or question up in the window keeps its page under it: the window only
+/// comes forward.
 #[cfg(target_os = "macos")]
 fn open_settings(cx: &mut koan_kit::app::App) {
     let models = cx.global::<AppModels>().0.clone();
     open_window(&models, cx);
+    if koan_kit::components::sheet::showing(cx) {
+        return;
+    }
     if let Some(shell) = cx.global::<AppModels>().2.as_ref().and_then(|s| s.upgrade()) {
         shell.update(cx, |s, cx| s.show(shell::Tab::Settings, cx));
     }

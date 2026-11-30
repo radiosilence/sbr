@@ -30,7 +30,7 @@ uuid = { version = "1.18", features = ["v4"] }
 # koan-kit and GPUI pinned together: koan-kit's revision of koan, and the
 # radiosilence/zed revision that koan's workspace pins, so Cargo builds a
 # single GPUI. Bump them together.
-koan-kit = { git = "https://github.com/radiosilence/koan", rev = "1e587c3e54b933c5cbf75d5ba1182dbf85a20c12" }
+koan-kit = { git = "https://github.com/radiosilence/koan", rev = "6b3641eba85005f6746ae2e714128d1609fd3116" }
 gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/zed", rev = "5503f2420b127de55620308593f0c5aebeafdddb" }
 gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/zed", rev = "5503f2420b127de55620308593f0c5aebeafdddb", features = ["font-kit"] }
 futures = "0.3"
