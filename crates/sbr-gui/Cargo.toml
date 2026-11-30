@@ -82,6 +82,9 @@ objc2-service-management = { version = "0.3.2", features = ["SMAppService"] }
 objc2-system-extensions = "0.3.2"
 dispatch2 = "0.3"
 
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+mimalloc = "0.1.52"
+
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/zed", rev = "be8db535bac465333448ec87099ba5faa7fd37aa", features = ["test-support"] }
 gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/zed", rev = "be8db535bac465333448ec87099ba5faa7fd37aa", features = ["font-kit", "test-support"] }
