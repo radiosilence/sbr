@@ -151,7 +151,7 @@ impl Shell {
         shell
     }
 
-    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         if tab == Tab::Profiles {
             self.vpn.update(cx, |v, cx| v.refresh_profiles(cx));
