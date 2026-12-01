@@ -290,7 +290,7 @@ or download `sbr-<version>.dmg` from the [latest release](https://github.com/rad
 
 ## CI
 
-Every push and pull request to `main` runs `cargo fmt`, clippy and the tests on Linux and macOS, with the interop tests running against sing-box, Xray and hysteria on macOS, and builds the xcframework and the Apple app. Each push to `main` that passes uploads an iOS build to TestFlight. See [`apple/README.md`](apple/README.md#ci).
+Every push and pull request to `main` runs `cargo fmt`, clippy and the tests on Linux and macOS, with the interop tests running against sing-box, Xray and hysteria on macOS, and builds the xcframework and the Apple app. Each push to `main` uploads an iOS build to TestFlight's internal testers at once, without waiting for the checks; a release's iOS and tvOS builds go to the public group only once every check has passed. See [`apple/README.md`](apple/README.md#ci).
 
 ## Releases
 
