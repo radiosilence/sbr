@@ -32,6 +32,11 @@ use crate::swift::Uuid;
 struct Key {
     state: &'static str,
     profile: Option<Uuid>,
+    name: Option<String>,
+    /// Which config text the profile holds: a new download or edit replaces
+    /// the string, so its address and length change, without hashing the
+    /// whole of it on every poll.
+    config: Option<(usize, usize)>,
     /// The outermost group's resolved member.
     now: Option<String>,
     since: Option<i64>,
@@ -45,6 +50,9 @@ struct Shown {
     /// at launch, so one left by an earlier run is ended if the tunnel is
     /// down.
     up: bool,
+    /// When the tunnel came up, kept while it reasserts, when
+    /// NetworkExtension reports no connected date.
+    since: Option<f64>,
 }
 
 pub fn install(models: &Models, cx: &mut App) {
@@ -89,14 +97,21 @@ fn refresh(
         }
     };
     let p = profiles.read(cx);
-    let since = t.manager().and_then(|m| m.connected_since());
+    let mut shown = shown.borrow_mut();
+    let since = match t.manager().and_then(|m| m.connected_since()) {
+        Some(s) => Some(s),
+        None if t.status == Status::Reasserting => shown.since,
+        None => None,
+    };
+    shown.since = since;
     let key = Key {
         state,
         profile: p.active_id,
+        name: p.active().map(|p| p.name.clone()),
+        config: p.active_text.as_ref().map(|t| (t.as_ptr() as usize, t.len())),
         now: t.groups.first().map(|g| g.now.clone()),
         since: since.map(|s| s as i64),
     };
-    let mut shown = shown.borrow_mut();
     if shown.key.as_ref() == Some(&key) {
         return;
     }

@@ -110,12 +110,9 @@ private final class Controller {
         content = nil
         activityId = nil
         dismissed = nil
-        // Every one, so one left by an earlier run goes too.
-        Task.detached {
-            for a in Activity<TunnelActivity>.activities {
-                await a.end(nil, dismissalPolicy: .immediate)
-            }
-        }
+        // Every one standing now, so one left by an earlier run goes too;
+        // taken here, so one a quick reconnect starts meanwhile stays.
+        Self.endAll()
     }
 
     /// Back in front: start the activity again if it could not start, or iOS
@@ -139,6 +136,8 @@ private final class Controller {
             return
         }
         guard dismissed == nil, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        // An ended one iOS still shows would stand beside the new one.
+        Self.endAll()
         do {
             let started = try Activity.request(
                 attributes: TunnelActivity(),
@@ -158,10 +157,19 @@ private final class Controller {
         states?.cancel()
         let id = activity.id
         states = Task { [activity] in
-            for await state in activity.activityStateUpdates where state == .dismissed {
-                guard activityId == id else { return }
-                dismissed = .some(content?.since)
-                activityId = nil
+            // Dismissed straight from showing is a swipe; after iOS ended it
+            // (eight hours on), it is only leaving the lock screen.
+            var ended = false
+            for await state in activity.activityStateUpdates {
+                switch state {
+                case .ended: ended = true
+                case .dismissed:
+                    guard activityId == id else { return }
+                    if !ended { dismissed = .some(content?.since) }
+                    activityId = nil
+                    return
+                default: break
+                }
             }
         }
     }
@@ -208,6 +216,18 @@ private final class Controller {
         guard let ip = fields["ip"] else { return nil }
         let loc = fields["loc"].map(String.init).flatMap { $0 == "XX" || $0 == "T1" ? nil : $0 }
         return (String(ip), loc)
+    }
+
+    /// Ends the activities standing now. The ids are taken here, before the
+    /// tasks run.
+    private static func endAll() {
+        let ids = Activity<TunnelActivity>.activities.map(\.id)
+        for id in ids {
+            Task.detached {
+                await Activity<TunnelActivity>.activities.first { $0.id == id }?
+                    .end(nil, dismissalPolicy: .immediate)
+            }
+        }
     }
 
     /// The activity with this id. An `Activity` is not `Sendable`, so tasks
