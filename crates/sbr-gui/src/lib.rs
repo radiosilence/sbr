@@ -1,6 +1,7 @@
 //! The sbr app on macOS and iOS. `SBR_GUI_DEMO=1` runs it on made-up
 //! figures, without a tunnel.
 
+pub mod live;
 pub mod profile;
 /// The app's side of the tunnel messages; the tunnel extension shares them.
 pub use sbr_message as proto;
@@ -24,6 +25,8 @@ pub mod graph;
 pub mod install;
 #[cfg(target_vendor = "apple")]
 pub mod keychain;
+#[cfg(target_os = "ios")]
+pub mod live_activity;
 #[cfg(target_vendor = "apple")]
 pub mod logs;
 #[cfg(target_vendor = "apple")]
@@ -210,6 +213,8 @@ pub fn run() {
                 open_window(&models, cx);
             }
         }
+        #[cfg(target_os = "ios")]
+        live_activity::install(&models, cx);
         #[cfg(not(target_os = "macos"))]
         open_window(&models, cx);
     });

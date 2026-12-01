@@ -6,6 +6,7 @@ import WidgetKit
 struct SbrWidgets: WidgetBundle {
     var body: some Widget {
         TunnelToggle()
+        TunnelActivityWidget()
     }
 }
 
