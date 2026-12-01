@@ -114,6 +114,12 @@ impl Manager {
         Status::of(unsafe { self.0.connection().status() })
     }
 
+    /// When the tunnel last came up, in Unix seconds; none while it is not
+    /// up.
+    pub fn connected_since(&self) -> Option<f64> {
+        unsafe { self.0.connection().connectedDate() }.map(|d| d.timeIntervalSince1970())
+    }
+
     pub fn start(&self) -> Result<(), String> {
         unsafe { self.0.connection().startVPNTunnelAndReturnError() }.map_err(|e| e.localizedDescription().to_string())
     }

@@ -173,7 +173,7 @@ Clients should fall back quickly rather than wait out timeouts:
 - VLESS with the Vision flow refuses UDP/443, as Xray's client does. QUIC inside Vision's TLS-over-TCP is slow and conspicuous, while the browser's TCP fallback is carried by Vision's splice.
 - A DNS `strategy` of `ipv4_only` or `ipv6_only` also removes the excluded family's `ipv4hint`/`ipv6hint` from HTTPS and SVCB answers. Safari and Network.framework connect to those hints directly, so filtering only AAAA still handed out IPv6 addresses.
 
-When the extension stops without being asked, the app shows the system's reason. Panics and fatal signals are appended to a file in the extension's container, and a heartbeat records time and memory use every 10 s; the next start reports either the breadcrumbs or the last heartbeat (a memory kill leaves no other trace) in the logs tab. The logs tab's diagnose checks run DNS, TCP, HTTP/3 and a bulk download from the app, through the tunnel like any other app's traffic. While connected they also look for leaks: the exit address and country (Cloudflare's trace, from the host the bulk test already uses), whether the system resolver is the tun's DNS address, and whether an IPv6-only request escapes when the tun has no IPv6. WebRTC is not tested, since a browser's WebRTC follows the same routes as everything else.
+When the extension stops without being asked, the app shows the system's reason. Panics and fatal signals are appended to a file in the extension's container, and a heartbeat records time and memory use every 10 s; the next start reports either the breadcrumbs or the last heartbeat (a memory kill leaves no other trace) in the logs tab. The diagnose checks run from the app, through the tunnel like any other app's traffic. On every platform they resolve a name and make an HTTPS request, and while connected they look for leaks: the exit address and country (Cloudflare's trace) and whether an IPv6-only request escapes when the tun has no IPv6. The TCP, HTTP/3 and bulk-download checks, and the check that the system resolver is the tun's DNS address, run only on tvOS (the logs tab, `apple/App/App/Diagnose.swift`), because they need URLSession's metrics or libresolv; the iOS and macOS app (`crates/sbr-gui/src/diagnose.rs`, on the settings page) leaves them out. WebRTC is not tested, since a browser's WebRTC follows the same routes as everything else.
 
 ## TLS and V2Ray transports
 
@@ -272,6 +272,14 @@ Vision skips sing-box's 5 ms sleep before the first raw write; rustls is fed one
 
 `shadowsocks` 1.25 `ProxyClientStream` assumes the first write (address header + payload) fits in one AEAD chunk. A larger first write is reported as fully written while only part of it is sent: a `debug_assert!` in debug builds, silent data loss in release builds. `FirstWriteCap` in `outbound/shadowsocks.rs` caps the first write. This should be reported upstream.
 
+## Installing the command line
+
+```sh
+brew install radiosilence/tap/sbr
+```
+
+installs the `sbr` binary on macOS (Apple silicon) and Linux (x86_64 and arm64, glibc 2.35 or later). Each [release](https://github.com/radiosilence/sbr/releases/latest) also carries the binaries as tarballs. To build from source instead: `cargo build --release -p sbr`.
+
 ## Installing the Mac app
 
 ```sh
@@ -282,13 +290,13 @@ or download `sbr-<version>.dmg` from the [latest release](https://github.com/rad
 
 ## CI
 
-Every push and pull request to `main` runs `cargo fmt`, clippy and the tests on Linux and macOS, with the interop tests running against sing-box, Xray and hysteria on macOS, and builds the xcframework and the Apple app. Each push to `main` that passes uploads an iOS build to TestFlight. See [`apple/README.md`](apple/README.md#ci).
+Every push and pull request to `main` runs `cargo fmt`, clippy and the tests on Linux and macOS, with the interop tests running against sing-box, Xray and hysteria on macOS, and builds the xcframework and the Apple app. Each push to `main` uploads an iOS build to TestFlight's internal testers at once, without waiting for the checks; a release's iOS and tvOS builds go to the public group only once every check has passed. See [`apple/README.md`](apple/README.md#ci).
 
 ## Releases
 
 A change records itself as a fragment under `changelog.d/unreleased/` (see [`changelog.d/README.md`](changelog.d/README.md)), not in `CHANGELOG.md`, so open pull requests never conflict over it. `just release patch|minor|major|X.Y.Z` opens the release pull request: it bumps the workspace version and the Apple apps' `MARKETING_VERSION` together, and turns the fragments into that version's changelog section.
 
-Merging it is what releases: CI sees the push change the version to one with no GitHub release yet, builds and signs the Developer ID macOS disk image while the checks run, and once both have passed publishes the release with that image, creating the `vX.Y.Z` tag. Nothing else creates tags. Notarisation comes after the release is out, so Apple's queue holds nothing up: the `Notarise` job notarises the image, staples the app inside it and remakes the image around it (macOS will not activate the system extension of an app with no ticket of its own once Gatekeeper has passed it, as with one put back from the Bin), notarises and staples that image, replaces the release's copy, and then points the Homebrew cask at it. TestFlight likewise runs on its own and nothing waits on it. A failed release is retried by re-running the failed jobs (a re-run of a failed notarisation takes up the submission already made), or by running CI/CD by hand on `main`, which releases the workspace version if it is not out yet. It needs the `RELEASE_TOKEN` secret, a token with `contents: write` on this repository and on [radiosilence/homebrew-tap](https://github.com/radiosilence/homebrew-tap), the tap holding the cask, because GitHub does not let the workflow token create a tag on a commit that changes a workflow.
+Merging it is what releases: CI sees the push change the version to one with no GitHub release yet, builds and signs the Developer ID macOS disk image and builds the command-line binaries while the checks run, and once all have passed publishes the release with them, creating the `vX.Y.Z` tag, then points the Homebrew formula at the binaries. Nothing else creates tags. Notarisation comes after the release is out, so Apple's queue holds nothing up: the `Notarise` job notarises the image, staples the app inside it and remakes the image around it (macOS will not activate the system extension of an app with no ticket of its own once Gatekeeper has passed it, as with one put back from the Bin), notarises and staples that image, replaces the release's copy, and then points the Homebrew cask at it. TestFlight likewise runs on its own and nothing waits on it. A failed release is retried by re-running the failed jobs (a re-run of a failed notarisation takes up the submission already made), or by running CI/CD by hand on `main`, which releases the workspace version if it is not out yet. It needs the `RELEASE_TOKEN` secret, a token with `contents: write` on this repository and on [radiosilence/homebrew-tap](https://github.com/radiosilence/homebrew-tap), the tap holding the cask and the formula, because GitHub does not let the workflow token create a tag on a commit that changes a workflow.
 
 ## Website
 

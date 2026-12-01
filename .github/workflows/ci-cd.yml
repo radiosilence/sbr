@@ -3,15 +3,18 @@ name: CI/CD
 # CI checks the change and ends in `Checks`, the one status a ruleset needs to
 # require: a skipped job passes it, a failed or cancelled one fails it.
 #
-# CD runs after `Checks` has passed on main: every push uploads the iOS app to
-# TestFlight, built from the xcframework CI built: the `Apple` job's, or on a
-# release push `Release (macOS)`'s. A
-# push that changes the workspace version to one not yet released (a merged
-# `just release` pull request) also releases: the Developer ID macOS disk
-# image and the GitHub release, whose tag CI creates. The Mac app's release
-# build is the longest job and publishes nothing, so it starts alongside the
-# checks rather than after them; the release waits for both. Apple's notary
-# comes last, after the release is out, so its queue holds up nothing.
+# Every push to main uploads an iOS build to TestFlight's internal testers at
+# once, alongside the checks rather than after them: a broken build is one tap
+# from the previous one, and waiting on the tests is the cost worth not paying.
+# CD runs after `Checks` has passed on main. A push that changes the workspace version to one not yet released (a merged
+# `just release` pull request) also releases: the iOS and tvOS builds to
+# TestFlight's public group, from `Release (macOS)`'s xcframework, the
+# Developer ID macOS disk image, the command-line binaries and the GitHub
+# release, whose tag CI creates, then the Homebrew formula for the command line. The Mac app's
+# release build is the longest job and publishes nothing, so it starts
+# alongside the checks rather than after them; the release waits for both.
+# Apple's notary comes last, after the release is out, so its queue holds up
+# nothing.
 on:
   push:
     branches: [main]
@@ -53,7 +56,7 @@ jobs:
   # that version has no GitHub release yet. Answered first, so the release
   # build can start alongside the checks, and a release that would fail late
   # fails before any macOS runner starts. Also whether the dependencies are
-  # audited (`deps`).
+  # audited and the Linux command line built (`deps`).
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -62,6 +65,7 @@ jobs:
       release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
       deps: ${{ steps.deps.outputs.deps }}
+      swift: ${{ steps.swift.outputs.swift }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,12 +105,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "v$version: release=$release"
-      # A pull request audits when it changes what is in the lockfile or how
-      # cargo resolves it; its diff is against its base, the merge commit's
-      # first parent. Main and a manual run audit every time, since a new
-      # advisory can land on any day without a change here. A diff that cannot
-      # be worked out audits. Steps run under `bash -eo pipefail`, so the grep
-      # is asked in a condition rather than left to fail the step.
+      # A pull request audits, and builds the Linux command line, when it
+      # changes what is in the lockfile or how cargo resolves or builds it;
+      # its diff is against its base, the merge commit's first parent. Main
+      # and a manual run do both every time: a new advisory can land on any
+      # day without a change here, and main's build keeps the cache a release
+      # builds from warm. A diff that cannot be worked out does both. Steps
+      # run under `bash -eo pipefail`, so the grep is asked in a condition
+      # rather than left to fail the step.
       - id: deps
         env:
           EVENT: ${{ github.event_name }}
@@ -118,6 +124,20 @@ jobs:
             fi
           fi
           echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
+      # Whether the Swift type-check runs: a change to the app's Swift or to
+      # CI, against the first parent; a manual run, or a diff that cannot be
+      # worked out, runs it.
+      - id: swift
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          swift=true
+          if [ "$EVENT" != workflow_dispatch ] && files=$(git diff --name-only HEAD^1 HEAD); then
+            if ! printf '%s\n' "$files" | grep -E '^apple/App/.*\.swift$|^\.github/' > /dev/null; then
+              swift=false
+            fi
+          fi
+          echo "swift=$swift" | tee -a "$GITHUB_OUTPUT"
 
   # GitHub has no priority among its runners, and the account's few macOS ones
   # are what a release waits on. A release cancels this repository's pull
@@ -199,8 +219,7 @@ jobs:
   # sing-box, Xray and apernet hysteria2 rather than skipping; then the
   # xcframework for every Apple platform the app ships on, and the app against
   # it, unsigned. Each check runs however an earlier one went, so one push
-  # reports every failure. Main keeps the xcframework for TestFlight, so CD
-  # ships what CI built.
+  # reports every failure.
   #
   # A release push skips it: its pull request ran it on the same tree, and
   # `Release (macOS)` builds the xcframework TestFlight takes, so the release
@@ -286,15 +305,6 @@ jobs:
               exit 1
             fi
           done
-      # Tarred: an artifact keeps neither symlinks nor modes.
-      - if: ${{ github.event_name != 'pull_request' && steps.xcframework.outcome == 'success' }}
-        run: tar czf "$RUNNER_TEMP/SbrCore.xcframework.tar.gz" -C apple SbrCore.xcframework SbrTunnel.xcframework SbrGui.xcframework
-      - if: ${{ github.event_name != 'pull_request' && steps.xcframework.outcome == 'success' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: SbrCore.xcframework
-          path: ${{ runner.temp }}/SbrCore.xcframework.tar.gz
-          retention-days: 1
 
   # CHANGELOG.md is generated from changelog.d/ (scripts/changelog.py). A pull
   # request adds fragments without regenerating it, so only its fragments and
@@ -350,12 +360,92 @@ jobs:
       - run: cargo audit
       - run: cargo audit -f fuzz/Cargo.lock
 
+  # The Linux command-line binaries a release attaches and the Homebrew
+  # formula installs, built once, each on its own architecture. glibc rather
+  # than musl, whose ioctl takes the request as a c_int where sbr-tun passes a
+  # c_ulong. On the oldest runners, since a binary needs at least the glibc it
+  # was built with: 2.35, Ubuntu 22.04 and Debian 12 or later. The binary is
+  # run from its tarball, so one that would not start fails here.
+  cli:
+    name: CLI (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+          - name: linux-arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: cli-${{ matrix.name }}
+      # Tarred, because an artifact does not keep the executable bit; the
+      # tarball is the release's download as it stands.
+      - run: |
+          cargo build --release --locked -p sbr
+          tar czf "sbr-${{ matrix.name }}.tar.gz" -C target/release sbr
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar xzf "sbr-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          "$RUNNER_TEMP/unpacked/sbr" version
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbr-cli-${{ matrix.name }}
+          path: sbr-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
+
+  # The app's Swift on its own, in a minute or two, so a mistake in it is
+  # reported long before the `Apple` job reaches Xcode. Nothing here imports
+  # the Rust libraries (sbr-gui finds `SbrLiveActivity` by name at run time),
+  # so no xcframework is needed: each target's sources are type-checked
+  # against the iOS SDK at its deployment target, in Swift 5 mode as
+  # project.yml builds them. The tvOS app needs SbrKit and its bridging
+  # header, so the `Apple` job alone builds it.
+  swift:
+    name: Swift
+    runs-on: macos-latest
+    timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.swift == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Type-check the iOS app's and widgets' Swift
+        working-directory: apple/App
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          check() {
+            local name=$1 target=$2; shift 2
+            echo "::group::$name ($target)"
+            if xcrun swiftc -typecheck -parse-as-library -swift-version 5 \
+              -module-name "$name" -sdk "$sdk" -target "arm64-apple-ios$target" "$@"; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error::$name's Swift does not type-check"
+              return 1
+            fi
+          }
+          status=0
+          check SbrLiveActivity 26.0 LiveActivity/*.swift || status=1
+          check SbrWidgets 18.0 Widgets/*.swift Shared/*.swift LiveActivity/TunnelActivity.swift || status=1
+          exit $status
+
   # The one status a ruleset needs to require.
   checks:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, actionlint, fmt, linux, apple, changelog, audit]
+    needs: [changes, actionlint, fmt, linux, apple, swift, changelog, audit, cli]
     if: always()
     steps:
       - env:
@@ -368,18 +458,37 @@ jobs:
             exit 1
           fi
 
-  # ── CD ──────────────────────────────────────────────────────────────────
-
-  # Every push to main that passes uploads an iOS and a tvOS build: the
-  # version stays and the build number (the time) rises, so testers always
-  # have main. On a release push it waits for `Release (macOS)`, whose xcframework it takes.
+  # Every push to main that does not release uploads an iOS build to the
+  # internal testers at once, without waiting for the checks: a broken build
+  # is one tap from the previous one in TestFlight. It builds its own
+  # xcframework, since the `Apple` job's is not ready yet. The version stays
+  # and the build number (the time) rises, so testers always have main. A
+  # newer push cancels it with the rest of its run and uploads in its place.
   # Nothing waits on it; a failed upload is retried alone from ios.yml's
   # manual dispatch.
   testflight:
     name: TestFlight
-    needs: [checks, macos-release]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.macos-release.result != 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    needs: [changes]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.changes.outputs.release != 'true' }}
     uses: ./.github/workflows/ios.yml
+    with:
+      platform: ios
+      public: false
+    secrets: inherit
+
+  # ── CD ──────────────────────────────────────────────────────────────────
+
+  # A release's builds, iOS and tvOS, from `Release (macOS)`'s xcframework,
+  # go to the public group too: only once every check has passed. Nothing
+  # waits on it.
+  testflight-release:
+    name: TestFlight (release)
+    needs: [changes, checks, macos-release]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.changes.outputs.release == 'true' }}
+    uses: ./.github/workflows/ios.yml
+    with:
+      platform: both
+      public: true
     secrets: inherit
 
 
@@ -446,12 +555,45 @@ jobs:
           rm -f "$RUNNER_TEMP/AuthKey.p8"
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
+  # The macOS command-line binary, for a release only and on a runner of its
+  # own beside `Release (macOS)`, so neither waits on the other. Signed ad hoc
+  # by the linker: Homebrew downloads it without the quarantine attribute, so
+  # Gatekeeper does not assess it. The `Apple` job already checks that the
+  # crate builds on macOS.
+  cli-macos:
+    name: CLI (macos-arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    needs: [changes, make-room]
+    if: ${{ !cancelled() && needs.make-room.result == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cli-macos-arm64
+      - run: |
+          cargo build --release --locked -p sbr --target aarch64-apple-darwin
+          tar czf sbr-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release sbr
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar xzf sbr-macos-arm64.tar.gz -C "$RUNNER_TEMP/unpacked"
+          "$RUNNER_TEMP/unpacked/sbr" version
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbr-cli-macos-arm64
+          path: sbr-macos-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 90
+
   publish-release:
     name: Publish GitHub release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [changes, checks, macos-release]
-    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' }}
+    needs: [changes, checks, macos-release, cli, cli-macos]
+    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.cli.result == 'success' && needs.cli-macos.result == 'success' }}
     env:
       VERSION: ${{ needs.changes.outputs.version }}
     steps:
@@ -459,6 +601,11 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: sbr-macos
+          path: artifacts
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sbr-cli-*
+          merge-multiple: true
           path: artifacts
       # Release writes go through RELEASE_TOKEN: GitHub refuses the workflow
       # token's tag creation for a commit that changes a workflow ("refusing to
@@ -480,7 +627,11 @@ jobs:
 
           Open sbr-$VERSION.dmg and drag sbr to Applications. On first connect,
           allow its network extension under System Settings › General › Login
-          Items & Extensions. macOS 15 or later.
+          Items & Extensions. macOS 26 or later.
+
+          The command line installs with \`brew install radiosilence/tap/sbr\`
+          on macOS (Apple silicon) and Linux; the sbr-*.tar.gz files hold the
+          same binary.
           $section
           NOTES
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
@@ -494,8 +645,88 @@ jobs:
           name: v${{ needs.changes.outputs.version }}
           body_path: ${{ runner.temp }}/notes.md
           draft: false
-          files: artifacts/sbr-${{ needs.changes.outputs.version }}.dmg
+          files: |
+            artifacts/sbr-${{ needs.changes.outputs.version }}.dmg
+            artifacts/sbr-*.tar.gz
           fail_on_unmatched_files: true
+
+  # The command line's Homebrew formula (radiosilence/homebrew-tap), once the
+  # release holds its tarballs, so the formula never names a download that
+  # does not exist. Beside `notarise` rather than after it: nothing in the
+  # formula waits on Apple's notary. A re-run writes the same formula and
+  # pushes nothing.
+  formula:
+    name: Homebrew formula
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [changes, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' }}
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sbr-cli-*
+          merge-multiple: true
+          path: artifacts
+      - name: Update the Homebrew formula
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::RELEASE_TOKEN is not set; the Homebrew formula cannot be updated"
+            exit 1
+          fi
+          mac_arm=$(sha256sum artifacts/sbr-macos-arm64.tar.gz | awk '{print $1}')
+          linux_arm=$(sha256sum artifacts/sbr-linux-arm64.tar.gz | awk '{print $1}')
+          linux_x86=$(sha256sum artifacts/sbr-linux-x86_64.tar.gz | awk '{print $1}')
+          base="https://github.com/radiosilence/sbr/releases/download/v${VERSION}"
+          git clone "https://x-access-token:${GITHUB_TOKEN}@github.com/radiosilence/homebrew-tap.git" "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          mkdir -p Formula
+          cat > Formula/sbr.rb <<FORMULA
+          class Sbr < Formula
+            desc "Proxy compatible with sing-box configurations"
+            homepage "https://sbr.blit.cc"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              depends_on arch: :arm64
+              on_arm do
+                url "${base}/sbr-macos-arm64.tar.gz"
+                sha256 "${mac_arm}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "${base}/sbr-linux-arm64.tar.gz"
+                sha256 "${linux_arm}"
+              end
+              on_intel do
+                url "${base}/sbr-linux-x86_64.tar.gz"
+                sha256 "${linux_x86}"
+              end
+            end
+
+            def install
+              bin.install "sbr"
+            end
+
+            test do
+              assert_match "sbr version #{version}", shell_output("#{bin}/sbr version")
+            end
+          end
+          FORMULA
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/sbr.rb
+          git diff --cached --quiet && exit 0
+          git commit -m "Update sbr formula to v${VERSION}"
+          # The cask is pushed by `notarise`, which may land first.
+          git push || { git pull --rebase && git push; }
 
   # Apple's notary, apart from the release: everything else is out by the time
   # this starts, and its queue can take hours. It notarises and staples the
@@ -564,7 +795,7 @@ jobs:
             desc "Proxy client compatible with sing-box configurations"
             homepage "https://sbr.blit.cc"
 
-            depends_on macos: :sequoia
+            depends_on macos: :tahoe
 
             app "sbr.app"
 

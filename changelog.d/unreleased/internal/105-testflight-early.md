@@ -1,0 +1,1 @@
+- **Internal TestFlight builds start at once.** Every push to main uploads an iOS build for the internal testers alongside the checks rather than after them; a release's iOS and tvOS builds still wait for every check before going to the public group.

@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 sbr-config.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 regex.workspace = true
 aho-corasick.workspace = true
 arc-swap.workspace = true
