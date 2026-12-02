@@ -31,6 +31,9 @@ pub struct Settings {
     /// "Block traffic outside the tunnel"; none follows the profile's
     /// `strict_route`.
     pub strict: Option<bool>,
+    /// Under `strict` set by the user on iOS, `includeAllNetworks` as well:
+    /// the full kill switch. macOS strict mode always has it.
+    pub kill_switch: bool,
     /// Under `strict`, let local-network traffic bypass the tunnel.
     pub allow_local_network: bool,
     /// Connect on demand everywhere but `trusted_networks`.
@@ -45,6 +48,7 @@ pub struct Settings {
 }
 
 const STRICT: &str = "strict";
+const KILL_SWITCH: &str = "killSwitch";
 const ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
 const AUTO_CONNECT: &str = "autoConnect";
 const TRUSTED_NETWORKS: &str = "trustedNetworks";
@@ -56,6 +60,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             strict: None,
+            kill_switch: false,
             allow_local_network: false,
             auto_connect: false,
             trusted_networks: Vec::new(),
@@ -73,6 +78,7 @@ impl Settings {
         let has = |k: &str| d.objectForKey(&key(k)).is_some();
         Settings {
             strict: has(STRICT).then(|| d.boolForKey(&key(STRICT))),
+            kill_switch: d.boolForKey(&key(KILL_SWITCH)),
             allow_local_network: d.boolForKey(&key(ALLOW_LOCAL_NETWORK)),
             auto_connect: d.boolForKey(&key(AUTO_CONNECT)),
             trusted_networks: d
@@ -92,6 +98,7 @@ impl Settings {
             Some(s) => d.setBool_forKey(s, &key(STRICT)),
             None => d.removeObjectForKey(&key(STRICT)),
         }
+        d.setBool_forKey(self.kill_switch, &key(KILL_SWITCH));
         d.setBool_forKey(self.allow_local_network, &key(ALLOW_LOCAL_NETWORK));
         d.setBool_forKey(self.auto_connect, &key(AUTO_CONNECT));
         d.setBool_forKey(self.userspace_tcp, &key(USERSPACE_TCP));
@@ -109,6 +116,7 @@ impl Settings {
         let d = NSUserDefaults::standardUserDefaults();
         for k in [
             STRICT,
+            KILL_SWITCH,
             ALLOW_LOCAL_NETWORK,
             AUTO_CONNECT,
             TRUSTED_NETWORKS,
@@ -118,6 +126,19 @@ impl Settings {
         ] {
             d.removeObjectForKey(&NSString::from_str(k));
         }
+    }
+}
+
+const MACOS: bool = cfg!(target_os = "macos");
+
+/// `includeAllNetworks`: strict mode on macOS. On iOS, where an app update
+/// can strand the phone behind it, only the kill switch under strict mode
+/// the user set, never strict mode a profile's `strict_route` turned on.
+fn include_all_networks(strict: bool, set: Option<bool>, kill_switch: bool, macos: bool) -> bool {
+    if macos {
+        strict
+    } else {
+        set == Some(true) && kill_switch
     }
 }
 
@@ -237,6 +258,11 @@ impl Vpn {
         self.settings.strict.unwrap_or(self.profile_strict)
     }
 
+    /// Whether the saved configuration sets `includeAllNetworks`.
+    pub fn include_all_networks(&self) -> bool {
+        include_all_networks(self.strict(), self.settings.strict, self.settings.kill_switch, MACOS)
+    }
+
     /// Change the settings, keep them, and save the configuration so the
     /// next connect uses them. `on_demand` arms or disarms on-demand rules.
     pub fn update_settings(&mut self, on_demand: Option<bool>, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
@@ -311,7 +337,48 @@ impl Vpn {
 
     /// The TCP stack, applied by reconnecting a running tunnel.
     pub fn set_userspace_tcp(&mut self, on: bool, cx: &mut Context<Self>) {
-        if !self.store(cx, |s| s.userspace_tcp = on) || self.tunnel.read(cx).manager().is_none() {
+        self.reconnecting(cx, |s| s.userspace_tcp = on);
+    }
+
+    /// "Block traffic outside the tunnel". Turning it off turns the kill
+    /// switch off with it, so a profile's `strict_route` never brings it
+    /// back. A change to `includeAllNetworks` reconnects a running tunnel:
+    /// the session keeps the flag it started with, and one left blocking
+    /// through an app update strands the device.
+    pub fn set_strict(&mut self, on: bool, cx: &mut Context<Self>) {
+        let before = self.include_all_networks();
+        let f = |s: &mut Settings| {
+            s.strict = Some(on);
+            s.kill_switch &= on;
+        };
+        if self.include_all_networks_after(f) != before {
+            self.reconnecting(cx, f);
+        } else {
+            self.update_settings(None, cx, f);
+        }
+    }
+
+    /// The full kill switch on iOS: strict mode set, with
+    /// `includeAllNetworks`. Reconnects a running tunnel, so turning it off
+    /// before an update takes effect at once.
+    pub fn set_kill_switch(&mut self, on: bool, cx: &mut Context<Self>) {
+        let strict = self.strict();
+        self.reconnecting(cx, |s| {
+            s.kill_switch = on;
+            s.strict = Some(strict);
+        });
+    }
+
+    fn include_all_networks_after(&self, f: impl FnOnce(&mut Settings)) -> bool {
+        let mut s = self.settings.clone();
+        f(&mut s);
+        include_all_networks(s.strict.unwrap_or(self.profile_strict), s.strict, s.kill_switch, MACOS)
+    }
+
+    /// Change and keep the settings, then save the configuration and
+    /// reconnect a running tunnel so the change applies now.
+    fn reconnecting(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        if !self.store(cx, f) || self.tunnel.read(cx).manager().is_none() {
             return;
         }
         let install = self.install(None, cx);
@@ -464,6 +531,7 @@ impl Vpn {
         let existing = tunnel.manager();
         let is_on = tunnel.status.is_on();
         let strict = self.strict();
+        let include_all_networks = self.include_all_networks();
         let s = self.settings.clone();
         self.install_failed = true;
         let tunnel = self.tunnel.clone();
@@ -499,6 +567,7 @@ impl Vpn {
                 bundle_id,
                 provider,
                 leak_protection: strict,
+                include_all_networks,
                 allow_local_network: s.allow_local_network,
                 on_demand: rules,
                 on_demand_enabled: on_demand.unwrap_or(armed),
@@ -724,4 +793,24 @@ async fn erase_tunnel_files(m: Option<&Manager>, cx: &AsyncApp) -> Result<(), St
     let began = wait(m, cx, |s| s != Status::Off).await;
     let ended = wait(m, cx, |s| matches!(s, Status::Off | Status::Invalid)).await;
     if began && ended { Ok(()) } else { Err(failed()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::include_all_networks;
+
+    #[test]
+    fn include_all_networks_on_macos_follows_strict() {
+        assert!(include_all_networks(true, None, false, true));
+        assert!(!include_all_networks(false, Some(false), true, true));
+    }
+
+    #[test]
+    fn include_all_networks_on_ios_needs_the_kill_switch_under_strict_set() {
+        assert!(include_all_networks(true, Some(true), true, false));
+        assert!(!include_all_networks(true, Some(true), false, false));
+        // A profile's strict_route alone never brings it back.
+        assert!(!include_all_networks(true, None, true, false));
+        assert!(!include_all_networks(false, Some(false), true, false));
+    }
 }

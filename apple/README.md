@@ -152,7 +152,10 @@ iOS, an app update stops the extension while `includeAllNetworks` keeps blocking
 and the device was left with no network until it restarted: the update could not finish
 and deleting the app did not release it (Mullvad reports the same). The cost is that
 traffic can leave outside the tunnel for the moment between the system stopping the
-tunnel and on demand restarting it. Apple
+tunnel and on demand restarting it, and connections opened before the tunnel stay
+outside it. The app's "full kill switch", under strict mode on iOS and off by default,
+adds `includeAllNetworks` (and "allow local network" with it) for those who would
+rather risk the update than the gap; its text says to turn it off before updating. Apple
 still exempts DHCP, captive-portal probes, carrier cellular services and, by default,
 APNs (`excludeAPNs`, `excludeCellularServices`, left at their defaults), and Proton and
 IVPN report Apple-service traffic leaving regardless.

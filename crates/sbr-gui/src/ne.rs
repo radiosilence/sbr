@@ -212,10 +212,11 @@ pub struct Configuration {
     pub bundle_id: String,
     /// Replaces the whole `providerConfiguration`.
     pub provider: Vec<(&'static str, ProviderValue)>,
-    /// `enforceRoutes`, and on macOS `includeAllNetworks`: SbrKit's
-    /// `Sbr.applyLeakProtection`.
+    /// `enforceRoutes`: SbrKit's `Sbr.applyLeakProtection`.
     pub leak_protection: bool,
-    /// Under leak protection on macOS, `excludeLocalNetworks`.
+    /// `includeAllNetworks`: strict mode on macOS, the kill switch on iOS.
+    pub include_all_networks: bool,
+    /// Under `include_all_networks`, `excludeLocalNetworks`.
     pub allow_local_network: bool,
     /// On-demand rules: off on these Wi-Fi networks, on everywhere else.
     /// None for no rules.
@@ -333,12 +334,9 @@ impl Manager {
             proto.setProviderConfiguration(Some(&pc));
             // iOS keeps blocking traffic while an update replaces the
             // extension and can strand the device until it restarts, so
-            // there strict mode is enforced routes and on demand only.
-            #[cfg(target_os = "macos")]
-            {
-                proto.setIncludeAllNetworks(c.leak_protection);
-                proto.setExcludeLocalNetworks(c.leak_protection && c.allow_local_network);
-            }
+            // there it is the kill switch, an opt-in under strict mode.
+            proto.setIncludeAllNetworks(c.include_all_networks);
+            proto.setExcludeLocalNetworks(c.include_all_networks && c.allow_local_network);
             proto.setEnforceRoutes(c.leak_protection);
             self.0.setProtocolConfiguration(Some(&proto));
             self.0.setLocalizedDescription(Some(&NSString::from_str("sbr")));
