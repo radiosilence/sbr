@@ -260,6 +260,12 @@ impl Vpn {
         self.reload_running(cx);
     }
 
+    /// The active profile's `route.final`: the group most traffic ends in.
+    pub fn route_final(&self) -> Option<String> {
+        let demo = self.demo.then_some(crate::demo::CONFIG);
+        demo.or(self.active.config.as_deref()).and_then(crate::live::final_tag)
+    }
+
     /// Outbounds a personal rule can name in the active profile.
     /// The active profile's selector groups and their members, which a
     /// personal rule can route through.

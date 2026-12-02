@@ -37,8 +37,9 @@ struct Key {
     /// the string, so its address and length change, without hashing the
     /// whole of it on every poll.
     config: Option<(usize, usize)>,
-    /// The outermost group's resolved member.
-    now: Option<String>,
+    /// Every running group's resolved member: any of them can be on the
+    /// route, the entry's as well as the exit's.
+    now: Vec<(String, String)>,
     since: Option<i64>,
 }
 
@@ -109,7 +110,7 @@ fn refresh(
         profile: p.active_id,
         name: p.active().map(|p| p.name.clone()),
         config: p.active_text.as_ref().map(|t| (t.as_ptr() as usize, t.len())),
-        now: t.groups.first().map(|g| g.now.clone()),
+        now: t.groups.iter().map(|g| (g.tag.clone(), g.now.clone())).collect(),
         since: since.map(|s| s as i64),
     };
     if shown.key.as_ref() == Some(&key) {

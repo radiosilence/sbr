@@ -45,24 +45,44 @@ pub struct Route {
 /// Groups nested this deep are a loop in the config.
 const DEPTH: usize = 16;
 
-/// Where traffic goes. The running groups say what the outermost group
-/// resolves to now (`now`, through nested groups); without any, the config
-/// does: `route.final`, or the first outbound, followed through each group
-/// to its default member. The exit's `detour` chain leads to the server
-/// dialled first.
+/// The group traffic ends in: the one `route.final` names, or else the
+/// first that no other group holds. Groups are listed in profile order, so
+/// the first is not it when, say, an entry selector comes before the exits.
+pub fn exit_group<'a>(final_tag: Option<&str>, groups: &'a [Group]) -> Option<&'a Group> {
+    final_tag
+        .and_then(|f| groups.iter().find(|g| g.tag == f))
+        .or_else(|| {
+            groups
+                .iter()
+                .find(|g| !groups.iter().any(|o| o.members.iter().any(|m| m.tag == g.tag)))
+        })
+        .or_else(|| groups.first())
+}
+
+/// `route.final`, from a config's text.
+pub fn final_tag(config: &str) -> Option<String> {
+    let c: Value = serde_json::from_str(config).ok()?;
+    c.pointer("/route/final").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Where traffic goes. The running groups say what each group resolves to
+/// now (`now`, through nested groups); a group they do not list resolves
+/// to its config default. The exit is what the group traffic ends in
+/// resolves to (`exit_group`), or with nothing running `route.final`, or
+/// the first outbound. Its `detour` chain, each hop resolved the same way,
+/// leads to the server dialled first.
 pub fn route(config: Option<&str>, groups: &[Group]) -> Option<Route> {
     let config: Option<Value> = config.and_then(|c| serde_json::from_str(c).ok());
     let config = config.as_ref();
-    let exit = match groups.first() {
-        Some(g) if !g.now.is_empty() => g.now.clone(),
+    let final_tag = config.and_then(|c| c.pointer("/route/final")).and_then(Value::as_str);
+    let exit = match exit_group(final_tag, groups) {
+        Some(g) if !g.now.is_empty() => resolve(config, groups, &g.now),
         _ => {
             let c = config?;
-            let start = c
-                .pointer("/route/final")
-                .and_then(Value::as_str)
+            let start = final_tag
                 .map(str::to_owned)
                 .or_else(|| outbounds(c).next().and_then(tag).map(str::to_owned))?;
-            leaf(c, &start)
+            resolve(config, groups, &start)
         }
     };
     let mut route = Route {
@@ -75,7 +95,7 @@ pub fn route(config: Option<&str>, groups: &[Group]) -> Option<Route> {
     for _ in 0..DEPTH {
         let Some(o) = find(c, &hop) else { break };
         match o.get("detour").and_then(Value::as_str) {
-            Some(next) if !next.is_empty() => hop = leaf(c, next),
+            Some(next) if !next.is_empty() => hop = resolve(config, groups, next),
             _ => break,
         }
     }
@@ -88,11 +108,20 @@ pub fn route(config: Option<&str>, groups: &[Group]) -> Option<Route> {
     Some(route)
 }
 
-/// A group's member as the config chooses it with nothing running: a
-/// selector's `default`, else its first member; a urltest's first.
-fn leaf(c: &Value, start: &str) -> String {
+/// The outbound a tag comes to: a running group's `now`, or a group the
+/// tunnel does not list followed to its config default (a selector's
+/// `default`, else its first member; a urltest's first).
+fn resolve(c: Option<&Value>, groups: &[Group], start: &str) -> String {
     let mut tag = start.to_owned();
     for _ in 0..DEPTH {
+        if let Some(g) = groups.iter().find(|g| g.tag == tag) {
+            if g.now.is_empty() || g.now == tag {
+                break;
+            }
+            tag = g.now.clone();
+            continue;
+        }
+        let Some(c) = c else { break };
         let Some(o) = find(c, &tag) else { break };
         let kind = o.get("type").and_then(Value::as_str).unwrap_or_default();
         if !matches!(kind, "selector" | "urltest") {
@@ -223,6 +252,45 @@ mod tests {
         assert_eq!(r.exit, "nl");
         assert_eq!(r.entry, None);
         assert_eq!(route(None, &[]), None);
+    }
+
+    /// An entry selector listed before the exits, the exits reaching the
+    /// internet through it: the exit is the group the route ends in, and
+    /// both follow what the tunnel has selected, not the config's defaults.
+    const CHAINED: &str = r#"{
+        "outbounds": [
+            {"type": "selector", "tag": "entry", "outbounds": ["in-a", "in-b"], "default": "in-a"},
+            {"type": "selector", "tag": "exit", "outbounds": ["out-gb", "out-nl"], "default": "out-gb"},
+            {"type": "vless", "tag": "in-a", "server": "46.224.208.89"},
+            {"type": "vless", "tag": "in-b", "server": "203.0.113.2"},
+            {"type": "vless", "tag": "out-gb", "server": "gb.example", "detour": "entry"},
+            {"type": "vless", "tag": "out-nl", "server": "nl.example", "detour": "entry"}
+        ],
+        "route": {"final": "exit"}
+    }"#;
+
+    #[test]
+    fn switching_exit_or_entry_shows() {
+        let groups = |entry: &str, exit: &str| vec![group("entry", entry), group("exit", exit)];
+        let r = route(Some(CHAINED), &groups("in-a", "out-gb")).unwrap();
+        assert_eq!(r.exit, "out-gb");
+        assert_eq!(r.entry_tag.as_deref(), Some("in-a"));
+        assert_eq!(r.entry.as_deref(), Some("46.224.208.89"));
+        let r = route(Some(CHAINED), &groups("in-b", "out-nl")).unwrap();
+        assert_eq!(r.exit, "out-nl");
+        assert_eq!(r.entry_tag.as_deref(), Some("in-b"));
+        assert_eq!(r.entry.as_deref(), Some("203.0.113.2"));
+    }
+
+    #[test]
+    fn the_exit_group_is_the_root_without_route_final() {
+        let mut held = group("auto", "nl");
+        held.members[0].tag = "nl".into();
+        let mut outer = group("proxy", "nl");
+        outer.members[0].tag = "auto".into();
+        let groups = [held, outer];
+        assert_eq!(exit_group(None, &groups).unwrap().tag, "proxy");
+        assert_eq!(exit_group(Some("auto"), &groups).unwrap().tag, "auto");
     }
 
     #[test]

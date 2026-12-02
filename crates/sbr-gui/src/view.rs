@@ -67,9 +67,10 @@ impl Render for TunnelPage {
         let mean = |f: fn(&Sample) -> f64| recent.iter().map(f).sum::<f64>() / recent.len().max(1) as f64;
         let (down, up) = (mean(|s| s.down), mean(|s| s.up));
 
-        let route = t
-            .groups
-            .first()
+        // The group traffic ends in, not the profile's first group, which
+        // may be an entry selector.
+        let last = self.vpn.as_ref().and_then(|v| v.read(cx).route_final());
+        let route = crate::live::exit_group(last.as_deref(), &t.groups)
             .map(|g| match g.delay {
                 Some(ms) => format!("via {} · {ms} ms", g.now),
                 None => format!("via {}", g.now),
