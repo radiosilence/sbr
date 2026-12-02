@@ -152,7 +152,7 @@ impl SettingsPage {
             .row(
                 Toggle::new("strict", "block traffic outside the tunnel", strict).on_change(move |on, _, cx| {
                     let on = *on;
-                    vpn.update(cx, |v, cx| v.update_settings(None, cx, |s| s.strict = Some(on)))
+                    vpn.update(cx, |v, cx| v.set_strict(on, cx))
                 }),
             )
             .row(note(
@@ -167,15 +167,15 @@ impl SettingsPage {
             let vpn = self.vpn.clone();
             section = section
                 .row(
-                    Toggle::new("kill-switch", "full kill switch", v.settings.kill_switch).on_change(
+                    Toggle::new("kill-switch", "full kill switch", v.include_all_networks()).on_change(
                         move |on, _, cx| {
                             let on = *on;
-                            vpn.update(cx, |v, cx| v.update_settings(None, cx, |s| s.kill_switch = on))
+                            vpn.update(cx, |v, cx| v.set_kill_switch(on, cx))
                         },
                     ),
                 )
                 .row(note(
-                    "also takes connections opened before the tunnel, and nothing leaves while it is down, not even between ios stopping it and reconnecting. turn it off before updating sbr: an update with it on can leave the phone offline until it restarts.",
+                    "also takes connections opened before the tunnel, and nothing leaves while it is down, not even between ios stopping it and reconnecting. turn it off before updating sbr: an update with it on can leave the phone offline until it restarts. reconnects.",
                     look,
                 ));
         }

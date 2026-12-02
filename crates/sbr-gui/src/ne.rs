@@ -334,7 +334,7 @@ impl Manager {
             proto.setProviderConfiguration(Some(&pc));
             // iOS keeps blocking traffic while an update replaces the
             // extension and can strand the device until it restarts, so
-            // there it is the kill switch, asked for apart from strict mode.
+            // there it is the kill switch, an opt-in under strict mode.
             proto.setIncludeAllNetworks(c.include_all_networks);
             proto.setExcludeLocalNetworks(c.include_all_networks && c.allow_local_network);
             proto.setEnforceRoutes(c.leak_protection);

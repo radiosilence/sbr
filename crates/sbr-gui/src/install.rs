@@ -31,8 +31,8 @@ pub struct Settings {
     /// "Block traffic outside the tunnel"; none follows the profile's
     /// `strict_route`.
     pub strict: Option<bool>,
-    /// Under `strict` on iOS, `includeAllNetworks` as well: the full kill
-    /// switch. macOS strict mode always has it.
+    /// Under `strict` set by the user on iOS, `includeAllNetworks` as well:
+    /// the full kill switch. macOS strict mode always has it.
     pub kill_switch: bool,
     /// Under `strict`, let local-network traffic bypass the tunnel.
     pub allow_local_network: bool,
@@ -126,6 +126,19 @@ impl Settings {
         ] {
             d.removeObjectForKey(&NSString::from_str(k));
         }
+    }
+}
+
+const MACOS: bool = cfg!(target_os = "macos");
+
+/// `includeAllNetworks`: strict mode on macOS. On iOS, where an app update
+/// can strand the phone behind it, only the kill switch under strict mode
+/// the user set, never strict mode a profile's `strict_route` turned on.
+fn include_all_networks(strict: bool, set: Option<bool>, kill_switch: bool, macos: bool) -> bool {
+    if macos {
+        strict
+    } else {
+        set == Some(true) && kill_switch
     }
 }
 
@@ -245,11 +258,9 @@ impl Vpn {
         self.settings.strict.unwrap_or(self.profile_strict)
     }
 
-    /// Whether the saved configuration sets `includeAllNetworks`: strict
-    /// mode on macOS, and on iOS strict mode with the kill switch, which an
-    /// app update can strand the phone behind.
+    /// Whether the saved configuration sets `includeAllNetworks`.
     pub fn include_all_networks(&self) -> bool {
-        self.strict() && (cfg!(target_os = "macos") || self.settings.kill_switch)
+        include_all_networks(self.strict(), self.settings.strict, self.settings.kill_switch, MACOS)
     }
 
     /// Change the settings, keep them, and save the configuration so the
@@ -326,7 +337,48 @@ impl Vpn {
 
     /// The TCP stack, applied by reconnecting a running tunnel.
     pub fn set_userspace_tcp(&mut self, on: bool, cx: &mut Context<Self>) {
-        if !self.store(cx, |s| s.userspace_tcp = on) || self.tunnel.read(cx).manager().is_none() {
+        self.reconnecting(cx, |s| s.userspace_tcp = on);
+    }
+
+    /// "Block traffic outside the tunnel". Turning it off turns the kill
+    /// switch off with it, so a profile's `strict_route` never brings it
+    /// back. A change to `includeAllNetworks` reconnects a running tunnel:
+    /// the session keeps the flag it started with, and one left blocking
+    /// through an app update strands the device.
+    pub fn set_strict(&mut self, on: bool, cx: &mut Context<Self>) {
+        let before = self.include_all_networks();
+        let f = |s: &mut Settings| {
+            s.strict = Some(on);
+            s.kill_switch &= on;
+        };
+        if self.include_all_networks_after(f) != before {
+            self.reconnecting(cx, f);
+        } else {
+            self.update_settings(None, cx, f);
+        }
+    }
+
+    /// The full kill switch on iOS: strict mode set, with
+    /// `includeAllNetworks`. Reconnects a running tunnel, so turning it off
+    /// before an update takes effect at once.
+    pub fn set_kill_switch(&mut self, on: bool, cx: &mut Context<Self>) {
+        let strict = self.strict();
+        self.reconnecting(cx, |s| {
+            s.kill_switch = on;
+            s.strict = Some(strict);
+        });
+    }
+
+    fn include_all_networks_after(&self, f: impl FnOnce(&mut Settings)) -> bool {
+        let mut s = self.settings.clone();
+        f(&mut s);
+        include_all_networks(s.strict.unwrap_or(self.profile_strict), s.strict, s.kill_switch, MACOS)
+    }
+
+    /// Change and keep the settings, then save the configuration and
+    /// reconnect a running tunnel so the change applies now.
+    fn reconnecting(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        if !self.store(cx, f) || self.tunnel.read(cx).manager().is_none() {
             return;
         }
         let install = self.install(None, cx);
@@ -741,4 +793,24 @@ async fn erase_tunnel_files(m: Option<&Manager>, cx: &AsyncApp) -> Result<(), St
     let began = wait(m, cx, |s| s != Status::Off).await;
     let ended = wait(m, cx, |s| matches!(s, Status::Off | Status::Invalid)).await;
     if began && ended { Ok(()) } else { Err(failed()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::include_all_networks;
+
+    #[test]
+    fn include_all_networks_on_macos_follows_strict() {
+        assert!(include_all_networks(true, None, false, true));
+        assert!(!include_all_networks(false, Some(false), true, true));
+    }
+
+    #[test]
+    fn include_all_networks_on_ios_needs_the_kill_switch_under_strict_set() {
+        assert!(include_all_networks(true, Some(true), true, false));
+        assert!(!include_all_networks(true, Some(true), false, false));
+        // A profile's strict_route alone never brings it back.
+        assert!(!include_all_networks(true, None, true, false));
+        assert!(!include_all_networks(false, Some(false), true, false));
+    }
 }
