@@ -156,7 +156,11 @@ impl SettingsPage {
                 }),
             )
             .row(note(
-                "sends everything through the tunnel, connections opened before it included, and blocks traffic while it is down. follows the profile's strict_route until set. breaks airdrop and other local traffic.",
+                if cfg!(target_os = "ios") {
+                    "the network can't route traffic around the tunnel, and a tunnel ios stops is started again. traffic still leaves in the moment before it is back. follows the profile's strict_route until set."
+                } else {
+                    "sends everything through the tunnel, connections opened before it included, and blocks traffic while it is down. follows the profile's strict_route until set. breaks airdrop and other local traffic."
+                },
                 look,
             ));
         if strict {
