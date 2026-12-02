@@ -55,6 +55,9 @@ pub struct Tunnel {
     last_path: Mutex<Option<String>>,
     /// This start only erased (`start_option::ERASE`).
     erasing: AtomicBool,
+    /// When the device went to sleep, by the wall clock, which counts the
+    /// time asleep.
+    slept_at: Mutex<Option<SystemTime>>,
 }
 
 const MB: f64 = 1_048_576.0;
@@ -71,6 +74,7 @@ impl Tunnel {
             path_monitor: Mutex::new(None),
             last_path: Mutex::new(None),
             erasing: AtomicBool::new(false),
+            slept_at: Mutex::new(None),
         }
     }
 
@@ -442,6 +446,7 @@ impl Tunnel {
     /// stop until it wakes, so the extension arms no timers of its own.
     pub fn sleep(&self) {
         logs::tunnel().debug("sleep");
+        *self.slept_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(SystemTime::now());
         if let Some(c) = self.core() {
             c.sleep();
         }
@@ -450,14 +455,23 @@ impl Tunnel {
         }
     }
 
-    /// Back from sleep. On the same network nothing is reset or re-probed:
-    /// doing so at every wake (each notification, each unlock) kept a phone's
-    /// radio busy with handshakes and data probes. A different network
-    /// arrives from the path monitor, which resets what is path-bound.
+    /// Back from sleep. Nothing is re-probed: doing so at every wake (each
+    /// notification, each unlock) kept a phone's radio busy with handshakes
+    /// and data probes. After a long sleep, pooled connections and UDP
+    /// sessions are dropped, since their NAT mappings have likely lapsed. A
+    /// different network arrives from the path monitor, which resets and
+    /// re-probes as before.
     pub fn wake(self: &Arc<Self>) {
-        logs::tunnel().debug("wake");
+        let slept = self
+            .slept_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .and_then(|t| t.elapsed().ok());
+        let long = slept.is_none_or(|d| d >= LONG_SLEEP);
+        logs::tunnel().debug(&format!("wake after {:?}", slept.unwrap_or_default()));
         if let Some(c) = self.core() {
-            c.wake();
+            c.wake(long);
         }
         if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             beat.set(|s| s.asleep = false);
@@ -503,6 +517,11 @@ impl Tunnel {
             let line = format!("memory pressure {level} at {mb:.1} MB");
             logs::tunnel().log(Level::Warn, &line, "");
             logs::append(Level::Warn, &line);
+            // A beat now: the heartbeat may be in an idle minute's wait.
+            if let Some(c) = weak.upgrade().and_then(|t| t.core()) {
+                let s = c.stats();
+                save_beat(&s, s.memory_footprint, &mut None, Instant::now());
+            }
             save_recent();
         });
         *self.memory_pressure.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
@@ -512,8 +531,10 @@ impl Tunnel {
         let weak = Arc::downgrade(self);
         let monitor = PathMonitor::start(move |path| {
             let Some(t) = weak.upgrade() else { return };
+            // The gateways tell two networks on one interface apart: moving
+            // from one Wi-Fi to another keeps `en0`.
             let signature = if path.satisfied {
-                path.interfaces.join(",")
+                format!("{} via {}", path.interfaces.join(","), path.gateways.join(","))
             } else {
                 "unsatisfied".to_owned()
             };
@@ -752,6 +773,10 @@ impl Beat {
         self.cv.notify_all();
     }
 }
+
+/// A sleep after which NAT mappings have likely lapsed: past typical UDP
+/// timeouts and the shortest carrier TCP ones.
+const LONG_SLEEP: Duration = Duration::from_secs(120);
 
 /// Sampling while traffic moves.
 const BEAT_ACTIVE: Duration = Duration::from_secs(1);

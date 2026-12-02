@@ -121,10 +121,15 @@ impl GroupEnv {
         self.asleep.store(true, Ordering::Release);
     }
 
-    /// Back from sleep. Nothing is probed now: the next use resumes probing,
-    /// re-measuring first only what has gone stale.
+    /// Back from sleep. Nothing is probed now, and time asleep does not
+    /// count as idle: the next use resumes probing on the interval instead
+    /// of re-measuring every member first. Members whose back-off ran out,
+    /// or groups a network change marked stale, are still checked at once.
     pub fn wake(&self) {
         self.asleep.store(false, Ordering::Release);
+        for g in self.urltests() {
+            g.last_active.store(g.now_ms(), Ordering::Relaxed);
+        }
     }
 
     fn asleep(&self) -> bool {
@@ -408,7 +413,8 @@ impl GroupEnv {
                 groups.iter().find_map(|g| g.url.clone()),
             )
         };
-        if idle {
+        // Asleep, the next use after waking checks members that are due.
+        if idle || self.asleep() {
             return;
         }
         let Some(o) = self.leaf(tag) else { return };
@@ -585,6 +591,9 @@ pub struct UrlTest {
     epoch: Instant,
     /// Milliseconds since `epoch`.
     last_active: AtomicU64,
+    /// A network change came while nothing probed: check everything at the
+    /// next use.
+    stale: AtomicBool,
 }
 
 impl UrlTest {
@@ -627,6 +636,7 @@ impl UrlTest {
             update: Mutex::new(()),
             epoch: Instant::now(),
             last_active: AtomicU64::new(0),
+            stale: AtomicBool::new(false),
         }))
     }
 
@@ -681,7 +691,7 @@ impl UrlTest {
         let mut stop = self.env.shutdown.subscribe();
         // Resuming after a long idle (the history is stale), or with members
         // whose back-off ran out while the group was idle: check now.
-        if self.idle_for() > self.interval || self.members_due() {
+        if self.stale.swap(false, Ordering::AcqRel) || self.idle_for() > self.interval || self.members_due() {
             self.last_active.store(self.now_ms(), Ordering::Relaxed);
             self.url_test(false).await;
         }
@@ -690,10 +700,17 @@ impl UrlTest {
                 _ = tokio::time::sleep(jittered(self.interval)) => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
+            let seen = self.last_active.load(Ordering::Relaxed);
             if self.idle_for() > self.idle_timeout || self.env.asleep() {
                 debug!(group = %self.tag, "idle or asleep, pausing probes");
                 self.looping.store(false, Ordering::Release);
-                return;
+                // A use that came in between, after waking, saw the loop
+                // still running and left it to this one: carry on.
+                let used = self.last_active.load(Ordering::Relaxed) != seen;
+                if !(used && !self.env.asleep() && !self.looping.swap(true, Ordering::AcqRel)) {
+                    return;
+                }
+                continue;
             }
             self.url_test(false).await;
         }
@@ -783,15 +800,15 @@ impl UrlTest {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
-        if self.probing() {
+        if self.probing() && !self.env.asleep() {
             if let Some(me) = self.me.upgrade() {
                 self.env.spawn(async move {
                     me.url_test(true).await;
                 });
             }
         } else {
-            // Stale: the next use re-probes before anything else.
-            self.last_active.store(0, Ordering::Relaxed);
+            // Stale: the next use, after waking, re-probes before anything else.
+            self.stale.store(true, Ordering::Release);
         }
     }
 

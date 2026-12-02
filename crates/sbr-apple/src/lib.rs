@@ -113,6 +113,8 @@ struct Inner {
     config: String,
     /// What host-originated connections are routed as.
     inbound: (Arc<str>, &'static str),
+    /// The device sleeps: every engine started meanwhile starts asleep.
+    asleep: bool,
 }
 
 impl SbrInstance {
@@ -148,7 +150,11 @@ impl Inner {
         self.validate(&options)?;
         let inbound = profile::host_inbound(&options);
         self.running = None;
-        self.running = Some(self.launch.start(options)?);
+        let running = self.launch.start(options)?;
+        if self.asleep {
+            running.engine.sleep();
+        }
+        self.running = Some(running);
         self.config = text.to_owned();
         self.inbound = inbound;
         Ok(())
@@ -416,6 +422,7 @@ pub unsafe extern "C" fn sbr_start_ex(
                 launch,
                 config: text.unwrap_or_default().to_owned(),
                 inbound,
+                asleep: false,
             }),
         }))
     });

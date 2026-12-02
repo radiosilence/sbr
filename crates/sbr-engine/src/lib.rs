@@ -316,11 +316,25 @@ impl Engine {
         self.groups.sleep();
     }
 
-    /// Back from sleep. Unlike a network change nothing is reset or
-    /// re-probed: the path is the one the device slept on (a different one
-    /// arrives as a network change), and re-measuring every member at each
-    /// wake kept a phone's radio busy. The next use resumes probing.
-    pub fn wake(&self) {
+    /// Back from sleep, on the network it slept on (a different one arrives
+    /// as a network change). Nothing is re-probed: re-measuring every member
+    /// at each wake kept a phone's radio busy, and the next use resumes
+    /// probing on its interval. After a `long` sleep, NAT mappings have
+    /// likely lapsed, so pooled connections and UDP sessions are dropped, as
+    /// at a network change; that sends nothing until the next use. What
+    /// failover knows about each member stays.
+    pub fn wake(&self, long: bool) {
+        if long {
+            let udp = self.nat.clear();
+            for o in &self.outbounds {
+                o.network_changed();
+            }
+            crate::tls::network_changed();
+            info!(
+                udp_sessions = udp,
+                "woke after a long sleep: reset path-bound connections"
+            );
+        }
         self.groups.wake();
     }
 

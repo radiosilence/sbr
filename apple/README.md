@@ -68,13 +68,17 @@ The provider:
    it is kept, including a `status` line every five minutes with the
    connections open, bytes moved, connects that succeeded and failed, and
    packets read from the TUN.
-5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the set of physical
-   interfaces changes. `sleep()` stops urltest probing and the heartbeat until `wake()`,
-   so the extension arms no timers of its own while the device sleeps; traffic the
-   system lets through meanwhile starts no probing. `wake()` resets and re-probes
-   nothing: the device woke on the network it slept on (a different one arrives from
-   the path monitor), and re-measuring every member at each wake, each notification
-   and unlock, kept a phone's radio busy. The next use resumes probing.
+5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the physical
+   interfaces or their IPv4 gateways change, so moving from one Wi-Fi network to another
+   counts though both are `en0` (two networks with the same gateway address still look
+   alike). `sleep()` stops urltest probing and the heartbeat until `wake()`, so the
+   extension arms no timers of its own while the device sleeps; traffic the system lets
+   through meanwhile starts no probing, and an engine a profile refresh starts then
+   starts asleep. `wake()` re-probes nothing, and time asleep does not count as idle, so
+   the next use resumes probing on its interval: re-measuring every member at each
+   wake, each notification and unlock, kept a phone's radio busy. After a sleep of two
+   minutes or more it drops pooled connections and UDP sessions, whose NAT mappings have
+   likely lapsed; that sends nothing until the next use.
 6. Answers `SbrRequest` app messages (`groups`, `select`, `stats`, `connections`,
    `closeConnection`, `reload`, `profile`).
    On the app side, call `NETunnelProviderSession.send(_:)`.

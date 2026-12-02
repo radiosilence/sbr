@@ -20,7 +20,13 @@ unsafe extern "C" {
     fn nw_path_enumerate_interfaces(path: Object, enumerator: &DynBlock<dyn Fn(Object) -> u8>);
     fn nw_interface_get_type(interface: Object) -> i32;
     fn nw_interface_get_name(interface: Object) -> *const c_char;
+    fn nw_path_enumerate_gateways(path: Object, enumerator: &DynBlock<dyn Fn(Object) -> u8>);
+    fn nw_endpoint_copy_address_string(endpoint: Object) -> *mut c_char;
     fn nw_release(object: Object);
+}
+
+unsafe extern "C" {
+    fn free(ptr: *mut c_void);
 }
 
 unsafe extern "C" {
@@ -48,6 +54,10 @@ pub struct Path {
     /// Names of the physical interfaces, best first. Our own utun shows up
     /// as `other` and is left out.
     pub interfaces: Vec<String>,
+    /// The path's IPv4 gateways' addresses: which network the interface is
+    /// on. IPv6 routers come and go with their advertisements' lifetimes on
+    /// one network, which would read as changes of network.
+    pub gateways: Vec<String>,
 }
 
 /// Follows the default network path on a serial queue of its own until
@@ -87,15 +97,37 @@ impl PathMonitor {
                 // C `bool` true: keep enumerating. block2 takes no `bool`.
                 1
             });
+            let gateways = Rc::new(RefCell::new(Vec::new()));
+            let into = gateways.clone();
+            let collect_gateway = RcBlock::new(move |gateway: Object| {
+                // SAFETY: the endpoint is valid during the enumeration; the
+                // string is ours to free.
+                unsafe {
+                    let s = nw_endpoint_copy_address_string(gateway);
+                    if !s.is_null() {
+                        let address = CStr::from_ptr(s).to_string_lossy().into_owned();
+                        if !address.contains(':') {
+                            into.borrow_mut().push(address);
+                        }
+                        free(s.cast());
+                    }
+                }
+                1
+            });
             // SAFETY: the path is valid for the duration of the handler.
             let satisfied = unsafe {
                 nw_path_enumerate_interfaces(path, &collect);
+                nw_path_enumerate_gateways(path, &collect_gateway);
                 nw_path_get_status(path) == NW_PATH_STATUS_SATISFIED
             };
             drop(collect);
+            drop(collect_gateway);
+            let mut gateways = gateways.take();
+            gateways.sort();
             on_update(Path {
                 satisfied,
                 interfaces: interfaces.take(),
+                gateways,
             });
         });
         // SAFETY: the monitor copies the block.

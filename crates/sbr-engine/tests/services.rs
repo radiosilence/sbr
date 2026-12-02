@@ -756,11 +756,25 @@ async fn urltest_rests_while_the_device_sleeps() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(probe_hits.load(Ordering::SeqCst), asleep, "no probes while asleep");
 
-    i.engine.wake();
+    i.engine.wake(true);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(probe_hits.load(Ordering::SeqCst), asleep, "waking re-probes nothing");
+
+    // Asleep again for longer than the interval: time asleep is not
+    // idleness, so the first use after waking resumes probing on the
+    // interval rather than re-measuring every member first.
+    i.engine.sleep();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    i.engine.wake(false);
+    let before = probe_hits.load(Ordering::SeqCst);
     echo_once().await;
     assert!(g.probing(), "the next use resumes probing");
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        before,
+        "no re-measuring at the first use"
+    );
+    i.shutdown();
 }
 
 #[tokio::test]
