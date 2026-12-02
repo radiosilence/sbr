@@ -31,7 +31,9 @@ pub struct Settings {
     /// "Block traffic outside the tunnel"; none follows the profile's
     /// `strict_route`.
     pub strict: Option<bool>,
-    /// Under `strict`, let local-network traffic bypass the tunnel.
+    /// Under `strict`, let local-network traffic bypass the tunnel. On by
+    /// default: strict mode otherwise breaks AirPlay, printers and LAN
+    /// servers.
     pub allow_local_network: bool,
     /// Connect on demand everywhere but `trusted_networks`.
     pub auto_connect: bool,
@@ -45,7 +47,11 @@ pub struct Settings {
 }
 
 const STRICT: &str = "strict";
-const ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
+/// Under a key of its own since it defaults on: every save wrote
+/// `allowLocalNetwork`, false for anyone who never touched it, while it did
+/// nothing on iOS.
+const ALLOW_LOCAL_NETWORK: &str = "localNetwork";
+const OLD_ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
 const AUTO_CONNECT: &str = "autoConnect";
 const TRUSTED_NETWORKS: &str = "trustedNetworks";
 const USERSPACE_TCP: &str = "tcpStackUserspace";
@@ -56,7 +62,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             strict: None,
-            allow_local_network: false,
+            allow_local_network: true,
             auto_connect: false,
             trusted_networks: Vec::new(),
             userspace_tcp: true,
@@ -73,7 +79,7 @@ impl Settings {
         let has = |k: &str| d.objectForKey(&key(k)).is_some();
         Settings {
             strict: has(STRICT).then(|| d.boolForKey(&key(STRICT))),
-            allow_local_network: d.boolForKey(&key(ALLOW_LOCAL_NETWORK)),
+            allow_local_network: !has(ALLOW_LOCAL_NETWORK) || d.boolForKey(&key(ALLOW_LOCAL_NETWORK)),
             auto_connect: d.boolForKey(&key(AUTO_CONNECT)),
             trusted_networks: d
                 .stringArrayForKey(&key(TRUSTED_NETWORKS))
@@ -110,6 +116,7 @@ impl Settings {
         for k in [
             STRICT,
             ALLOW_LOCAL_NETWORK,
+            OLD_ALLOW_LOCAL_NETWORK,
             AUTO_CONNECT,
             TRUSTED_NETWORKS,
             USERSPACE_TCP,

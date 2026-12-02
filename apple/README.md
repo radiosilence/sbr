@@ -143,7 +143,7 @@ either way. It stays off otherwise because it breaks local traffic.
 | property | strict | why |
 |---|---|---|
 | `includeAllNetworks` | on | Everything enters the tunnel, connections opened before it came up included, and nothing leaves while the tunnel is down. |
-| `excludeLocalNetworks` | off; on with "allow local network" | It exempts whatever the current network calls local. TunnelCrack's LocalNet attack declares public ranges local to take them out of the tunnel. |
+| `excludeLocalNetworks` | on with "allow local network", which the sbr app turns on by default; off without it | It exempts whatever the current network calls local. TunnelCrack's LocalNet attack declares public ranges local to take them out of the tunnel. |
 | `enforceRoutes` | on | The tunnel's routes win over more specific ones the network pushes (DHCP option 121, TunnelVision; LocalNet). |
 
 On iOS and tvOS strict mode is `enforceRoutes` and an on-demand rule that restarts a
@@ -158,7 +158,9 @@ APNs (`excludeAPNs`, `excludeCellularServices`, left at their defaults), and Pro
 IVPN report Apple-service traffic leaving regardless.
 
 Strict mode stops AirDrop, CarPlay, AirPlay and LAN servers on iOS and macOS. "Allow
-local network" restores them at the cost of the LocalNet protection. A narrower
+local network" restores them at the cost of the LocalNet protection, and the sbr app
+has it on by default; turn it off on a network you do not trust. It sets
+`excludeLocalNetworks`, which applies under `enforceRoutes` as well, so on iOS too. A narrower
 alternative is `route_exclude_address` with the LAN's own prefix in the profile, which
 exempts only that range; whether excluded routes are honoured under
 `includeAllNetworks` is unverified (see the matrix below).

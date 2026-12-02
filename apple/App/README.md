@@ -174,7 +174,8 @@ new route. The profiles tab lists the rules for deleting.
 `strict_route` until the user changes it, and is off for profiles without it,
 because it stops AirDrop, CarPlay, AirPlay and LAN servers and can leave the
 device offline during an app update. On iOS and macOS, **allow local network**
-under it lets local traffic bypass the tunnel again. tvOS gets only the route
+under it, on by default, lets local traffic bypass the tunnel again
+(`excludeLocalNetworks`); turning it off keeps the LocalNet protection. tvOS gets only the route
 enforcement, so a LAN server stays reachable there only through a
 `route_exclude_address` entry in the profile. Changes apply on reconnect.
 

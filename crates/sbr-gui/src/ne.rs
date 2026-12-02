@@ -215,7 +215,7 @@ pub struct Configuration {
     /// `enforceRoutes`, and on macOS `includeAllNetworks`: SbrKit's
     /// `Sbr.applyLeakProtection`.
     pub leak_protection: bool,
-    /// Under leak protection on macOS, `excludeLocalNetworks`.
+    /// Under leak protection on iOS and macOS, `excludeLocalNetworks`.
     pub allow_local_network: bool,
     /// On-demand rules: off on these Wi-Fi networks, on everywhere else.
     /// None for no rules.
@@ -335,10 +335,11 @@ impl Manager {
             // extension and can strand the device until it restarts, so
             // there strict mode is enforced routes and on demand only.
             #[cfg(target_os = "macos")]
-            {
-                proto.setIncludeAllNetworks(c.leak_protection);
-                proto.setExcludeLocalNetworks(c.leak_protection && c.allow_local_network);
-            }
+            proto.setIncludeAllNetworks(c.leak_protection);
+            // Applies under enforceRoutes as well as includeAllNetworks, so
+            // on iOS too.
+            #[cfg(not(target_os = "tvos"))]
+            proto.setExcludeLocalNetworks(c.leak_protection && c.allow_local_network);
             proto.setEnforceRoutes(c.leak_protection);
             self.0.setProtocolConfiguration(Some(&proto));
             self.0.setLocalizedDescription(Some(&NSString::from_str("sbr")));
