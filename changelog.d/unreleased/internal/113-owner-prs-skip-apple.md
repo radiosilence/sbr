@@ -1,0 +1,1 @@
+- **The owner's pull requests skip the macOS build in CI.** Main builds it on every merge; other contributors' pull requests still run it.

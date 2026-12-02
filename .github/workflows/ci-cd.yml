@@ -209,12 +209,17 @@ jobs:
   # A release push skips it: its pull request ran it on the same tree, and
   # `Release (macOS)` builds the xcframework TestFlight takes, so the release
   # holds one macOS runner while the checks run rather than two.
+  #
+  # The owner's own pull requests skip it too: they are merged once reviewed
+  # and tested on main, whose run builds this anyway (CLAUDE.md), and the few
+  # macOS runners are better spent on main's TestFlight builds. Anyone
+  # else's pull request runs it.
   apple:
     name: Apple
     runs-on: macos-latest
     timeout-minutes: 150
     needs: changes
-    if: ${{ !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true') }}
+    if: ${{ !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true') && !(github.event_name == 'pull_request' && github.event.pull_request.author_association == 'OWNER') }}
     env:
       # The app has no Catalyst target; the slices build for nothing.
       SBR_SKIP_CATALYST: "1"
