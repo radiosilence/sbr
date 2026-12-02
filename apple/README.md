@@ -414,8 +414,7 @@ Submitting is never started by a merge.
 `cargo fmt`, clippy and the tests on Linux, and the `Apple` job, which runs
 everything that needs a Mac on one runner: clippy and the tests (with
 sing-box, Xray and hysteria from Homebrew so the interop tests run), then the
-xcframework (no Catalyst) and the app unsigned for iOS, tvOS and macOS. A change to the app's Swift also runs the `Swift`
-job, which type-checks the iOS app's and widgets' Swift against the SDK without the xcframework, in a minute or two. Every push to `main` also calls `ios.yml` at
+xcframework (no Catalyst) and the app unsigned for iOS, tvOS and macOS. Every push to `main` also calls `ios.yml` at
 once, alongside the checks rather than after them, which builds its own xcframework, archives the iOS app and uploads it
 to TestFlight for the internal testers: a broken build is a tap away from the previous one. A release's iOS and tvOS
 builds wait for every check to pass and go to the public group and beta review. `ios.yml` can also be run by hand to
