@@ -65,7 +65,6 @@ jobs:
       release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
       deps: ${{ steps.deps.outputs.deps }}
-      swift: ${{ steps.swift.outputs.swift }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,20 +123,6 @@ jobs:
             fi
           fi
           echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
-      # Whether the Swift type-check runs: a change to the app's Swift or to
-      # CI, against the first parent; a manual run, or a diff that cannot be
-      # worked out, runs it.
-      - id: swift
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          swift=true
-          if [ "$EVENT" != workflow_dispatch ] && files=$(git diff --name-only HEAD^1 HEAD); then
-            if ! printf '%s\n' "$files" | grep -E '^apple/App/.*\.swift$|^\.github/' > /dev/null; then
-              swift=false
-            fi
-          fi
-          echo "swift=$swift" | tee -a "$GITHUB_OUTPUT"
 
   # GitHub has no priority among its runners, and the account's few macOS ones
   # are what a release waits on. A release cancels this repository's pull
@@ -404,48 +389,12 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
 
-  # The app's Swift on its own, in a minute or two, so a mistake in it is
-  # reported long before the `Apple` job reaches Xcode. Nothing here imports
-  # the Rust libraries (sbr-gui finds `SbrLiveActivity` by name at run time),
-  # so no xcframework is needed: each target's sources are type-checked
-  # against the iOS SDK at its deployment target, in Swift 5 mode as
-  # project.yml builds them. The tvOS app needs SbrKit and its bridging
-  # header, so the `Apple` job alone builds it.
-  swift:
-    name: Swift
-    runs-on: macos-latest
-    timeout-minutes: 15
-    needs: changes
-    if: needs.changes.outputs.swift == 'true'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Type-check the iOS app's and widgets' Swift
-        working-directory: apple/App
-        run: |
-          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
-          check() {
-            local name=$1 target=$2; shift 2
-            echo "::group::$name ($target)"
-            if xcrun swiftc -typecheck -parse-as-library -swift-version 5 \
-              -module-name "$name" -sdk "$sdk" -target "arm64-apple-ios$target" "$@"; then
-              echo "::endgroup::"
-            else
-              echo "::endgroup::"
-              echo "::error::$name's Swift does not type-check"
-              return 1
-            fi
-          }
-          status=0
-          check SbrLiveActivity 26.0 LiveActivity/*.swift || status=1
-          check SbrWidgets 18.0 Widgets/*.swift Shared/*.swift LiveActivity/TunnelActivity.swift || status=1
-          exit $status
-
   # The one status a ruleset needs to require.
   checks:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, actionlint, fmt, linux, apple, swift, changelog, audit, cli]
+    needs: [changes, actionlint, fmt, linux, apple, changelog, audit, cli]
     if: always()
     steps:
       - env:
