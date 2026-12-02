@@ -207,8 +207,8 @@ only the saved VPN configuration and so also runs in the widget extension.
 ## Live Activity
 
 On iOS, while the tunnel is up, the lock screen and the Dynamic Island show
-it: on or reconnecting and for how long, the profile, the exit (the outbound
-the first group resolves to), the public address traffic leaves with and its
+it: on or reconnecting and for how long, the profile, the exit (what the
+route's final outbound resolves to through the running groups), the public address traffic leaves with and its
 country's flag, and the entry (the server the device dials: the first hop of
 the exit's `detour` chain, or a WireGuard endpoint's peer).
 
