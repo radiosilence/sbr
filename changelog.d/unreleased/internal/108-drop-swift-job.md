@@ -1,0 +1,1 @@
+- **No separate Swift type-check in CI.** The `Apple` job builds every app target with Xcode, so the quicker check only took a scarce macOS runner.
