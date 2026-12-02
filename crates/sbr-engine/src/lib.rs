@@ -311,17 +311,21 @@ impl Engine {
     }
 
     /// The device is going to sleep: scheduled probing stops until
-    /// [`Self::wake`], and every connection idle for [`SHED_IDLE`] is closed,
-    /// so nothing is kept alive through the night: no TCP keep-alives, no
-    /// QUIC pings, and the pooled sessions they held close on their own idle
-    /// timers. Connections still moving data (music, a download) stay, as
-    /// does what failover knows. Reconnecting when something next needs the
-    /// network costs one handshake; keeping idle connections alive costs a
-    /// radio wake-up every few seconds to minutes each.
+    /// [`Self::wake`]. On a phone every connection idle for [`SHED_IDLE`] is
+    /// closed too, so nothing is kept alive while it sleeps: no TCP
+    /// keep-alives, no QUIC pings, and the pooled sessions they held close on
+    /// their own idle timers. Connections still moving data (music, a
+    /// download) stay, as does what failover knows. The app whose connection
+    /// it was reconnects when it next has something to send, at the cost of a
+    /// handshake; kept alive, each idle connection costs a radio wake-up
+    /// every few seconds to minutes. A quiet session that would have outlived
+    /// the sleep (an idle SSH shell) is closed too: that is the trade.
     pub fn sleep(&self) {
         self.groups.sleep();
-        let shed = self.tracker.close_idle(SHED_IDLE);
-        info!(closed = shed, "asleep: closed idle connections");
+        if MOBILE {
+            let shed = self.tracker.close_idle(SHED_IDLE);
+            info!(closed = shed, "asleep: closed idle connections");
+        }
     }
 
     /// Back from sleep, on the network it slept on (a different one arrives
@@ -329,8 +333,9 @@ impl Engine {
     /// at each wake kept a phone's radio busy, and the next use resumes
     /// probing on its interval. After a `long` sleep, NAT mappings have
     /// likely lapsed, so pooled connections and UDP sessions are dropped, as
-    /// at a network change; that sends nothing until the next use. What
-    /// failover knows about each member stays.
+    /// at a network change, which sends nothing until the next use; and what
+    /// proved each member is forgotten, since the monotonic clock its age is
+    /// kept on stood still while the device slept. Degradations stay.
     pub fn wake(&self, long: bool) {
         if long {
             let udp = self.nat.clear();
@@ -338,6 +343,7 @@ impl Engine {
                 o.network_changed();
             }
             crate::tls::network_changed();
+            self.groups.health.forget_proofs();
             info!(
                 udp_sessions = udp,
                 "woke after a long sleep: reset path-bound connections"

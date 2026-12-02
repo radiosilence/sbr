@@ -415,6 +415,14 @@ impl Health {
     pub fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
+
+    /// After a long sleep: how long ago a member proved itself is unknown,
+    /// since `Instant` stops while the device sleeps.
+    pub fn forget_proofs(&self) {
+        for r in self.0.lock().unwrap().values_mut() {
+            r.proven = None;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -470,6 +478,13 @@ impl Activity {
             self.armed.store(true, Ordering::Relaxed);
             self.notify.notify_one();
         }
+    }
+
+    /// When bytes last moved either way ([`now_ms`]); 0 if never.
+    pub fn last_ms(&self) -> u64 {
+        self.last_up
+            .load(Ordering::Relaxed)
+            .max(self.last_down.load(Ordering::Relaxed))
     }
 
     /// The remote sent data within `within`.
@@ -730,6 +745,19 @@ mod tests {
         }
         assert!(r.degraded().is_some());
         assert!(!r.proven_within(t + 3 * S, ttl));
+
+        // After a long sleep the proofs' ages are unknown: forgotten, and a
+        // degradation stays.
+        let h = Health::default();
+        h.with("a", |r| r.success(t));
+        h.with("b", |r| {
+            for d in ["1", "2", "3"] {
+                r.report(t, Signal::Reset, d, None);
+            }
+        });
+        h.forget_proofs();
+        assert!(!h.with("a", |r| r.proven_within(t + S, ttl)));
+        assert!(h.degraded("b").is_some());
     }
 
     #[test]

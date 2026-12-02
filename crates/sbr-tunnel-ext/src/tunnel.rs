@@ -49,15 +49,16 @@ pub struct Tunnel {
     state: Mutex<State>,
     /// Bumped to cancel the pending refresh.
     refresh: (Mutex<u64>, Condvar),
-    heartbeat: Mutex<Option<Arc<Beat>>>,
+    heartbeat: Mutex<Option<(Arc<Beat>, std::thread::JoinHandle<()>)>>,
     memory_pressure: Mutex<Option<MemoryPressure>>,
     path_monitor: Mutex<Option<PathMonitor>>,
     last_path: Mutex<Option<String>>,
     /// This start only erased (`start_option::ERASE`).
     erasing: AtomicBool,
     /// When the device went to sleep, by the wall clock, which counts the
-    /// time asleep.
-    slept_at: Mutex<Option<SystemTime>>,
+    /// time asleep, under the number of sleeps so far: a wake runs on a
+    /// thread of its own and applies only if no sleep came after it.
+    power: Mutex<(u64, Option<SystemTime>)>,
 }
 
 const MB: f64 = 1_048_576.0;
@@ -74,7 +75,7 @@ impl Tunnel {
             path_monitor: Mutex::new(None),
             last_path: Mutex::new(None),
             erasing: AtomicBool::new(false),
-            slept_at: Mutex::new(None),
+            power: Mutex::new((0, None)),
         }
     }
 
@@ -446,12 +447,23 @@ impl Tunnel {
     /// stop until it wakes, so the extension arms no timers of its own.
     pub fn sleep(&self) {
         logs::tunnel().debug("sleep");
-        *self.slept_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(SystemTime::now());
+        let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
+        *power = (power.0 + 1, Some(SystemTime::now()));
         if let Some(c) = self.core() {
             c.sleep();
         }
-        if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            beat.set(|s| s.asleep = true);
+        self.beat_asleep(true);
+    }
+
+    /// How many times the device has gone to sleep: what a wake, which runs
+    /// later on a thread of its own, is checked against.
+    pub fn sleeps(&self) -> u64 {
+        self.power.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn beat_asleep(&self, asleep: bool) {
+        if let Some((beat, _)) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            beat.set(|s| s.asleep = asleep);
         }
     }
 
@@ -461,20 +473,23 @@ impl Tunnel {
     /// sessions are dropped, since their NAT mappings have likely lapsed. A
     /// different network arrives from the path monitor, which resets and
     /// re-probes as before.
-    pub fn wake(self: &Arc<Self>) {
-        let slept = self
-            .slept_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .and_then(|t| t.elapsed().ok());
-        let long = slept.is_none_or(|d| d >= LONG_SLEEP);
-        logs::tunnel().debug(&format!("wake after {:?}", slept.unwrap_or_default()));
-        if let Some(c) = self.core() {
-            c.wake(long);
-        }
-        if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            beat.set(|s| s.asleep = false);
+    ///
+    /// `sleeps` is [`Self::sleeps`] when the system called wake: a sleep that
+    /// came after it, before this thread ran, makes it stale.
+    pub fn wake(self: &Arc<Self>, sleeps: u64) {
+        {
+            let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
+            if power.0 != sleeps {
+                logs::tunnel().debug("wake overtaken by a sleep: ignored");
+                return;
+            }
+            let slept = power.1.take().and_then(|t| t.elapsed().ok());
+            let long = slept.is_none_or(|d| d >= LONG_SLEEP);
+            logs::tunnel().debug(&format!("wake after {:?}", slept.unwrap_or_default()));
+            if let Some(c) = self.core() {
+                c.wake(long);
+            }
+            self.beat_asleep(false);
         }
         // The refresh wait may have been suspended along with the extension.
         self.schedule_refresh(None);
@@ -482,11 +497,16 @@ impl Tunnel {
 
     // Heartbeat and memory pressure.
 
+    /// Stops the heartbeat and waits for its thread, so no beat is written
+    /// after the caller removes the file (which would read as an abnormal
+    /// end at the next start).
     fn stop_heartbeat(&self) {
-        if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            beat.set(|s| s.stopped = true);
-        }
         *self.memory_pressure.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let running = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((beat, thread)) = running {
+            beat.set(|s| s.stopped = true);
+            let _ = thread.join();
+        }
     }
 
     /// Records the extension's state for the next start to report: iOS
@@ -499,12 +519,16 @@ impl Tunnel {
     fn start_heartbeat(self: &Arc<Self>) {
         self.stop_heartbeat();
         let beat = Arc::new(Beat::default());
-        *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some(beat.clone());
         let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("sbr-heartbeat".into())
-            .spawn(move || run_heartbeat(&beat, &weak))
-            .ok();
+        let thread = {
+            let beat = beat.clone();
+            std::thread::Builder::new()
+                .name("sbr-heartbeat".into())
+                .spawn(move || run_heartbeat(&beat, &weak))
+        };
+        if let Ok(thread) = thread {
+            *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some((beat, thread));
+        }
         // The system warns before it kills a process for memory; record when.
         let weak = Arc::downgrade(self);
         let watch = MemoryPressure::watch(move |critical| {
@@ -517,8 +541,12 @@ impl Tunnel {
             let line = format!("memory pressure {level} at {mb:.1} MB");
             logs::tunnel().log(Level::Warn, &line, "");
             logs::append(Level::Warn, &line);
-            // A beat now: the heartbeat may be in an idle minute's wait.
-            if let Some(c) = weak.upgrade().and_then(|t| t.core()) {
+            // A beat now: the heartbeat may be in an idle minute's wait. Not
+            // once it has stopped: the file is gone for a reason then.
+            if let Some(t) = weak.upgrade()
+                && t.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                && let Some(c) = t.core()
+            {
                 let s = c.stats();
                 save_beat(&s, s.memory_footprint, &mut None, Instant::now());
             }
@@ -531,18 +559,10 @@ impl Tunnel {
         let weak = Arc::downgrade(self);
         let monitor = PathMonitor::start(move |path| {
             let Some(t) = weak.upgrade() else { return };
-            // The gateways tell two networks on one interface apart: moving
-            // from one Wi-Fi to another keeps `en0`.
-            let signature = if path.satisfied {
-                format!("{} via {}", path.interfaces.join(","), path.gateways.join(","))
-            } else {
-                "unsatisfied".to_owned()
-            };
-            let last = t
-                .last_path
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replace(signature.clone());
+            let mut seen = t.last_path.lock().unwrap_or_else(|e| e.into_inner());
+            let signature = path_signature(&path, seen.as_deref());
+            let last = seen.replace(signature.clone());
+            drop(seen);
             // With includeAllNetworks the extension's own sockets are not
             // reliably exempt from its tunnel, so pin them to the physical
             // path, as desktop auto_route does.
@@ -772,6 +792,26 @@ impl Beat {
         f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
         self.cv.notify_all();
     }
+}
+
+/// What tells one network from another: the physical interfaces and their
+/// IPv4 gateways, since moving from one Wi-Fi to another keeps `en0`. A
+/// report without gateways on the same interfaces as `last`, as while DHCP
+/// is still answering, keeps the gateways `last` had, so it does not read as
+/// a change and then another.
+fn path_signature(path: &crate::watch::Path, last: Option<&str>) -> String {
+    if !path.satisfied {
+        return "unsatisfied".to_owned();
+    }
+    let interfaces = path.interfaces.join(",");
+    let gateways = if path.gateways.is_empty() {
+        last.and_then(|l| l.strip_prefix(&format!("{interfaces} via ")))
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        path.gateways.join(",")
+    };
+    format!("{interfaces} via {gateways}")
 }
 
 /// A sleep after which NAT mappings have likely lapsed: past typical UDP

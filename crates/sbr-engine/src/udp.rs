@@ -381,6 +381,7 @@ impl Engine {
                             };
                             last.store(now_ms(epoch), Ordering::Relaxed);
                             tracked.add_down(n);
+                            tracked.touch();
                             // Report replies from the address the client asked for, so
                             // SOCKS5 clients that sent to a domain recognise them.
                             let from = unmap(from);
@@ -418,6 +419,7 @@ impl Engine {
                             options.apply(&dest)
                         };
                         reg.conn.add_up(payload.len());
+                        reg.conn.touch();
                         if let Err(e) = conn.send_to(&payload, &target).await {
                             debug!(dest = %target, error = %e, "udp send failed");
                             if matches!(

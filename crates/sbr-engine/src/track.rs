@@ -32,8 +32,8 @@ pub struct Conn {
     pub start: SystemTime,
     pub up: AtomicU64,
     pub down: AtomicU64,
-    /// When bytes last moved either way, or the connection opened
-    /// ([`crate::health::now_ms`]).
+    /// When the connection opened, or a UDP session last moved bytes
+    /// ([`crate::health::now_ms`]). TCP relays keep theirs in `activity`.
     last: AtomicU64,
     /// Relay timing for passive health checks (TCP only).
     pub activity: crate::health::Activity,
@@ -57,12 +57,18 @@ impl Conn {
     #[inline]
     fn add(&self, counter: &AtomicU64, n: usize) {
         counter.store(counter.load(Ordering::Relaxed) + n as u64, Ordering::Relaxed);
+    }
+
+    /// A UDP session moved bytes. TCP relays record it in `activity`, which
+    /// they update per chunk already.
+    #[inline]
+    pub fn touch(&self) {
         self.last.store(crate::health::now_ms(), Ordering::Relaxed);
     }
 
     /// How long since bytes last moved either way (or since it opened).
     pub fn idle_for(&self) -> std::time::Duration {
-        let last = self.last.load(Ordering::Relaxed);
+        let last = self.last.load(Ordering::Relaxed).max(self.activity.last_ms());
         std::time::Duration::from_millis(crate::health::now_ms().saturating_sub(last))
     }
 
@@ -414,6 +420,7 @@ mod tests {
         tokio::time::sleep(ms(80)).await;
         let (_fresh, fresh_closed) = t.register(meta(), vec![], None);
         busy.conn.add_down(1);
+        busy.conn.activity.on_down();
         assert!(idle.conn.idle_for() >= ms(80));
         assert!(busy.conn.idle_for() < ms(80));
 

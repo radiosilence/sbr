@@ -119,16 +119,31 @@ impl GroupEnv {
     /// no radio for them.
     pub fn sleep(&self) {
         self.asleep.store(true, Ordering::Release);
+        for g in self.urltests() {
+            g.idle_at_sleep
+                .store(g.idle_for().as_millis() as u64, Ordering::Relaxed);
+        }
     }
 
-    /// Back from sleep. Nothing is probed now, and time asleep does not
-    /// count as idle: the next use resumes probing on the interval instead
-    /// of re-measuring every member first. Members whose back-off ran out,
-    /// or groups a network change marked stale, are still checked at once.
+    /// Back from sleep. Time asleep does not count as idle (the uptime clock
+    /// runs through the brief wakes in between), so a group in use when the
+    /// device slept resumes probing on its interval at the next use, instead
+    /// of re-measuring every member first; one idle before it is as idle as
+    /// it was. A group a network change marked stale while asleep is
+    /// re-probed now if its loop runs, else at its next use.
     pub fn wake(&self) {
         self.asleep.store(false, Ordering::Release);
         for g in self.urltests() {
-            g.last_active.store(g.now_ms(), Ordering::Relaxed);
+            let idle = g.idle_at_sleep.load(Ordering::Relaxed);
+            g.last_active.store(g.now_ms().saturating_sub(idle), Ordering::Relaxed);
+            if g.probing()
+                && g.stale.swap(false, Ordering::AcqRel)
+                && let Some(me) = g.me.upgrade()
+            {
+                self.spawn(async move {
+                    me.url_test(true).await;
+                });
+            }
         }
     }
 
@@ -591,9 +606,11 @@ pub struct UrlTest {
     epoch: Instant,
     /// Milliseconds since `epoch`.
     last_active: AtomicU64,
-    /// A network change came while nothing probed: check everything at the
-    /// next use.
+    /// A network change came while nothing probed, or while asleep: check
+    /// everything, fresh or not, at the next chance.
     stale: AtomicBool,
+    /// How idle the group was when the device went to sleep, in ms.
+    idle_at_sleep: AtomicU64,
 }
 
 impl UrlTest {
@@ -637,6 +654,7 @@ impl UrlTest {
             epoch: Instant::now(),
             last_active: AtomicU64::new(0),
             stale: AtomicBool::new(false),
+            idle_at_sleep: AtomicU64::new(0),
         }))
     }
 
@@ -691,9 +709,10 @@ impl UrlTest {
         let mut stop = self.env.shutdown.subscribe();
         // Resuming after a long idle (the history is stale), or with members
         // whose back-off ran out while the group was idle: check now.
-        if self.stale.swap(false, Ordering::AcqRel) || self.idle_for() > self.interval || self.members_due() {
+        let stale = self.stale.swap(false, Ordering::AcqRel);
+        if stale || self.idle_for() > self.interval || self.members_due() {
             self.last_active.store(self.now_ms(), Ordering::Relaxed);
-            self.url_test(false).await;
+            self.url_test(stale).await;
         }
         loop {
             tokio::select! {
@@ -712,7 +731,8 @@ impl UrlTest {
                 }
                 continue;
             }
-            self.url_test(false).await;
+            let stale = self.stale.swap(false, Ordering::AcqRel);
+            self.url_test(stale).await;
         }
     }
 

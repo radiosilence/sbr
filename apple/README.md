@@ -74,15 +74,20 @@ The provider:
    alike). `sleep()` stops urltest probing and the heartbeat until `wake()`, so the
    extension arms no timers of its own while the device sleeps; traffic the system lets
    through meanwhile starts no probing, and an engine a profile refresh starts then
-   starts asleep. Going to sleep also closes every connection that has moved nothing
-   for 30 s, so nothing is kept alive while the device sleeps (no TCP keep-alives, no
-   QUIC pings, and the pooled sessions they held close on their idle timers); one still
-   moving data, such as music or a download, stays. The app whose connection it was
-   reconnects when it next has something to send, which costs one handshake. `wake()` re-probes nothing, and time asleep does not count as idle, so
+   starts asleep. On iOS and tvOS, going to sleep also closes every connection that has
+   moved nothing for 30 s, so nothing is kept alive while the device sleeps (no TCP
+   keep-alives, no QUIC pings, and the pooled sessions they held close on their idle
+   timers); one still moving data, such as music or a download, stays. The app whose
+   connection it was reconnects when it next has something to send, which costs one
+   handshake; a quiet session that would have outlived the sleep, such as an idle SSH
+   shell, is closed too. A wake and a sleep apply in the order the system called them. `wake()` re-probes nothing, and time asleep does not count as idle, so
    the next use resumes probing on its interval: re-measuring every member at each
    wake, each notification and unlock, kept a phone's radio busy. After a sleep of two
    minutes or more it drops pooled connections and UDP sessions, whose NAT mappings have
-   likely lapsed; that sends nothing until the next use.
+   likely lapsed, and forgets which members proved themselves when, since the clock
+   that ages those proofs stood still; that sends nothing until the next use. A report
+   that has no gateway yet, as while DHCP answers, keeps the last one, so joining a
+   network does not count as two changes.
 6. Answers `SbrRequest` app messages (`groups`, `select`, `stats`, `connections`,
    `closeConnection`, `reload`, `profile`).
    On the app side, call `NETunnelProviderSession.send(_:)`.

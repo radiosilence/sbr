@@ -760,9 +760,10 @@ async fn urltest_rests_while_the_device_sleeps() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(probe_hits.load(Ordering::SeqCst), asleep, "waking re-probes nothing");
 
-    // Asleep again for longer than the interval: time asleep is not
+    // In use, then asleep for longer than the interval: time asleep is not
     // idleness, so the first use after waking resumes probing on the
     // interval rather than re-measuring every member first.
+    echo_once().await;
     i.engine.sleep();
     tokio::time::sleep(Duration::from_millis(600)).await;
     i.engine.wake(false);
@@ -774,6 +775,53 @@ async fn urltest_rests_while_the_device_sleeps() {
         before,
         "no re-measuring at the first use"
     );
+    i.shutdown();
+}
+
+/// A network change while asleep is not probed then; at wake, a group still
+/// probing re-measures every member at once.
+#[tokio::test]
+async fn urltest_reprobes_at_wake_after_a_network_change_asleep() {
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let web = no_content_server(probe_hits.clone()).await;
+    let fast = slow_proxy(Duration::from_millis(10), Default::default()).await;
+    let target = echo().await;
+    let cfg = format!(
+        r#"{{"log":{{"level":"error"}},
+        "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+        "outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["fast"],"url":"http://127.0.0.1:{web}/generate_204",
+              "interval":"10s","idle_timeout":"30s"}},
+            {{"type":"http","tag":"fast","server":"127.0.0.1","server_port":{fast}}}]}}"#
+    );
+    let i = start(&cfg, Settings::default()).await;
+    let g = i.engine.groups().urltest("auto").unwrap().clone();
+    let mut c = socks_connect(port(&i, "in"), "127.0.0.1", target.port()).await;
+    c.write_all(b"ping").await.unwrap();
+    let mut b = [0u8; 4];
+    c.read_exact(&mut b).await.unwrap();
+    drop(c);
+    assert!(g.probing(), "touched by the connection");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = probe_hits.load(Ordering::SeqCst);
+
+    // The loop is in its 10 s wait: asleep, a network change only marks it.
+    i.engine.sleep();
+    i.engine.network_changed();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(probe_hits.load(Ordering::SeqCst), before, "nothing probed asleep");
+    assert!(g.probing(), "the loop waits out its round");
+
+    i.engine.wake(false);
+    let mut probed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if probe_hits.load(Ordering::SeqCst) > before {
+            probed = true;
+            break;
+        }
+    }
+    assert!(probed, "re-probed at wake, not at the loop's next round");
     i.shutdown();
 }
 
