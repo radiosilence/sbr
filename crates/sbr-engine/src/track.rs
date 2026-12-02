@@ -32,6 +32,9 @@ pub struct Conn {
     pub start: SystemTime,
     pub up: AtomicU64,
     pub down: AtomicU64,
+    /// When bytes last moved either way, or the connection opened
+    /// ([`crate::health::now_ms`]).
+    last: AtomicU64,
     /// Relay timing for passive health checks (TCP only).
     pub activity: crate::health::Activity,
     cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -52,18 +55,25 @@ impl Conn {
     /// Single writer per counter: the relay task. A plain load+store avoids a
     /// locked RMW on every chunk.
     #[inline]
-    fn add(counter: &AtomicU64, n: usize) {
+    fn add(&self, counter: &AtomicU64, n: usize) {
         counter.store(counter.load(Ordering::Relaxed) + n as u64, Ordering::Relaxed);
+        self.last.store(crate::health::now_ms(), Ordering::Relaxed);
+    }
+
+    /// How long since bytes last moved either way (or since it opened).
+    pub fn idle_for(&self) -> std::time::Duration {
+        let last = self.last.load(Ordering::Relaxed);
+        std::time::Duration::from_millis(crate::health::now_ms().saturating_sub(last))
     }
 
     #[inline]
     pub fn add_up(&self, n: usize) {
-        Self::add(&self.up, n)
+        self.add(&self.up, n)
     }
 
     #[inline]
     pub fn add_down(&self, n: usize) {
-        Self::add(&self.down, n)
+        self.add(&self.down, n)
     }
 }
 
@@ -122,6 +132,7 @@ impl Tracker {
             start: SystemTime::now(),
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
+            last: AtomicU64::new(crate::health::now_ms()),
             activity: Default::default(),
             cancel: Mutex::new(Some(tx)),
         });
@@ -197,6 +208,20 @@ impl Tracker {
                     .domain()
                     .is_some_and(|d| domain_matches(d.trim_end_matches('.'), want, subdomains))
             })
+            .collect();
+        hit.iter().for_each(|c| c.close());
+        hit.len()
+    }
+
+    /// Close every connection that has moved nothing for `idle`: when the
+    /// device goes to sleep, so nothing is left to keep alive (no keep-alive
+    /// probes, no QUIC pings, no pooled sessions held open for them). The app
+    /// whose connection it was reconnects when it next has something to send.
+    pub fn close_idle(&self, idle: std::time::Duration) -> usize {
+        let hit: Vec<_> = self
+            .connections()
+            .into_iter()
+            .filter(|c| c.idle_for() >= idle)
             .collect();
         hit.iter().for_each(|c| c.close());
         hit.len()
@@ -378,6 +403,26 @@ mod tests {
             "itself, a subdomain and a sniffed subdomain"
         );
         drop(regs);
+    }
+
+    #[tokio::test]
+    async fn close_idle_spares_connections_moving_data() {
+        let t = Tracker::default();
+        let ms = std::time::Duration::from_millis;
+        let (idle, idle_closed) = t.register(meta(), vec![], None);
+        let (busy, busy_closed) = t.register(meta(), vec![], None);
+        tokio::time::sleep(ms(80)).await;
+        let (_fresh, fresh_closed) = t.register(meta(), vec![], None);
+        busy.conn.add_down(1);
+        assert!(idle.conn.idle_for() >= ms(80));
+        assert!(busy.conn.idle_for() < ms(80));
+
+        assert_eq!(t.close_idle(ms(50)), 1);
+        idle_closed.wait().await;
+        let left = tokio::time::timeout(ms(20), busy_closed.wait()).await;
+        assert!(left.is_err(), "data moved just now");
+        let left = tokio::time::timeout(ms(20), fresh_closed.wait()).await;
+        assert!(left.is_err(), "opened just now");
     }
 
     #[test]

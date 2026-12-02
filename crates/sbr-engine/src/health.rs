@@ -426,7 +426,7 @@ fn epoch() -> Instant {
 }
 
 /// Milliseconds since [`epoch`], plus one so that 0 means "never".
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     epoch().elapsed().as_millis() as u64 + 1
 }
 

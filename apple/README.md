@@ -74,7 +74,11 @@ The provider:
    alike). `sleep()` stops urltest probing and the heartbeat until `wake()`, so the
    extension arms no timers of its own while the device sleeps; traffic the system lets
    through meanwhile starts no probing, and an engine a profile refresh starts then
-   starts asleep. `wake()` re-probes nothing, and time asleep does not count as idle, so
+   starts asleep. Going to sleep also closes every connection that has moved nothing
+   for 30 s, so nothing is kept alive while the device sleeps (no TCP keep-alives, no
+   QUIC pings, and the pooled sessions they held close on their idle timers); one still
+   moving data, such as music or a download, stays. The app whose connection it was
+   reconnects when it next has something to send, which costs one handshake. `wake()` re-probes nothing, and time asleep does not count as idle, so
    the next use resumes probing on its interval: re-measuring every member at each
    wake, each notification and unlock, kept a phone's radio busy. After a sleep of two
    minutes or more it drops pooled connections and UDP sessions, whose NAT mappings have

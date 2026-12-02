@@ -311,9 +311,17 @@ impl Engine {
     }
 
     /// The device is going to sleep: scheduled probing stops until
-    /// [`Self::wake`]. Connections, sessions and what failover knows stay.
+    /// [`Self::wake`], and every connection idle for [`SHED_IDLE`] is closed,
+    /// so nothing is kept alive through the night: no TCP keep-alives, no
+    /// QUIC pings, and the pooled sessions they held close on their own idle
+    /// timers. Connections still moving data (music, a download) stay, as
+    /// does what failover knows. Reconnecting when something next needs the
+    /// network costs one handshake; keeping idle connections alive costs a
+    /// radio wake-up every few seconds to minutes each.
     pub fn sleep(&self) {
         self.groups.sleep();
+        let shed = self.tracker.close_idle(SHED_IDLE);
+        info!(closed = shed, "asleep: closed idle connections");
     }
 
     /// Back from sleep, on the network it slept on (a different one arrives
@@ -548,6 +556,9 @@ async fn status(engine: Arc<Engine>, tuns: Vec<Arc<sbr_tun::Stack>>) {
 }
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(300);
+/// Connections that have moved nothing for this long when the device goes
+/// to sleep are closed ([`Engine::sleep`]).
+pub const SHED_IDLE: Duration = Duration::from_secs(30);
 
 async fn accept_loop(listener: TcpListener, ctx: Arc<inbound::Context>) {
     loop {
