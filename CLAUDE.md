@@ -18,7 +18,8 @@ change reaches a phone fastest by being on main.
   (`gh api -X POST repos/radiosilence/sbr/pulls/N/ccr/ready_for_review`).
 - If main goes red, fix forward: a PR off main with the fix, reviewed and
   merged the same way.
-- PR CI is advice, not a gate. Read a failure it reports, but do not wait on
+- On the owner's own PRs CI skips the macOS `Apple` job; other people's
+  PRs run it, and must pass `Checks` to merge. PR CI is advice, not a gate. Read a failure it reports, but do not wait on
   it or re-run a PR's macOS jobs: the account's macOS runners are few and
   main's TestFlight build needs them. Cancel a PR's run once it is merged.
 - A merge to main cancels main's run in progress, its TestFlight upload
