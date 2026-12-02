@@ -45,46 +45,38 @@ pub struct Route {
 /// Groups nested this deep are a loop in the config.
 const DEPTH: usize = 16;
 
-/// The group traffic ends in: the one `route.final` names, or else the
-/// first that no other group holds. Groups are listed in profile order, so
-/// the first is not it when, say, an entry selector comes before the exits.
-pub fn exit_group<'a>(final_tag: Option<&str>, groups: &'a [Group]) -> Option<&'a Group> {
-    final_tag
-        .and_then(|f| groups.iter().find(|g| g.tag == f))
-        .or_else(|| {
-            groups
-                .iter()
-                .find(|g| !groups.iter().any(|o| o.members.iter().any(|m| m.tag == g.tag)))
-        })
-        .or_else(|| groups.first())
+/// Where traffic no rule matches goes, as sing-box decides it:
+/// `route.final`, else the first outbound. Not the first *group*: profiles
+/// list groups in any order, an entry selector before the exits among them.
+pub fn exit_start(config: &str) -> Option<String> {
+    serde_json::from_str::<Value>(config).ok().as_ref().and_then(start_of)
 }
 
-/// `route.final`, from a config's text.
-pub fn final_tag(config: &str) -> Option<String> {
-    let c: Value = serde_json::from_str(config).ok()?;
-    c.pointer("/route/final").and_then(Value::as_str).map(str::to_owned)
+fn start_of(c: &Value) -> Option<String> {
+    c.pointer("/route/final")
+        .and_then(Value::as_str)
+        .or_else(|| outbounds(c).next().and_then(tag))
+        .map(str::to_owned)
 }
 
-/// Where traffic goes. The running groups say what each group resolves to
-/// now (`now`, through nested groups); a group they do not list resolves
-/// to its config default. The exit is what the group traffic ends in
-/// resolves to (`exit_group`), or with nothing running `route.final`, or
-/// the first outbound. Its `detour` chain, each hop resolved the same way,
-/// leads to the server dialled first.
+/// The running group `exit_start` names, when it names one.
+pub fn exit_group<'a>(start: Option<&str>, groups: &'a [Group]) -> Option<&'a Group> {
+    start.and_then(|s| groups.iter().find(|g| g.tag == s))
+}
+
+/// Where traffic goes: `exit_start`, resolved through the groups. A group
+/// the tunnel lists resolves to what it has selected now (`now`, through
+/// nested groups); one it does not list, or one that has not settled on a
+/// member yet, to its config default. The exit's `detour` chain, each hop
+/// resolved the same way, leads to the server dialled first. Without a
+/// config the first running group stands in for the start.
 pub fn route(config: Option<&str>, groups: &[Group]) -> Option<Route> {
     let config: Option<Value> = config.and_then(|c| serde_json::from_str(c).ok());
     let config = config.as_ref();
-    let final_tag = config.and_then(|c| c.pointer("/route/final")).and_then(Value::as_str);
-    let exit = match exit_group(final_tag, groups) {
-        Some(g) if !g.now.is_empty() => resolve(config, groups, &g.now),
-        _ => {
-            let c = config?;
-            let start = final_tag
-                .map(str::to_owned)
-                .or_else(|| outbounds(c).next().and_then(tag).map(str::to_owned))?;
-            resolve(config, groups, &start)
-        }
-    };
+    let start = config
+        .and_then(start_of)
+        .or_else(|| groups.first().map(|g| g.tag.clone()))?;
+    let exit = resolve(config, groups, &start);
     let mut route = Route {
         exit: exit.clone(),
         ..Route::default()
@@ -109,13 +101,14 @@ pub fn route(config: Option<&str>, groups: &[Group]) -> Option<Route> {
 }
 
 /// The outbound a tag comes to: a running group's `now`, or a group the
-/// tunnel does not list followed to its config default (a selector's
-/// `default`, else its first member; a urltest's first).
+/// tunnel does not list, or that has no `now` yet, followed to its config
+/// default (a selector's `default`, else its first member; a urltest's
+/// first).
 fn resolve(c: Option<&Value>, groups: &[Group], start: &str) -> String {
     let mut tag = start.to_owned();
     for _ in 0..DEPTH {
-        if let Some(g) = groups.iter().find(|g| g.tag == tag) {
-            if g.now.is_empty() || g.now == tag {
+        if let Some(g) = groups.iter().find(|g| g.tag == tag && !g.now.is_empty()) {
+            if g.now == tag {
                 break;
             }
             tag = g.now.clone();
@@ -283,14 +276,31 @@ mod tests {
     }
 
     #[test]
-    fn the_exit_group_is_the_root_without_route_final() {
-        let mut held = group("auto", "nl");
-        held.members[0].tag = "nl".into();
-        let mut outer = group("proxy", "nl");
-        outer.members[0].tag = "auto".into();
-        let groups = [held, outer];
-        assert_eq!(exit_group(None, &groups).unwrap().tag, "proxy");
-        assert_eq!(exit_group(Some("auto"), &groups).unwrap().tag, "auto");
+    fn an_unsettled_group_falls_back_to_its_default() {
+        // Just after connecting a group may report no member yet.
+        let r = route(Some(CHAINED), &[group("entry", ""), group("exit", "")]).unwrap();
+        assert_eq!(r.exit, "out-gb");
+        assert_eq!(r.entry_tag.as_deref(), Some("in-a"));
+        assert_eq!(r.entry.as_deref(), Some("46.224.208.89"));
+    }
+
+    #[test]
+    fn without_route_final_the_first_outbound_is_the_exit() {
+        // As sing-box: the first outbound, here the entry selector, even
+        // though the exits hold it only by detour.
+        let c = CHAINED.replace(r#""route": {"final": "exit"}"#, r#""route": {}"#);
+        let r = route(Some(&c), &[group("entry", "in-b"), group("exit", "out-nl")]).unwrap();
+        assert_eq!(r.exit, "in-b");
+        assert_eq!(exit_start(&c).as_deref(), Some("entry"));
+    }
+
+    #[test]
+    fn a_final_outbound_that_is_no_group_is_the_exit() {
+        let c = CONFIG.replace(r#""final": "proxy""#, r#""final": "direct""#);
+        let r = route(Some(&c), &[group("proxy", "nl")]).unwrap();
+        assert_eq!(r.exit, "direct");
+        assert_eq!(r.entry, None);
+        assert!(exit_group(exit_start(&c).as_deref(), &[group("proxy", "nl")]).is_none());
     }
 
     #[test]
