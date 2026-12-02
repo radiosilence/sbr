@@ -1,0 +1,1 @@
+- **Much less battery on iOS.** The tunnel no longer re-probes every server each time the phone wakes, stops probing while the phone sleeps, skips data probes for servers that proved themselves within the hour, and its heartbeat no longer wakes the phone every second.
