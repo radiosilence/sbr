@@ -157,7 +157,7 @@ impl SettingsPage {
             )
             .row(note(
                 if cfg!(target_os = "ios") {
-                    "the network can't route traffic around the tunnel, and a tunnel ios stops is started again. traffic still leaves in the moment before it is back. follows the profile's strict_route until set."
+                    "the network can't route traffic around the tunnel, and a tunnel ios stops is started again. traffic still leaves in the moment before it is back."
                 } else {
                     "sends everything through the tunnel, connections opened before it included, and blocks traffic while it is down. follows the profile's strict_route until set. breaks airdrop and other local traffic."
                 },

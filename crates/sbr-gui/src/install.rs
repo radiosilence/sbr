@@ -128,6 +128,16 @@ impl Settings {
     }
 }
 
+const IOS: bool = cfg!(target_os = "ios");
+
+/// Strict mode: what the user set, else on iOS on, where it is enforced
+/// routes and an on-demand restart and, with "allow the local network",
+/// leaves the LAN working; elsewhere the profile's `strict_route`, since on
+/// macOS it is `includeAllNetworks`, which breaks local traffic.
+fn strict(set: Option<bool>, profile: bool, ios: bool) -> bool {
+    set.unwrap_or(ios || profile)
+}
+
 /// The active profile as the VPN configuration names it.
 #[derive(Clone, Debug, PartialEq, Default)]
 struct Active {
@@ -241,7 +251,7 @@ impl Vpn {
     }
 
     pub fn strict(&self) -> bool {
-        self.settings.strict.unwrap_or(self.profile_strict)
+        strict(self.settings.strict, self.profile_strict, IOS)
     }
 
     /// Change the settings, keep them, and save the configuration so the
@@ -731,4 +741,18 @@ async fn erase_tunnel_files(m: Option<&Manager>, cx: &AsyncApp) -> Result<(), St
     let began = wait(m, cx, |s| s != Status::Off).await;
     let ended = wait(m, cx, |s| matches!(s, Status::Off | Status::Invalid)).await;
     if began && ended { Ok(()) } else { Err(failed()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict;
+
+    #[test]
+    fn strict_is_on_by_default_on_ios_and_follows_the_profile_elsewhere() {
+        assert!(strict(None, false, true));
+        assert!(!strict(None, false, false));
+        assert!(strict(None, true, false));
+        assert!(!strict(Some(false), true, true));
+        assert!(strict(Some(true), false, false));
+    }
 }

@@ -135,10 +135,11 @@ never logged.
 
 `Sbr.applyLeakProtection(to:enabled:allowLocalNetwork:)` is the Network Extension form
 of `strict_route`. It is a property of the saved VPN configuration rather than of the
-tunnel settings, so the app applies it when it saves the configuration. The sbr app
-turns it on when the profile's `tun` inbound sets `strict_route`
-(`Sbr.strictRoute(config:)`) unless the user has set "block traffic outside the tunnel"
-either way. It stays off otherwise because it breaks local traffic.
+tunnel settings, so the app applies it when it saves the configuration. On iOS the sbr
+app has it on, with "allow local network", unless the user has turned "block traffic
+outside the tunnel" off. On macOS it turns it on when the profile's `tun` inbound sets
+`strict_route` (`Sbr.strictRoute(config:)`) unless the user has set it either way, and
+it stays off otherwise because it breaks local traffic.
 
 | property | strict | why |
 |---|---|---|
