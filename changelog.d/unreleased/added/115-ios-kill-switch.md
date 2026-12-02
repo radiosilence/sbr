@@ -1,0 +1,1 @@
+- **Full kill switch on iOS.** Under "block traffic outside the tunnel", an opt-in toggle adds `includeAllNetworks`: connections opened before the tunnel go through it too, and nothing leaves while it is down. Off by default; turn it off before updating sbr, since an update with it on can leave the phone offline until it restarts.

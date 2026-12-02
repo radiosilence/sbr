@@ -31,6 +31,9 @@ pub struct Settings {
     /// "Block traffic outside the tunnel"; none follows the profile's
     /// `strict_route`.
     pub strict: Option<bool>,
+    /// Under `strict` on iOS, `includeAllNetworks` as well: the full kill
+    /// switch. macOS strict mode always has it.
+    pub kill_switch: bool,
     /// Under `strict`, let local-network traffic bypass the tunnel.
     pub allow_local_network: bool,
     /// Connect on demand everywhere but `trusted_networks`.
@@ -45,6 +48,7 @@ pub struct Settings {
 }
 
 const STRICT: &str = "strict";
+const KILL_SWITCH: &str = "killSwitch";
 const ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
 const AUTO_CONNECT: &str = "autoConnect";
 const TRUSTED_NETWORKS: &str = "trustedNetworks";
@@ -56,6 +60,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             strict: None,
+            kill_switch: false,
             allow_local_network: false,
             auto_connect: false,
             trusted_networks: Vec::new(),
@@ -73,6 +78,7 @@ impl Settings {
         let has = |k: &str| d.objectForKey(&key(k)).is_some();
         Settings {
             strict: has(STRICT).then(|| d.boolForKey(&key(STRICT))),
+            kill_switch: d.boolForKey(&key(KILL_SWITCH)),
             allow_local_network: d.boolForKey(&key(ALLOW_LOCAL_NETWORK)),
             auto_connect: d.boolForKey(&key(AUTO_CONNECT)),
             trusted_networks: d
@@ -92,6 +98,7 @@ impl Settings {
             Some(s) => d.setBool_forKey(s, &key(STRICT)),
             None => d.removeObjectForKey(&key(STRICT)),
         }
+        d.setBool_forKey(self.kill_switch, &key(KILL_SWITCH));
         d.setBool_forKey(self.allow_local_network, &key(ALLOW_LOCAL_NETWORK));
         d.setBool_forKey(self.auto_connect, &key(AUTO_CONNECT));
         d.setBool_forKey(self.userspace_tcp, &key(USERSPACE_TCP));
@@ -109,6 +116,7 @@ impl Settings {
         let d = NSUserDefaults::standardUserDefaults();
         for k in [
             STRICT,
+            KILL_SWITCH,
             ALLOW_LOCAL_NETWORK,
             AUTO_CONNECT,
             TRUSTED_NETWORKS,
@@ -235,6 +243,13 @@ impl Vpn {
 
     pub fn strict(&self) -> bool {
         self.settings.strict.unwrap_or(self.profile_strict)
+    }
+
+    /// Whether the saved configuration sets `includeAllNetworks`: strict
+    /// mode on macOS, and on iOS strict mode with the kill switch, which an
+    /// app update can strand the phone behind.
+    pub fn include_all_networks(&self) -> bool {
+        self.strict() && (cfg!(target_os = "macos") || self.settings.kill_switch)
     }
 
     /// Change the settings, keep them, and save the configuration so the
@@ -464,6 +479,7 @@ impl Vpn {
         let existing = tunnel.manager();
         let is_on = tunnel.status.is_on();
         let strict = self.strict();
+        let include_all_networks = self.include_all_networks();
         let s = self.settings.clone();
         self.install_failed = true;
         let tunnel = self.tunnel.clone();
@@ -499,6 +515,7 @@ impl Vpn {
                 bundle_id,
                 provider,
                 leak_protection: strict,
+                include_all_networks,
                 allow_local_network: s.allow_local_network,
                 on_demand: rules,
                 on_demand_enabled: on_demand.unwrap_or(armed),

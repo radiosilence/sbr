@@ -171,12 +171,16 @@ new route. The profiles tab lists the rules for deleting.
 
 **Block traffic outside the tunnel** is SbrKit's leak protection (see
 `apple/README.md`, "Leak protection"). It follows the active profile's
-`strict_route` until the user changes it, and is off for profiles without it,
-because it stops AirDrop, CarPlay, AirPlay and LAN servers and can leave the
-device offline during an app update. On iOS and macOS, **allow local network**
-under it lets local traffic bypass the tunnel again. tvOS gets only the route
-enforcement, so a LAN server stays reachable there only through a
-`route_exclude_address` entry in the profile. Changes apply on reconnect.
+`strict_route` until the user changes it, and is off for profiles without it.
+On macOS it sets `includeAllNetworks`, which stops AirDrop, CarPlay, AirPlay
+and LAN servers. On iOS it is route enforcement and an on-demand restart, and
+**full kill switch** under it adds `includeAllNetworks`: it is off by default,
+because an app update with it on can leave the phone offline until it
+restarts, and the app says to turn it off before updating. With
+`includeAllNetworks` on, **allow local network** lets local traffic bypass the
+tunnel again. tvOS gets only the route enforcement, so a LAN server stays
+reachable there only through a `route_exclude_address` entry in the profile.
+Changes apply on reconnect.
 
 ## Auto-connect
 
