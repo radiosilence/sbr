@@ -361,17 +361,22 @@ async fn split_pieces_are_records_and_segments() {
     let _serial = SERIAL.lock().await;
     let tls = json!({"fragment_split": {"pieces": "4-6", "delay": "30-40"}});
     for reads in wire(tls, 4).await {
-        assert!((4..=6).contains(&reads.len()), "{} segments", reads.len());
-        for r in &reads {
-            assert_eq!(
-                u16::from_be_bytes([r[3], r[4]]) as usize + 5,
-                r.len(),
-                "one record per segment"
-            );
-        }
         let (hs, ends) = hello(&reads);
-        assert_eq!(ends.len(), reads.len());
+        assert!((4..=6).contains(&ends.len()), "{} records", ends.len());
         assert!(cuts_name(&hs, &ends), "no cut inside the name");
+        // Each record goes out as a segment of its own, the delay between
+        // them. A read cannot show that exactly: one that runs late, as on
+        // a loaded runner, returns every segment that has arrived by then.
+        // What does hold is that reads end only where records end, since a
+        // segment arrives whole on loopback, and that the pieces arrived
+        // apart at all.
+        let record_ends: Vec<usize> = ends.iter().enumerate().map(|(k, e)| e + 5 * (k + 1)).collect();
+        let mut at = 0;
+        for r in &reads {
+            at += r.len();
+            assert!(record_ends.contains(&at), "a read ended {at} bytes in, inside a record");
+        }
+        assert!(reads.len() >= 2, "every piece arrived in one read");
     }
 }
 
