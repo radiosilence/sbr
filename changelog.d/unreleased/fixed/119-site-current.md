@@ -1,0 +1,1 @@
+- **The site and privacy policy match the app.** The privacy policy names the address lookup the Live Activity makes through the tunnel, which it had left out, and the features page describes iOS leak protection as it now is, the Live Activity and the battery behaviour.

@@ -35,7 +35,9 @@ change reaches a phone fastest by being on main.
 - A changelog fragment under `changelog.d/unreleased/<section>/<pr>-<slug>.md`
   (changelog.d/README.md); CHANGELOG.md is generated, never edited.
 - Docs that describe the behaviour change in the same PR: README.md,
-  apple/README.md, docs/threat-model.md.
+  apple/README.md, apple/App/README.md, docs/threat-model.md, and the site
+  (`site/public/`: features, censorship, compare and privacy). The privacy
+  page lists every request sbr makes on its own; a new one updates it.
 - Before pushing: `cargo fmt --all`, clippy with `-D warnings` and the tests
   for the crates touched. sbr-gui and sbr-tunnel-ext build only for Apple
   targets; type-check them from Linux with `apple/check-apple-targets.sh`.

@@ -21,7 +21,7 @@
 
 <main class="wrap">
 <h1>privacy policy</h1>
-<p class="fine">Effective 25 November 2026.</p>
+<p class="fine">Effective 2 December 2026.</p>
 <p class="lede">The sbr app collects no data about you. It connects only to the servers named in the profiles you add, and keeps its logs on your device.</p>
 <p>This policy covers the sbr app for iPhone, iPad, Mac and Apple TV, its tunnel extension and Control Center toggle, and the <code>sbr</code> command-line program.</p>
 
@@ -35,7 +35,8 @@
 <li>the proxy servers, DNS servers, rule-set URLs and test URLs the profile lists.</li>
 </ul>
 <p>While the tunnel is connected, other apps' traffic passes through it and goes where the profile's rules send it. Those servers are chosen by you or by whoever gave you the profile, and their operators' own policies apply to that traffic.</p>
-<p>There is one exception, which runs only when you start it: the diagnose checks, in settings on iPhone, iPad and Mac, look up <code>www.google.com</code> and fetch <code>https://www.gstatic.com/generate_204</code>. On Apple TV, where they are in the logs tab, they also fetch <code>https://www.google.com/</code> and a 50 MB test file from <code>https://speed.cloudflare.com</code>. While the tunnel is connected they also fetch <code>https://speed.cloudflare.com/cdn-cgi/trace</code> and the same page from <code>https://[2606:4700:4700::1111]</code> (Cloudflare's 1.1.1.1 over IPv6), which reply with the address and country the request arrived from, to show your exit address and whether IPv6 leaves outside the tunnel. These requests send no cookies and an empty User-Agent.</p>
+<p>There are two exceptions. On iPhone, while connected, the Live Activity shows the address and country traffic leaves from: shortly after the route changes, the app fetches <code>https://www.cloudflare.com/cdn-cgi/trace</code> through the tunnel, once per route, which replies with the address the request arrived from. The Live Activity shows it, with the profile and server names, on the lock screen, where anyone holding the phone can read it; turn it off in the iPhone's Settings › sbr › Live Activities.</p>
+<p>The other runs only when you start it: the diagnose checks, in settings on iPhone, iPad and Mac, look up <code>www.google.com</code> and fetch <code>https://www.gstatic.com/generate_204</code>. On Apple TV, where they are in the logs tab, they also fetch <code>https://www.google.com/</code> and a 50 MB test file from <code>https://speed.cloudflare.com</code>. While the tunnel is connected they also fetch <code>https://speed.cloudflare.com/cdn-cgi/trace</code> and the same page from <code>https://[2606:4700:4700::1111]</code> (Cloudflare's 1.1.1.1 over IPv6), which reply with the address and country the request arrived from, to show your exit address and whether IPv6 leaves outside the tunnel. These requests send no cookies and an empty User-Agent.</p>
 <p>On Apple TV, while the profiles page is open, the app listens on the local network for a profile sent from an iPhone. The connection is encrypted with a key shown only on the TV's screen.</p>
 
 <h2>what stays on your device</h2>
