@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+### Fixed
+
+- **Much less battery on iOS.** The tunnel no longer re-probes every server each time the phone wakes, stops probing while the phone sleeps, closes connections that have gone idle when it goes to sleep so nothing is kept alive through the night, skips data probes for servers that proved themselves within the hour, and its heartbeat no longer wakes the phone every second.
+
+### Internal
+
+- **The owner's pull requests skip the macOS build in CI.** Main builds it on every merge; other contributors' pull requests still run it.
+
 ## 0.6.0
 
 ### Added
