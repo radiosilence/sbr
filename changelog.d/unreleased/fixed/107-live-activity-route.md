@@ -1,0 +1,1 @@
+- **The Live Activity follows exit and entry switches.** It and the tunnel page's header showed the profile's first group, which in a profile listing its entry selector first is the entry, and resolved the entry from the config's default rather than what is selected.

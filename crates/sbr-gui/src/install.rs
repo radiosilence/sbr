@@ -156,6 +156,9 @@ pub struct Vpn {
     /// The profile's `strict_route`, which `strict` follows until set.
     profile_strict: bool,
     active: Active,
+    /// Where the active profile's unmatched traffic goes (`live::exit_start`),
+    /// worked out once per profile rather than on each render.
+    route_start: Option<String>,
     /// The last install failed part-way, so the saved configuration may
     /// name an older profile; the next connect saves it again.
     install_failed: bool,
@@ -184,6 +187,7 @@ impl Vpn {
             error: None,
             profile_strict: false,
             active: Active::default(),
+            route_start: demo.then(|| crate::live::exit_start(crate::demo::CONFIG)).flatten(),
             install_failed: false,
             tunnel,
             profiles,
@@ -260,6 +264,12 @@ impl Vpn {
         self.reload_running(cx);
     }
 
+    /// Where the active profile's unmatched traffic goes: `route.final`,
+    /// else its first outbound.
+    pub fn route_start(&self) -> Option<&str> {
+        self.route_start.as_deref()
+    }
+
     /// Outbounds a personal rule can name in the active profile.
     /// The active profile's selector groups and their members, which a
     /// personal rule can route through.
@@ -331,6 +341,9 @@ impl Vpn {
             return;
         }
         self.profile_strict = next.config.as_deref().is_some_and(sbr_apple::app::strict_route);
+        if !self.demo {
+            self.route_start = next.config.as_deref().and_then(crate::live::exit_start);
+        }
         self.active = next;
         cx.notify();
         if self.active.config.is_none() || self.tunnel.read(cx).manager().is_none() {

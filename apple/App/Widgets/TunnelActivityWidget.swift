@@ -114,7 +114,7 @@ private struct Details: View {
             if let entry = state.entry {
                 GridRow {
                     Caption("entry")
-                    Text(state.entryTag.map { "\(entry) · \($0)" } ?? entry)
+                    Text(state.entryTag.map { "\($0) · \(entry)" } ?? entry)
                         .monospaced()
                         .lineLimit(1)
                         .truncationMode(.middle)
