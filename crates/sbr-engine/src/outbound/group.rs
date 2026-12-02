@@ -83,6 +83,9 @@ pub struct GroupEnv {
     pub health: Health,
     handle: OnceLock<tokio::runtime::Handle>,
     shutdown: watch::Sender<bool>,
+    /// The device sleeps (`Engine::sleep`): scheduled probing waits for it
+    /// to wake. Probes that failing traffic asks for still run.
+    asleep: AtomicBool,
 }
 
 /// A standalone environment (own registry, no cache file), for outbounds
@@ -107,7 +110,25 @@ impl GroupEnv {
             health: Health::default(),
             handle: OnceLock::new(),
             shutdown: watch::channel(false).0,
+            asleep: AtomicBool::new(false),
         }
+    }
+
+    /// The device is going to sleep: probe loops stop at their next round
+    /// and none starts until [`Self::wake`], so a phone in a pocket wakes
+    /// no radio for them.
+    pub fn sleep(&self) {
+        self.asleep.store(true, Ordering::Release);
+    }
+
+    /// Back from sleep. Nothing is probed now: the next use resumes probing,
+    /// re-measuring first only what has gone stale.
+    pub fn wake(&self) {
+        self.asleep.store(false, Ordering::Release);
+    }
+
+    fn asleep(&self) -> bool {
+        self.asleep.load(Ordering::Acquire)
     }
 
     pub fn history(&self, tag: &str) -> Option<Delay> {
@@ -157,8 +178,15 @@ impl GroupEnv {
     pub async fn probe(self: &Arc<Self>, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
         let r = self.measure(o, url).await;
         if r.is_ok() {
-            let (env, leaf, url) = (self.clone(), real_leaf(o), url.cloned());
-            self.spawn(async move { env.check(leaf, url, false).await });
+            let leaf = real_leaf(o);
+            // Recently proven (by traffic or a probe) on a phone: skip it.
+            let proven = self
+                .health
+                .with(leaf.tag(), |h| h.proven_within(Instant::now(), health::PROOF_TTL));
+            if !proven {
+                let (env, url) = (self.clone(), url.cloned());
+                self.spawn(async move { env.check(leaf, url, false).await });
+            }
         }
         r
     }
@@ -636,6 +664,11 @@ impl UrlTest {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
+        // Asleep: traffic the system lets through while the device sleeps
+        // starts no probing; the first use after waking does.
+        if self.env.asleep() {
+            return;
+        }
         if self.looping.swap(true, Ordering::AcqRel) {
             self.last_active.store(self.now_ms(), Ordering::Relaxed);
             return;
@@ -657,8 +690,8 @@ impl UrlTest {
                 _ = tokio::time::sleep(jittered(self.interval)) => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
-            if self.idle_for() > self.idle_timeout {
-                debug!(group = %self.tag, "idle, pausing probes");
+            if self.idle_for() > self.idle_timeout || self.env.asleep() {
+                debug!(group = %self.tag, "idle or asleep, pausing probes");
                 self.looping.store(false, Ordering::Release);
                 return;
             }

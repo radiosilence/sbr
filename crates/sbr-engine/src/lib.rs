@@ -310,6 +310,20 @@ impl Engine {
         info!(udp_sessions = udp, "network changed: reset path-bound state");
     }
 
+    /// The device is going to sleep: scheduled probing stops until
+    /// [`Self::wake`]. Connections, sessions and what failover knows stay.
+    pub fn sleep(&self) {
+        self.groups.sleep();
+    }
+
+    /// Back from sleep. Unlike a network change nothing is reset or
+    /// re-probed: the path is the one the device slept on (a different one
+    /// arrives as a network change), and re-measuring every member at each
+    /// wake kept a phone's radio busy. The next use resumes probing.
+    pub fn wake(&self) {
+        self.groups.wake();
+    }
+
     /// The host moved to a new network path (Wi-Fi ↔ cellular). Like
     /// `network_changed`, except outbounds that can migrate (hysteria2 over
     /// sbr's own socket) move their live QUIC connection to a fresh socket on

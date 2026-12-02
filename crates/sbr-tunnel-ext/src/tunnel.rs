@@ -49,7 +49,7 @@ pub struct Tunnel {
     state: Mutex<State>,
     /// Bumped to cancel the pending refresh.
     refresh: (Mutex<u64>, Condvar),
-    heartbeat: Mutex<Option<Arc<AtomicBool>>>,
+    heartbeat: Mutex<Option<Arc<Beat>>>,
     memory_pressure: Mutex<Option<MemoryPressure>>,
     path_monitor: Mutex<Option<PathMonitor>>,
     last_path: Mutex<Option<String>>,
@@ -438,18 +438,29 @@ impl Tunnel {
         }
     }
 
-    /// The device is going to sleep. An idle sbr arms no timers, so there is
-    /// nothing to pause.
+    /// The device is going to sleep: scheduled probing and the heartbeat
+    /// stop until it wakes, so the extension arms no timers of its own.
     pub fn sleep(&self) {
         logs::tunnel().debug("sleep");
+        if let Some(c) = self.core() {
+            c.sleep();
+        }
+        if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            beat.set(|s| s.asleep = true);
+        }
     }
 
-    /// Back from sleep: NAT mappings for UDP flows have likely expired and
-    /// the path may differ, so drop path-bound state like a network change.
+    /// Back from sleep. On the same network nothing is reset or re-probed:
+    /// doing so at every wake (each notification, each unlock) kept a phone's
+    /// radio busy with handshakes and data probes. A different network
+    /// arrives from the path monitor, which resets what is path-bound.
     pub fn wake(self: &Arc<Self>) {
         logs::tunnel().debug("wake");
         if let Some(c) = self.core() {
-            c.network_changed();
+            c.wake();
+        }
+        if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            beat.set(|s| s.asleep = false);
         }
         // The refresh wait may have been suspended along with the extension.
         self.schedule_refresh(None);
@@ -458,57 +469,27 @@ impl Tunnel {
     // Heartbeat and memory pressure.
 
     fn stop_heartbeat(&self) {
-        if let Some(stop) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            stop.store(true, Ordering::SeqCst);
+        if let Some(beat) = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            beat.set(|s| s.stopped = true);
         }
         *self.memory_pressure.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Sampled every second, saved every 5 s with the interval's peak memory
-    /// and CPU share: iOS kills an extension for memory or CPU without a
-    /// report the extension can see, so the next start reports the last beat.
+    /// Records the extension's state for the next start to report: iOS
+    /// kills an extension for memory or CPU without a report the extension
+    /// can see. Sampled every second while traffic moves, with the interval's
+    /// peak memory and CPU share saved every 5 s; idle, the samples spread
+    /// out to one a minute, and while the device sleeps there are none, the
+    /// state at sleep saved. A second-by-second timer all day kept a phone
+    /// from idling.
     fn start_heartbeat(self: &Arc<Self>) {
         self.stop_heartbeat();
-        let stop = Arc::new(AtomicBool::new(false));
-        *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
+        let beat = Arc::new(Beat::default());
+        *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some(beat.clone());
         let weak = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("sbr-heartbeat".into())
-            .spawn(move || {
-                let mut peak = 0u64;
-                let mut last_cpu: Option<(u64, Instant)> = None;
-                let mut tick = 0u64;
-                while !stop.load(Ordering::SeqCst) {
-                    if let Some(core) = weak.upgrade().and_then(|t| t.core()) {
-                        let s = core.stats();
-                        peak = peak.max(s.memory_footprint);
-                        if tick.is_multiple_of(5)
-                            && let Some(path) = store::private_file(HEARTBEAT)
-                        {
-                            let now = Instant::now();
-                            let cpu = last_cpu.map_or(String::new(), |(micros, at)| {
-                                let secs = now.duration_since(at).as_secs_f64().max(0.001);
-                                let share = s.cpu_time_us.wrapping_sub(micros) as f64 / 1e6 / secs;
-                                format!(", cpu {:.0}%", share * 100.0)
-                            });
-                            last_cpu = Some((s.cpu_time_us, now));
-                            let beat = format!(
-                                "{} with {:.1} MB in use (peak {:.1} MB, {:.0} MB left){cpu}, {} tcp",
-                                logs::iso8601(SystemTime::now()),
-                                s.memory_footprint as f64 / MB,
-                                peak as f64 / MB,
-                                s.memory_available as f64 / MB,
-                                s.active_connections,
-                            );
-                            let _ = store::write_atomic(&path, beat.as_bytes());
-                            save_recent();
-                            peak = 0;
-                        }
-                    }
-                    tick += 1;
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            })
+            .spawn(move || run_heartbeat(&beat, &weak))
             .ok();
         // The system warns before it kills a process for memory; record when.
         let weak = Arc::downgrade(self);
@@ -583,9 +564,10 @@ fn wait_until(tunnel: &Weak<Tunnel>, generation: u64, due: SystemTime) -> bool {
         let Ok(left) = due.duration_since(SystemTime::now()) else {
             return true;
         };
-        // Re-check the clock at least every minute.
+        // Re-check the wall clock now and then, since the wait's own clock
+        // stops while the device sleeps; rarely, as each check wakes the CPU.
         let (g, _) = cv
-            .wait_timeout(g, left.min(Duration::from_secs(60)))
+            .wait_timeout(g, left.min(Duration::from_secs(15 * 60)))
             .unwrap_or_else(|e| e.into_inner());
         if *g != generation {
             return false;
@@ -748,7 +730,108 @@ fn record_end(text: &str) {
 /// The last 40 log lines, so an abnormal end can show its lead-up.
 fn save_recent() {
     let Some(p) = store::private_file(RECENT) else { return };
-    let lines = logs::snapshot();
-    let tail = &lines[lines.len().saturating_sub(40)..];
-    let _ = store::write_atomic(&p, tail.join("\n").as_bytes());
+    let _ = store::write_atomic(&p, logs::tail(40).join("\n").as_bytes());
+}
+
+/// The heartbeat thread's controls.
+#[derive(Default)]
+struct Beat {
+    state: Mutex<BeatState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct BeatState {
+    stopped: bool,
+    asleep: bool,
+}
+
+impl Beat {
+    fn set(&self, f: impl FnOnce(&mut BeatState)) {
+        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+}
+
+/// Sampling while traffic moves.
+const BEAT_ACTIVE: Duration = Duration::from_secs(1);
+/// The longest gap between samples while awake and idle.
+const BEAT_IDLE: Duration = Duration::from_secs(60);
+/// Saving a beat at most this often while traffic moves.
+const BEAT_SAVE: Duration = Duration::from_secs(5);
+
+fn run_heartbeat(beat: &Beat, tunnel: &Weak<Tunnel>) {
+    let mut period = BEAT_ACTIVE;
+    let mut peak = 0u64;
+    let mut last_cpu: Option<(u64, Instant)> = None;
+    let mut last_bytes: Option<u64> = None;
+    let mut last_save: Option<Instant> = None;
+    let mut saved_logs = None;
+    loop {
+        let asleep = {
+            let g = beat.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (g, _) = beat.cv.wait_timeout(g, period).unwrap_or_else(|e| e.into_inner());
+            if g.stopped {
+                return;
+            }
+            g.asleep
+        };
+        if let Some(core) = tunnel.upgrade().and_then(|t| t.core()) {
+            let s = core.stats();
+            peak = peak.max(s.memory_footprint);
+            let bytes = s.uplink_bytes.wrapping_add(s.downlink_bytes);
+            let moving = last_bytes.is_some_and(|b| b != bytes);
+            last_bytes = Some(bytes);
+            // Back off while nothing moves.
+            period = if moving {
+                BEAT_ACTIVE
+            } else {
+                (period * 2).min(BEAT_IDLE)
+            };
+            let now = Instant::now();
+            if asleep || last_save.is_none_or(|t| now.duration_since(t) >= BEAT_SAVE) {
+                save_beat(&s, peak, &mut last_cpu, now);
+                last_save = Some(now);
+                peak = 0;
+                // The log lines only when there are new ones.
+                let g = logs::generation();
+                if saved_logs != Some(g) {
+                    save_recent();
+                    saved_logs = Some(g);
+                }
+            }
+        }
+        if asleep {
+            // Nothing to sample until the device wakes.
+            let mut g = beat.state.lock().unwrap_or_else(|e| e.into_inner());
+            while g.asleep && !g.stopped {
+                g = beat.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.stopped {
+                return;
+            }
+            period = BEAT_ACTIVE;
+        }
+    }
+}
+
+fn save_beat(s: &sbr_apple::api::RuntimeStats, peak: u64, last_cpu: &mut Option<(u64, Instant)>, now: Instant) {
+    let Some(path) = store::private_file(HEARTBEAT) else {
+        return;
+    };
+    let cpu = last_cpu.map_or(String::new(), |(micros, at)| {
+        let secs = now.duration_since(at).as_secs_f64().max(0.001);
+        let share = s.cpu_time_us.wrapping_sub(micros) as f64 / 1e6 / secs;
+        format!(", cpu {:.0}%", share * 100.0)
+    });
+    *last_cpu = Some((s.cpu_time_us, now));
+    let beat = format!(
+        "{} with {:.1} MB in use (peak {:.1} MB, {:.0} MB left){cpu}, {} tcp",
+        logs::iso8601(SystemTime::now()),
+        s.memory_footprint as f64 / MB,
+        peak.max(s.memory_footprint) as f64 / MB,
+        s.memory_available as f64 / MB,
+        s.active_connections,
+    );
+    let _ = store::write_atomic(&path, beat.as_bytes());
 }

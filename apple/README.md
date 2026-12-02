@@ -69,9 +69,12 @@ The provider:
    connections open, bytes moved, connects that succeeded and failed, and
    packets read from the TUN.
 5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the set of physical
-   interfaces changes. `wake()` calls it too, because UDP NAT mappings are likely gone
-   after sleep. `sleep()` returns immediately: an idle sbr arms no timers, so there is
-   nothing to pause.
+   interfaces changes. `sleep()` stops urltest probing and the heartbeat until `wake()`,
+   so the extension arms no timers of its own while the device sleeps; traffic the
+   system lets through meanwhile starts no probing. `wake()` resets and re-probes
+   nothing: the device woke on the network it slept on (a different one arrives from
+   the path monitor), and re-measuring every member at each wake, each notification
+   and unlock, kept a phone's radio busy. The next use resumes probing.
 6. Answers `SbrRequest` app messages (`groups`, `select`, `stats`, `connections`,
    `closeConnection`, `reload`, `profile`).
    On the app side, call `NETunnelProviderSession.send(_:)`.
@@ -86,8 +89,10 @@ The provider:
 9. Reports how the previous process ended on the next start: a crash file
    written by sbr's panic and signal handlers, the stop reason when the
    system stopped the tunnel, or, failing both, the last heartbeat (time,
-   memory, CPU share, connections, written every 5 s) with the 40 log lines
-   before it. iOS kills an extension for memory or CPU without a report the
+   memory, CPU share, connections) with the 40 log lines before it. The
+   heartbeat samples every second while traffic moves and saves every 5 s;
+   idle, its samples spread out to one a minute, and while the device sleeps
+   there are none, the state at sleep saved. iOS kills an extension for memory or CPU without a report the
    extension can see, so this is the only trace of it.
 
 ### Remote profile refresh

@@ -14,8 +14,15 @@ use crate::{Destination, Host};
 
 /// sing-box `C.TCPConnectTimeout`.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// sing-box `C.TCPKeepAliveInitial` / `C.TCPKeepAliveInterval`.
-pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(300);
+/// sing-box `C.TCPKeepAliveInitial` / `C.TCPKeepAliveInterval`, except
+/// that on a phone the first probe waits 10 minutes: each one wakes the
+/// radio for an idle connection, and the apps inside keep their own
+/// connections alive on their own schedule. `tcp_keep_alive` overrides it.
+pub const KEEPALIVE_IDLE: Duration = if cfg!(any(target_os = "ios", target_os = "tvos", target_os = "visionos")) {
+    Duration::from_secs(600)
+} else {
+    Duration::from_secs(300)
+};
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);
 /// Interface outbound sockets bind to when they don't name one: set by the
 /// TUN inbound's `auto_route` so our own traffic can't loop into the tunnel

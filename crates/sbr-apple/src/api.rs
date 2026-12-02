@@ -154,6 +154,25 @@ impl Sbr {
         })
     }
 
+    /// The device is going to sleep: scheduled probing stops until
+    /// [`Self::wake`].
+    pub fn sleep(&self) {
+        guard((), || {
+            if let Some(e) = self.0.engine() {
+                e.sleep();
+            }
+        })
+    }
+
+    /// Back from sleep, on the same network: nothing is reset or re-probed.
+    pub fn wake(&self) {
+        guard((), || {
+            if let Some(e) = self.0.engine() {
+                e.wake();
+            }
+        })
+    }
+
     /// The default path moved to another network: hysteria2 connections
     /// migrate to it, other path-bound state is dropped.
     pub fn network_migrate(&self) {
