@@ -7,8 +7,6 @@ pub mod profile;
 pub use sbr_message as proto;
 pub mod rules;
 
-#[cfg(target_os = "macos")]
-pub mod app_menu;
 pub mod swift;
 
 #[cfg(target_vendor = "apple")]
@@ -75,9 +73,15 @@ impl Models {
     }
 }
 
-/// The app's models, and its window while one is open.
+/// The app's models, and its window and the window's shell while one is
+/// open.
 #[cfg(target_vendor = "apple")]
-pub struct AppModels(pub Models, Option<koan_kit::app::AnyWindowHandle>);
+pub struct AppModels(
+    pub Models,
+    Option<koan_kit::app::AnyWindowHandle>,
+    // Read only by the menu bar's Settings, which iOS has no use for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Option<koan_kit::app::WeakEntity<shell::Shell>>,
+);
 
 #[cfg(target_vendor = "apple")]
 impl koan_kit::app::Global for AppModels {}
@@ -110,12 +114,15 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
             let closing = opening.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 closing.tunnel.update(cx, |t, cx| t.watch(false, cx));
-                cx.update_global::<AppModels, _>(|m, _| m.1 = None);
+                cx.update_global::<AppModels, _>(|m, _| (m.1, m.2) = (None, None));
                 #[cfg(target_os = "macos")]
                 dock::show(false);
                 true
             });
-            cx.new(|cx| shell::Shell::new(opening, shell::Tab::Tunnel, window, cx))
+            let shell = cx.new(|cx| shell::Shell::new(opening, shell::Tab::Tunnel, window, cx));
+            let weak = shell.downgrade();
+            cx.update_global::<AppModels, _>(|m, _| m.2 = Some(weak));
+            shell
         });
     match opened {
         Ok(handle) => {
@@ -123,6 +130,21 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
             cx.activate(true);
         }
         Err(e) => eprintln!("sbr's window did not open: {e}"),
+    }
+}
+
+/// Opens the window on its Settings tab: sbr → Settings… and ⌘,. A sheet
+/// or question up in the window keeps its page under it: the window only
+/// comes forward.
+#[cfg(target_os = "macos")]
+fn open_settings(cx: &mut koan_kit::app::App) {
+    let models = cx.global::<AppModels>().0.clone();
+    open_window(&models, cx);
+    if koan_kit::components::sheet::showing(cx) {
+        return;
+    }
+    if let Some(shell) = cx.global::<AppModels>().2.as_ref().and_then(|s| s.upgrade()) {
+        shell.update(cx, |s, cx| s.show(shell::Tab::Settings, cx));
     }
 }
 
@@ -190,7 +212,7 @@ pub fn run() {
     application.run(|cx: &mut App| {
         theme::init(cx);
         let models = Models::new(cx);
-        cx.set_global(AppModels(models.clone(), None));
+        cx.set_global(AppModels(models.clone(), None, None));
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
             while let Some(urls) = opened.next().await {
@@ -204,7 +226,13 @@ pub fn run() {
             cx.set_quit_mode(QuitMode::Explicit);
             dock::show(false);
             menubar::install(&models, cx);
-            app_menu::install(cx);
+            koan_kit::menu_bar::MenuBar::new("sbr")
+                .version(env!("CARGO_PKG_VERSION"))
+                .settings()
+                .install(cx);
+            // Answered once GPUI hands back the window the action came
+            // through, which `open_window` brings to the front.
+            cx.on_action(|_: &koan_kit::menu_bar::Settings, cx| cx.defer(open_settings));
             // Opened at launch only when there is nothing to connect yet,
             // or for the demo; otherwise from the menu bar, or by opening
             // sbr again.
