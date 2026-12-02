@@ -108,7 +108,7 @@ extension Sbr {
     ///
     /// `includeAllNetworks` sends everything through the tunnel, connections
     /// opened before it came up included, and blocks traffic while the tunnel
-    /// is down. `excludeLocalNetworks` stays off unless `allowLocalNetwork`:
+    /// is down (macOS only). `excludeLocalNetworks` stays off unless `allowLocalNetwork`:
     /// it exempts whatever the current network calls local, which is how
     /// TunnelCrack's LocalNet attack takes public ranges out of the tunnel.
     /// `enforceRoutes` makes the tunnel's routes win over more specific ones
@@ -126,6 +126,9 @@ extension Sbr {
         // and can strand the device until it restarts.
         #if os(macOS)
         proto.includeAllNetworks = enabled
+        #endif
+        // Applies under enforceRoutes as well as includeAllNetworks.
+        #if !os(tvOS)
         proto.excludeLocalNetworks = enabled && allowLocalNetwork
         #endif
         proto.enforceRoutes = enabled

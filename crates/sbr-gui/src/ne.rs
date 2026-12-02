@@ -333,7 +333,8 @@ impl Manager {
             proto.setProviderConfiguration(Some(&pc));
             // iOS keeps blocking traffic while an update replaces the
             // extension and can strand the device until it restarts, so
-            // there strict mode is enforced routes and on demand only.
+            // there strict mode is enforced routes and on demand, with the
+            // local network exempt under "allow local network".
             #[cfg(target_os = "macos")]
             proto.setIncludeAllNetworks(c.leak_protection);
             // Applies under enforceRoutes as well as includeAllNetworks, so

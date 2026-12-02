@@ -32,8 +32,8 @@ pub struct Settings {
     /// `strict_route`.
     pub strict: Option<bool>,
     /// Under `strict`, let local-network traffic bypass the tunnel. On by
-    /// default: strict mode otherwise breaks AirPlay, printers and LAN
-    /// servers.
+    /// default on iOS, where strict mode is on by default and otherwise
+    /// breaks AirPlay, printers and LAN servers.
     pub allow_local_network: bool,
     /// Connect on demand everywhere but `trusted_networks`.
     pub auto_connect: bool,
@@ -47,10 +47,10 @@ pub struct Settings {
 }
 
 const STRICT: &str = "strict";
-/// Under a key of its own since it defaults on: every save wrote
-/// `allowLocalNetwork`, false for anyone who never touched it, while it did
-/// nothing on iOS.
-const ALLOW_LOCAL_NETWORK: &str = "localNetwork";
+/// On iOS under a key of its own, since it defaults on there: every save
+/// wrote `allowLocalNetwork`, false for anyone who never touched it, while it
+/// did nothing on iOS. macOS keeps the old key and its default, off.
+const ALLOW_LOCAL_NETWORK: &str = if IOS { "localNetwork" } else { OLD_ALLOW_LOCAL_NETWORK };
 const OLD_ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
 const AUTO_CONNECT: &str = "autoConnect";
 const TRUSTED_NETWORKS: &str = "trustedNetworks";
@@ -62,7 +62,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             strict: None,
-            allow_local_network: true,
+            allow_local_network: IOS,
             auto_connect: false,
             trusted_networks: Vec::new(),
             userspace_tcp: true,
@@ -79,7 +79,11 @@ impl Settings {
         let has = |k: &str| d.objectForKey(&key(k)).is_some();
         Settings {
             strict: has(STRICT).then(|| d.boolForKey(&key(STRICT))),
-            allow_local_network: !has(ALLOW_LOCAL_NETWORK) || d.boolForKey(&key(ALLOW_LOCAL_NETWORK)),
+            allow_local_network: if has(ALLOW_LOCAL_NETWORK) {
+                d.boolForKey(&key(ALLOW_LOCAL_NETWORK))
+            } else {
+                IOS
+            },
             auto_connect: d.boolForKey(&key(AUTO_CONNECT)),
             trusted_networks: d
                 .stringArrayForKey(&key(TRUSTED_NETWORKS))
@@ -99,6 +103,10 @@ impl Settings {
             None => d.removeObjectForKey(&key(STRICT)),
         }
         d.setBool_forKey(self.allow_local_network, &key(ALLOW_LOCAL_NETWORK));
+        if IOS {
+            // The iOS value nothing reads any more.
+            d.removeObjectForKey(&key(OLD_ALLOW_LOCAL_NETWORK));
+        }
         d.setBool_forKey(self.auto_connect, &key(AUTO_CONNECT));
         d.setBool_forKey(self.userspace_tcp, &key(USERSPACE_TCP));
         d.setBool_forKey(self.verbose, &key(VERBOSE));

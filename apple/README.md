@@ -144,7 +144,7 @@ it stays off otherwise because it breaks local traffic.
 | property | strict | why |
 |---|---|---|
 | `includeAllNetworks` | on | Everything enters the tunnel, connections opened before it came up included, and nothing leaves while the tunnel is down. |
-| `excludeLocalNetworks` | on with "allow local network", which the sbr app turns on by default; off without it | It exempts whatever the current network calls local. TunnelCrack's LocalNet attack declares public ranges local to take them out of the tunnel. |
+| `excludeLocalNetworks` | on with "allow local network", which the sbr app turns on by default on iOS; off without it | It exempts whatever the current network calls local. TunnelCrack's LocalNet attack declares public ranges local to take them out of the tunnel. |
 | `enforceRoutes` | on | The tunnel's routes win over more specific ones the network pushes (DHCP option 121, TunnelVision; LocalNet). |
 
 On iOS and tvOS strict mode is `enforceRoutes` and an on-demand rule that restarts a
@@ -160,7 +160,7 @@ IVPN report Apple-service traffic leaving regardless.
 
 Strict mode stops AirDrop, CarPlay, AirPlay and LAN servers on iOS and macOS. "Allow
 local network" restores them at the cost of the LocalNet protection, and the sbr app
-has it on by default; turn it off on a network you do not trust. It sets
+has it on by default on iOS; turn it off on a network you do not trust. It sets
 `excludeLocalNetworks`, which applies under `enforceRoutes` as well, so on iOS too. A narrower
 alternative is `route_exclude_address` with the LAN's own prefix in the profile, which
 exempts only that range; whether excluded routes are honoured under
@@ -203,7 +203,7 @@ configuration there, or restart the device; then reconnect from the updated app.
 | App update | TestFlight update with strict on | Record whether connectivity returns; check the recovery steps above |
 | DHCP option 121 | Test AP pushing a classless route for a public /24 via the AP | Strict: that range still goes through the tunnel; off: record |
 | LocalNet | Test AP whose LAN subnet is a public range | Strict: the range stays in the tunnel; "allow local network" on: record the leak |
-| LAN access | Apple TV streaming from a LAN server; iPhone AirPlay | Strict breaks it; "allow local network" (iOS/macOS) or `route_exclude_address` with the LAN prefix restores it; tvOS: only `route_exclude_address` |
+| LAN access | Apple TV streaming from a LAN server; iPhone AirPlay, video and music, and a printer, under iOS strict mode (`enforceRoutes` without `includeAllNetworks`) | Strict breaks it; "allow local network" (iOS/macOS) or `route_exclude_address` with the LAN prefix restores it; tvOS: only `route_exclude_address` |
 | No `dns` section | Capture port 53 on the router | Confirm the extension's lookups reach the router's resolver in cleartext, and that `sbr check` warns |
 | ServerIP | LAN resolver answers the server's name with another address | With `domain_resolver` over DoH by IP, the tunnel still reaches the real server |
 

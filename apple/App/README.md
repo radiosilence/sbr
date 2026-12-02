@@ -177,7 +177,7 @@ local network** the LAN still works. On macOS it follows the active profile's
 because there it is `includeAllNetworks`, which stops AirDrop, CarPlay, AirPlay
 and LAN servers and can leave the device offline during an app update. On iOS
 and macOS, **allow local network**
-under it, on by default, lets local traffic bypass the tunnel again
+under it, on by default on iOS, lets local traffic bypass the tunnel again
 (`excludeLocalNetworks`); turning it off keeps the LocalNet protection. tvOS gets only the route
 enforcement, so a LAN server stays reachable there only through a
 `route_exclude_address` entry in the profile. Changes apply on reconnect.
