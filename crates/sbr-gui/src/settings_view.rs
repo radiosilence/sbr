@@ -152,34 +152,14 @@ impl SettingsPage {
             .row(
                 Toggle::new("strict", "block traffic outside the tunnel", strict).on_change(move |on, _, cx| {
                     let on = *on;
-                    vpn.update(cx, |v, cx| v.set_strict(on, cx))
+                    vpn.update(cx, |v, cx| v.update_settings(None, cx, |s| s.strict = Some(on)))
                 }),
             )
             .row(note(
-                if cfg!(target_os = "ios") {
-                    "the tunnel's routes win over any the network pushes, and a tunnel ios stops is started again. follows the profile's strict_route until set."
-                } else {
-                    "sends everything through the tunnel, connections opened before it included, and blocks traffic while it is down. follows the profile's strict_route until set. breaks airdrop and other local traffic."
-                },
+                "sends everything through the tunnel, connections opened before it included, and blocks traffic while it is down. follows the profile's strict_route until set. breaks airdrop and other local traffic.",
                 look,
             ));
-        if strict && cfg!(target_os = "ios") {
-            let vpn = self.vpn.clone();
-            section = section
-                .row(
-                    Toggle::new("kill-switch", "full kill switch", v.include_all_networks()).on_change(
-                        move |on, _, cx| {
-                            let on = *on;
-                            vpn.update(cx, |v, cx| v.set_kill_switch(on, cx))
-                        },
-                    ),
-                )
-                .row(note(
-                    "also takes connections opened before the tunnel, and nothing leaves while it is down, not even between ios stopping it and reconnecting. turn it off before updating sbr: an update with it on can leave the phone offline until it restarts. reconnects.",
-                    look,
-                ));
-        }
-        if v.include_all_networks() {
+        if strict {
             let vpn = self.vpn.clone();
             section = section
                 .row(
