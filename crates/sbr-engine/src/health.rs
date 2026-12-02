@@ -69,6 +69,15 @@ pub const BACKOFF_BASE: Duration = Duration::from_secs(120);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(1800);
 /// Minimum spacing of probes a signal triggers for one leaf.
 pub const PROBE_COOLDOWN: Duration = Duration::from_secs(30);
+/// How long a leaf that carried [`PROOF_BYTES`], or passed a data probe,
+/// needs no scheduled data probe. On a phone each probe keeps the radio up
+/// for seconds and moves 64 KiB, and a member carrying traffic proves itself
+/// all the time; elsewhere every scheduled probe runs, as before.
+pub const PROOF_TTL: Duration = if crate::MOBILE {
+    Duration::from_secs(3600)
+} else {
+    Duration::ZERO
+};
 /// After a probe a soft signal triggered passes (a false alarm), soft signals
 /// stop triggering probes for this long, so an app that long-polls does not
 /// keep the radio up with probes.
@@ -185,6 +194,8 @@ pub struct Record {
     /// this is the reason given should it fail.
     confirming: Option<Signal>,
     last_carried: Option<Instant>,
+    /// When the leaf last moved [`PROOF_BYTES`] or passed a data probe.
+    proven: Option<Instant>,
 }
 
 impl Record {
@@ -296,6 +307,7 @@ impl Record {
                 if self.soft_probe {
                     self.false_alarm = Some(now);
                 }
+                self.proven = Some(now);
                 self.events.clear();
                 match self.degraded {
                     None => {
@@ -343,6 +355,7 @@ impl Record {
             self.events.clear();
             self.strikes = 0;
             self.last_carried = Some(now);
+            self.proven = Some(now);
         }
     }
 
@@ -353,6 +366,12 @@ impl Record {
 
     pub fn degraded(&self) -> Option<Degraded> {
         self.degraded
+    }
+
+    /// Proven within `ttl` and not degraded: a scheduled data probe would
+    /// learn nothing new. Never with a zero `ttl`.
+    pub fn proven_within(&self, now: Instant, ttl: Duration) -> bool {
+        self.degraded.is_none() && self.proven.is_some_and(|t| now.duration_since(t) < ttl)
     }
 
     /// Degraded and past its back-off: probe it.
@@ -396,6 +415,14 @@ impl Health {
     pub fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
+
+    /// After a long sleep: how long ago a member proved itself is unknown,
+    /// since `Instant` stops while the device sleeps.
+    pub fn forget_proofs(&self) {
+        for r in self.0.lock().unwrap().values_mut() {
+            r.proven = None;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -407,7 +434,7 @@ fn epoch() -> Instant {
 }
 
 /// Milliseconds since [`epoch`], plus one so that 0 means "never".
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     epoch().elapsed().as_millis() as u64 + 1
 }
 
@@ -451,6 +478,13 @@ impl Activity {
             self.armed.store(true, Ordering::Relaxed);
             self.notify.notify_one();
         }
+    }
+
+    /// When bytes last moved either way ([`now_ms`]); 0 if never.
+    pub fn last_ms(&self) -> u64 {
+        self.last_up
+            .load(Ordering::Relaxed)
+            .max(self.last_down.load(Ordering::Relaxed))
     }
 
     /// The remote sent data within `within`.
@@ -688,6 +722,42 @@ mod tests {
         let d = r.degraded().unwrap();
         assert_eq!(d.reason, Signal::Reset);
         assert_eq!(d.until, t + 3 * S + BACKOFF_BASE);
+    }
+
+    #[test]
+    fn proof_spares_scheduled_probes_for_a_while() {
+        let t = Instant::now();
+        let ttl = Duration::from_secs(3600);
+        let mut r = Record::default();
+        assert!(!r.proven_within(t, ttl), "never proven");
+        r.success(t);
+        assert!(r.proven_within(t + 10 * S, ttl));
+        assert!(!r.proven_within(t + ttl, ttl), "proof expires");
+        assert!(!r.proven_within(t + S, Duration::ZERO), "a zero ttl spares nothing");
+
+        // A passed probe proves too; a degraded leaf never counts as proven.
+        let mut r = Record::default();
+        assert!(r.begin_probe());
+        r.probe_done(t, Verdict::Pass);
+        assert!(r.proven_within(t + S, ttl));
+        for d in ["1", "2", "3"] {
+            r.report(t + 2 * S, Signal::Reset, d, None);
+        }
+        assert!(r.degraded().is_some());
+        assert!(!r.proven_within(t + 3 * S, ttl));
+
+        // After a long sleep the proofs' ages are unknown: forgotten, and a
+        // degradation stays.
+        let h = Health::default();
+        h.with("a", |r| r.success(t));
+        h.with("b", |r| {
+            for d in ["1", "2", "3"] {
+                r.report(t, Signal::Reset, d, None);
+            }
+        });
+        h.forget_proofs();
+        assert!(!h.with("a", |r| r.proven_within(t + S, ttl)));
+        assert!(h.degraded("b").is_some());
     }
 
     #[test]

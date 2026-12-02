@@ -83,6 +83,9 @@ pub struct GroupEnv {
     pub health: Health,
     handle: OnceLock<tokio::runtime::Handle>,
     shutdown: watch::Sender<bool>,
+    /// The device sleeps (`Engine::sleep`): scheduled probing waits for it
+    /// to wake. Probes that failing traffic asks for still run.
+    asleep: AtomicBool,
 }
 
 /// A standalone environment (own registry, no cache file), for outbounds
@@ -107,7 +110,45 @@ impl GroupEnv {
             health: Health::default(),
             handle: OnceLock::new(),
             shutdown: watch::channel(false).0,
+            asleep: AtomicBool::new(false),
         }
+    }
+
+    /// The device is going to sleep: probe loops stop at their next round
+    /// and none starts until [`Self::wake`], so a phone in a pocket wakes
+    /// no radio for them.
+    pub fn sleep(&self) {
+        self.asleep.store(true, Ordering::Release);
+        for g in self.urltests() {
+            g.idle_at_sleep
+                .store(g.idle_for().as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Back from sleep. Time asleep does not count as idle (the uptime clock
+    /// runs through the brief wakes in between), so a group in use when the
+    /// device slept resumes probing on its interval at the next use, instead
+    /// of re-measuring every member first; one idle before it is as idle as
+    /// it was. A group a network change marked stale while asleep is
+    /// re-probed now if its loop runs, else at its next use.
+    pub fn wake(&self) {
+        self.asleep.store(false, Ordering::Release);
+        for g in self.urltests() {
+            let idle = g.idle_at_sleep.load(Ordering::Relaxed);
+            g.last_active.store(g.now_ms().saturating_sub(idle), Ordering::Relaxed);
+            if g.probing()
+                && g.stale.swap(false, Ordering::AcqRel)
+                && let Some(me) = g.me.upgrade()
+            {
+                self.spawn(async move {
+                    me.url_test(true).await;
+                });
+            }
+        }
+    }
+
+    fn asleep(&self) -> bool {
+        self.asleep.load(Ordering::Acquire)
     }
 
     pub fn history(&self, tag: &str) -> Option<Delay> {
@@ -157,8 +198,15 @@ impl GroupEnv {
     pub async fn probe(self: &Arc<Self>, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
         let r = self.measure(o, url).await;
         if r.is_ok() {
-            let (env, leaf, url) = (self.clone(), real_leaf(o), url.cloned());
-            self.spawn(async move { env.check(leaf, url, false).await });
+            let leaf = real_leaf(o);
+            // Recently proven (by traffic or a probe) on a phone: skip it.
+            let proven = self
+                .health
+                .with(leaf.tag(), |h| h.proven_within(Instant::now(), health::PROOF_TTL));
+            if !proven {
+                let (env, url) = (self.clone(), url.cloned());
+                self.spawn(async move { env.check(leaf, url, false).await });
+            }
         }
         r
     }
@@ -380,7 +428,8 @@ impl GroupEnv {
                 groups.iter().find_map(|g| g.url.clone()),
             )
         };
-        if idle {
+        // Asleep, the next use after waking checks members that are due.
+        if idle || self.asleep() {
             return;
         }
         let Some(o) = self.leaf(tag) else { return };
@@ -557,6 +606,11 @@ pub struct UrlTest {
     epoch: Instant,
     /// Milliseconds since `epoch`.
     last_active: AtomicU64,
+    /// A network change came while nothing probed, or while asleep: check
+    /// everything, fresh or not, at the next chance.
+    stale: AtomicBool,
+    /// How idle the group was when the device went to sleep, in ms.
+    idle_at_sleep: AtomicU64,
 }
 
 impl UrlTest {
@@ -599,6 +653,8 @@ impl UrlTest {
             update: Mutex::new(()),
             epoch: Instant::now(),
             last_active: AtomicU64::new(0),
+            stale: AtomicBool::new(false),
+            idle_at_sleep: AtomicU64::new(0),
         }))
     }
 
@@ -636,6 +692,11 @@ impl UrlTest {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
+        // Asleep: traffic the system lets through while the device sleeps
+        // starts no probing; the first use after waking does.
+        if self.env.asleep() {
+            return;
+        }
         if self.looping.swap(true, Ordering::AcqRel) {
             self.last_active.store(self.now_ms(), Ordering::Relaxed);
             return;
@@ -648,21 +709,30 @@ impl UrlTest {
         let mut stop = self.env.shutdown.subscribe();
         // Resuming after a long idle (the history is stale), or with members
         // whose back-off ran out while the group was idle: check now.
-        if self.idle_for() > self.interval || self.members_due() {
+        let stale = self.stale.swap(false, Ordering::AcqRel);
+        if stale || self.idle_for() > self.interval || self.members_due() {
             self.last_active.store(self.now_ms(), Ordering::Relaxed);
-            self.url_test(false).await;
+            self.url_test(stale).await;
         }
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(jittered(self.interval)) => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
-            if self.idle_for() > self.idle_timeout {
-                debug!(group = %self.tag, "idle, pausing probes");
+            let seen = self.last_active.load(Ordering::Relaxed);
+            if self.idle_for() > self.idle_timeout || self.env.asleep() {
+                debug!(group = %self.tag, "idle or asleep, pausing probes");
                 self.looping.store(false, Ordering::Release);
-                return;
+                // A use that came in between, after waking, saw the loop
+                // still running and left it to this one: carry on.
+                let used = self.last_active.load(Ordering::Relaxed) != seen;
+                if !(used && !self.env.asleep() && !self.looping.swap(true, Ordering::AcqRel)) {
+                    return;
+                }
+                continue;
             }
-            self.url_test(false).await;
+            let stale = self.stale.swap(false, Ordering::AcqRel);
+            self.url_test(stale).await;
         }
     }
 
@@ -750,15 +820,15 @@ impl UrlTest {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
-        if self.probing() {
+        if self.probing() && !self.env.asleep() {
             if let Some(me) = self.me.upgrade() {
                 self.env.spawn(async move {
                     me.url_test(true).await;
                 });
             }
         } else {
-            // Stale: the next use re-probes before anything else.
-            self.last_active.store(0, Ordering::Relaxed);
+            // Stale: the next use, after waking, re-probes before anything else.
+            self.stale.store(true, Ordering::Release);
         }
     }
 

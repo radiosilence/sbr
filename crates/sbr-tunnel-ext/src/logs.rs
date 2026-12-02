@@ -133,6 +133,9 @@ pub fn forward_core_logs() {
 const CAPACITY: usize = 1000;
 
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// Lines appended so far, so a saved tail is written again only when it
+/// changed.
+static APPENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The session log in the private directory, and its previous half.
 pub const FILE: &str = "tunnel.log";
@@ -157,6 +160,18 @@ pub fn append(level: Level, message: &str) {
     while lines.len() > CAPACITY {
         lines.pop_front();
     }
+    APPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Changes whenever a line is appended.
+pub fn generation() -> u64 {
+    APPENDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The last `n` lines, oldest first.
+pub fn tail(n: usize) -> Vec<String> {
+    let lines = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    lines.iter().skip(lines.len().saturating_sub(n)).cloned().collect()
 }
 
 /// Open the session log in `dir`, and bring its last lines back into the

@@ -310,6 +310,48 @@ impl Engine {
         info!(udp_sessions = udp, "network changed: reset path-bound state");
     }
 
+    /// The device is going to sleep: scheduled probing stops until
+    /// [`Self::wake`]. On a phone every connection idle for [`SHED_IDLE`] is
+    /// closed too, so nothing is kept alive while it sleeps: no TCP
+    /// keep-alives, no QUIC pings, and the pooled sessions they held close on
+    /// their own idle timers. Connections still moving data (music, a
+    /// download) stay, as does what failover knows. The app whose connection
+    /// it was reconnects when it next has something to send, at the cost of a
+    /// handshake; kept alive, each idle connection costs a radio wake-up
+    /// every few seconds to minutes. A quiet session that would have outlived
+    /// the sleep (an idle SSH shell) is closed too: that is the trade.
+    pub fn sleep(&self) {
+        self.groups.sleep();
+        if MOBILE {
+            let shed = self.tracker.close_idle(SHED_IDLE);
+            info!(closed = shed, "asleep: closed idle connections");
+        }
+    }
+
+    /// Back from sleep, on the network it slept on (a different one arrives
+    /// as a network change). Nothing is re-probed: re-measuring every member
+    /// at each wake kept a phone's radio busy, and the next use resumes
+    /// probing on its interval. After a `long` sleep, NAT mappings have
+    /// likely lapsed, so pooled connections and UDP sessions are dropped, as
+    /// at a network change, which sends nothing until the next use; and what
+    /// proved each member is forgotten, since the monotonic clock its age is
+    /// kept on stood still while the device slept. Degradations stay.
+    pub fn wake(&self, long: bool) {
+        if long {
+            let udp = self.nat.clear();
+            for o in &self.outbounds {
+                o.network_changed();
+            }
+            crate::tls::network_changed();
+            self.groups.health.forget_proofs();
+            info!(
+                udp_sessions = udp,
+                "woke after a long sleep: reset path-bound connections"
+            );
+        }
+        self.groups.wake();
+    }
+
     /// The host moved to a new network path (Wi-Fi ↔ cellular). Like
     /// `network_changed`, except outbounds that can migrate (hysteria2 over
     /// sbr's own socket) move their live QUIC connection to a fresh socket on
@@ -520,6 +562,9 @@ async fn status(engine: Arc<Engine>, tuns: Vec<Arc<sbr_tun::Stack>>) {
 }
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(300);
+/// Connections that have moved nothing for this long when the device goes
+/// to sleep are closed ([`Engine::sleep`]).
+pub const SHED_IDLE: Duration = Duration::from_secs(30);
 
 async fn accept_loop(listener: TcpListener, ctx: Arc<inbound::Context>) {
     loop {

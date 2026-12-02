@@ -68,10 +68,26 @@ The provider:
    it is kept, including a `status` line every five minutes with the
    connections open, bytes moved, connects that succeeded and failed, and
    packets read from the TUN.
-5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the set of physical
-   interfaces changes. `wake()` calls it too, because UDP NAT mappings are likely gone
-   after sleep. `sleep()` returns immediately: an idle sbr arms no timers, so there is
-   nothing to pause.
+5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the physical
+   interfaces or their IPv4 gateways change, so moving from one Wi-Fi network to another
+   counts though both are `en0` (two networks with the same gateway address still look
+   alike). `sleep()` stops urltest probing and the heartbeat until `wake()`, so the
+   extension arms no timers of its own while the device sleeps; traffic the system lets
+   through meanwhile starts no probing, and an engine a profile refresh starts then
+   starts asleep. On iOS and tvOS, going to sleep also closes every connection that has
+   moved nothing for 30 s, so nothing is kept alive while the device sleeps (no TCP
+   keep-alives, no QUIC pings, and the pooled sessions they held close on their idle
+   timers); one still moving data, such as music or a download, stays. The app whose
+   connection it was reconnects when it next has something to send, which costs one
+   handshake; a quiet session that would have outlived the sleep, such as an idle SSH
+   shell, is closed too. A wake and a sleep apply in the order the system called them. `wake()` re-probes nothing, and time asleep does not count as idle, so
+   the next use resumes probing on its interval: re-measuring every member at each
+   wake, each notification and unlock, kept a phone's radio busy. After a sleep of two
+   minutes or more it drops pooled connections and UDP sessions, whose NAT mappings have
+   likely lapsed, and forgets which members proved themselves when, since the clock
+   that ages those proofs stood still; that sends nothing until the next use. A report
+   that has no gateway yet, as while DHCP answers, keeps the last one, so joining a
+   network does not count as two changes.
 6. Answers `SbrRequest` app messages (`groups`, `select`, `stats`, `connections`,
    `closeConnection`, `reload`, `profile`).
    On the app side, call `NETunnelProviderSession.send(_:)`.
@@ -86,8 +102,10 @@ The provider:
 9. Reports how the previous process ended on the next start: a crash file
    written by sbr's panic and signal handlers, the stop reason when the
    system stopped the tunnel, or, failing both, the last heartbeat (time,
-   memory, CPU share, connections, written every 5 s) with the 40 log lines
-   before it. iOS kills an extension for memory or CPU without a report the
+   memory, CPU share, connections) with the 40 log lines before it. The
+   heartbeat samples every second while traffic moves and saves every 5 s;
+   idle, its samples spread out to one a minute, and while the device sleeps
+   there are none, the state at sleep saved. iOS kills an extension for memory or CPU without a report the
    extension can see, so this is the only trace of it.
 
 ### Remote profile refresh
