@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.2
+
+### Fixed
+
+- **iOS: "block traffic outside the tunnel" and "allow the local network" are on by default, and the local network one works.** Out of the box the LAN goes direct, everything else through the tunnel, and the network cannot route traffic around it; a tunnel iOS stops is started again. "Allow the local network" had done nothing on iOS since strict mode stopped using `includeAllNetworks`; it now sets `excludeLocalNetworks` there as on macOS. Turn it off on networks you do not trust.
+- **The site and privacy policy match the app.** The privacy policy names the address lookup the Live Activity makes through the tunnel, which it had left out, and the features page describes iOS leak protection as it now is, the Live Activity and the battery behaviour.
+
 ## 0.6.1
 
 ### Fixed
