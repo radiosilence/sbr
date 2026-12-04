@@ -62,7 +62,9 @@ fn demo() -> bool {
 }
 
 /// The extension's XPC service, which answers only sbr's app; the app in
-/// turn talks only to sbr's extension, signed by the same team.
+/// turn talks only to sbr's extension, signed by the same team. The team is
+/// the app's own signature's, or else its app group's prefix, which on
+/// macOS is the team.
 fn client() -> Option<xpc::Client> {
     let group = NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&NSString::from_str("SbrAppGroup"))?
@@ -70,7 +72,9 @@ fn client() -> Option<xpc::Client> {
         .ok()?
         .to_string();
     let extension = crate::ne::tunnel_bundle_id()?;
-    let team = sbr_filter::process::own_signing().team?;
+    let team = sbr_filter::process::own_signing()
+        .team
+        .or_else(|| group.split('.').next().map(str::to_owned))?;
     xpc::Client::new(&format!("{group}.tunnel"), &xpc::requirement(&team, &extension)).ok()
 }
 
