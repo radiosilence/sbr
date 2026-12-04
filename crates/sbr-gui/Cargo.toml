@@ -58,8 +58,9 @@ objc2-core-foundation = { version = "0.3.2", features = ["CFString", "CFDictiona
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
 sbr-apple = { path = "../sbr-apple" }
 
-# The menu bar item, the Dock, and launch at login.
+# The menu bar item, the Dock, launch at login, and the app filter.
 [target.'cfg(target_os = "macos")'.dependencies]
+sbr-filter = { path = "../sbr-filter" }
 objc2-app-kit = { version = "0.3.2", features = [
   "NSApplication",
   "NSButton",

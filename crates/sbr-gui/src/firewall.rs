@@ -1,14 +1,36 @@
-//! The per-app firewall: sbr's content filter, `SbrFilterProvider`, which
-//! runs in the Developer ID build's system extension beside the tunnel. Its
-//! configuration is NetworkExtension's filter configuration
-//! (`NEFilterManager`), separate from the VPN's, so it runs whether or not
-//! the tunnel does.
+//! The app filter: sbr's content filter, `SbrFilterProvider`, which runs in
+//! the Developer ID build's system extension beside the tunnel. Whether it
+//! runs is NetworkExtension's filter configuration (`NEFilterManager`),
+//! separate from the VPN's, so it filters whether or not the tunnel is up.
+//! What it saw, and its rules, are asked for over XPC on the extension's
+//! Mach service, once a second while the apps page or the menu shows them.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::channel::oneshot;
+use futures::future::{Either, select};
 use koan_kit::app::*;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSBundle, NSString};
 use objc2_network_extension::{NEFilterManager, NEFilterProviderConfiguration};
+use sbr_filter::proto::{AppEntry, FirewallRequest, FirewallResponse, FirewallSnapshot};
+use sbr_filter::xpc;
 
 use crate::ne::completed;
+
+const POLL: Duration = Duration::from_secs(1);
+/// The most apps the menu lists.
+const MENU: usize = 8;
+/// An answer later than this is no answer: the extension is not running.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// Who is looking at the filter's figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Watcher {
+    Page,
+    Menu,
+}
 
 pub struct Firewall {
     /// Whether the filter is on, once the configuration has been read.
@@ -16,22 +38,59 @@ pub struct Firewall {
     pub error: Option<String>,
     /// A change is being saved.
     pub busy: bool,
+    /// The filter's last answer.
+    pub snapshot: Option<FirewallSnapshot>,
+    /// Why the last poll had no answer.
+    pub unreachable: Option<String>,
+    /// The menu's apps in the order they had when it opened, so a line
+    /// does not change app under the pointer.
+    menu_order: Option<Vec<String>>,
+    client: Option<Arc<xpc::Client>>,
+    demo: bool,
+    watchers: BTreeSet<Watcher>,
+    poll: Option<Task<()>>,
 }
 
 /// Whether this build can filter: only its system extension hosts the
 /// filter provider.
 pub fn supported() -> bool {
-    crate::install::system_extension()
+    crate::install::system_extension() || demo()
+}
+
+fn demo() -> bool {
+    std::env::var_os("SBR_GUI_DEMO").is_some()
+}
+
+/// The extension's XPC service, which answers only sbr's app; the app in
+/// turn talks only to sbr's extension, signed by the same team.
+fn client() -> Option<xpc::Client> {
+    let group = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("SbrAppGroup"))?
+        .downcast::<NSString>()
+        .ok()?
+        .to_string();
+    let extension = crate::ne::tunnel_bundle_id()?;
+    let team = sbr_filter::process::own_signing().team?;
+    xpc::Client::new(&format!("{group}.tunnel"), &xpc::requirement(&team, &extension)).ok()
 }
 
 impl Firewall {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let demo = demo();
         let mut firewall = Firewall {
-            enabled: None,
+            enabled: demo.then_some(true),
             error: None,
             busy: false,
+            snapshot: None,
+            unreachable: None,
+            menu_order: None,
+            client: None,
+            demo,
+            watchers: BTreeSet::new(),
+            poll: None,
         };
-        if supported() {
+        if supported() && !demo {
+            firewall.client = client().map(Arc::new);
             firewall.reload(cx);
         }
         firewall
@@ -48,6 +107,7 @@ impl Firewall {
                     Ok(()) => f.enabled = Some(enabled),
                     Err(e) => f.error = Some(e),
                 }
+                f.repoll(cx);
                 cx.notify();
             });
         })
@@ -57,7 +117,7 @@ impl Firewall {
     /// Turns the filter on or off. Turning it on the first time asks the
     /// user to allow sbr to filter network content.
     pub fn set_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.busy || !supported() {
+        if self.busy || !supported() || self.demo {
             return;
         }
         self.busy = true;
@@ -71,10 +131,196 @@ impl Firewall {
                     Ok(()) => f.enabled = Some(on),
                     Err(e) => f.error = Some(e),
                 }
+                if !on {
+                    f.snapshot = None;
+                }
+                f.repoll(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Polls while anything watches and the filter is on.
+    pub fn watch(&mut self, who: Watcher, on: bool, cx: &mut Context<Self>) {
+        let changed = if on {
+            self.watchers.insert(who)
+        } else {
+            self.watchers.remove(&who)
+        };
+        if who == Watcher::Menu {
+            self.menu_order = None;
+            self.pin_menu();
+        }
+        if changed {
+            self.repoll(cx);
+        }
+    }
+
+    fn pin_menu(&mut self) {
+        if self.watchers.contains(&Watcher::Menu) && self.menu_order.is_none() && self.snapshot.is_some() {
+            self.menu_order = Some(self.top(MENU).into_iter().map(|a| a.key.clone()).collect());
+        }
+    }
+
+    fn repoll(&mut self, cx: &mut Context<Self>) {
+        let wanted = !self.watchers.is_empty() && self.enabled == Some(true);
+        if !wanted {
+            self.poll = None;
+            return;
+        }
+        if self.poll.is_some() {
+            return;
+        }
+        self.poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(ask) = this.update(cx, |f, cx| f.ask(FirewallRequest::Snapshot {}, cx)) else {
+                    return;
+                };
+                let answer = ask.await;
+                let alive = this.update(cx, |f, cx| {
+                    f.take(answer);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(POLL).await;
+            }
+        }));
+    }
+
+    /// Sends a request; the answer, or why there is none.
+    fn ask(&self, request: FirewallRequest, cx: &mut Context<Self>) -> Task<Result<FirewallResponse, String>> {
+        if self.demo {
+            let snapshot = crate::demo::firewall(&request);
+            return Task::ready(Ok(FirewallResponse {
+                snapshot: Some(snapshot),
+                ..FirewallResponse::default()
+            }));
+        }
+        let Some(client) = self.client.clone() else {
+            return Task::ready(Err("this build cannot reach the app filter".into()));
+        };
+        let body = match serde_json::to_vec(&request) {
+            Ok(b) => b,
+            Err(e) => return Task::ready(Err(e.to_string())),
+        };
+        let timer = cx.background_executor().timer(PATIENCE);
+        cx.background_spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            client.request(&body, move |r| {
+                let _ = tx.send(r);
+            });
+            match select(rx, timer).await {
+                Either::Left((Ok(Ok(reply)), _)) => {
+                    serde_json::from_slice::<FirewallResponse>(&reply).map_err(|e| e.to_string())
+                }
+                Either::Left((Ok(Err(e)), _)) => Err(e),
+                Either::Left((Err(_), _)) => Err("the app filter went away".into()),
+                Either::Right(_) => Err("the app filter is not answering".into()),
+            }
+        })
+    }
+
+    fn take(&mut self, answer: Result<FirewallResponse, String>) {
+        match answer {
+            Ok(r) => {
+                self.unreachable = r.error;
+                if let Some(s) = r.snapshot {
+                    self.snapshot = Some(s);
+                }
+            }
+            Err(e) => self.unreachable = Some(e),
+        }
+        self.pin_menu();
+    }
+
+    fn change(&mut self, request: FirewallRequest, cx: &mut Context<Self>) {
+        let ask = self.ask(request, cx);
+        cx.spawn(async move |this, cx| {
+            let answer = ask.await;
+            let _ = this.update(cx, |f, cx| {
+                if let Err(e) = &answer {
+                    f.error = Some(e.clone());
+                }
+                f.take(answer);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ticks or unticks an app. One that runs under another app goes back
+    /// to following it when ticked to what that app is.
+    pub fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let Some(app) = snapshot.apps.iter().find(|a| a.key == key) else {
+            return;
+        };
+        if app.essential {
+            return;
+        }
+        let allowed = !app.allowed;
+        let parent = app
+            .parent
+            .as_ref()
+            .and_then(|p| snapshot.apps.iter().find(|a| &a.key == p));
+        let rule = match parent {
+            Some(p) if p.allowed == allowed => None,
+            _ => Some(allowed),
+        };
+        self.change(
+            FirewallRequest::SetAllowed {
+                app: key.to_owned(),
+                allowed: rule,
+            },
+            cx,
+        );
+    }
+
+    pub fn set_trip(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change(FirewallRequest::SetTrip { on }, cx);
+    }
+
+    pub fn reset_session(&mut self, cx: &mut Context<Self>) {
+        self.change(FirewallRequest::ResetSession {}, cx);
+    }
+
+    /// The apps the menu lists: in the order they had when it opened, while
+    /// it is open.
+    pub fn menu_apps(&self) -> Vec<&AppEntry> {
+        let Some(s) = &self.snapshot else { return Vec::new() };
+        match &self.menu_order {
+            Some(order) => order
+                .iter()
+                .filter_map(|k| s.apps.iter().find(|a| &a.key == k))
+                .collect(),
+            None => self.top(MENU),
+        }
+    }
+
+    /// Those moving data now, then the rest of today's busiest, at most `n`.
+    fn top(&self, n: usize) -> Vec<&AppEntry> {
+        let Some(s) = &self.snapshot else { return Vec::new() };
+        let mut apps: Vec<&AppEntry> = s
+            .apps
+            .iter()
+            .filter(|a| a.totals.today.total() > 0 || a.open > 0)
+            .collect();
+        apps.sort_by(|a, b| {
+            let rate = |e: &AppEntry| e.rate.up + e.rate.down;
+            rate(b)
+                .total_cmp(&rate(a))
+                .then(b.totals.today.total().cmp(&a.totals.today.total()))
+        });
+        apps.truncate(n);
+        apps
     }
 }
 

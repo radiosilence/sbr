@@ -315,6 +315,8 @@ targets:
         NSSystemExtensionUsageDescription: Routes this Mac's traffic through your sbr profile, and measures and filters it by app.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # The app the content filter's XPC service answers.
+        SbrAppIdentifier: $(SBR_BUNDLE_ID).mac
         NetworkExtension:
           NEMachServiceName: $(SBR_APP_GROUP).tunnel
           # Both providers run in the extension's one process.

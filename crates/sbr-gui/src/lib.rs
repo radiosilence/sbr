@@ -10,6 +10,8 @@ pub mod rules;
 pub mod app_menu;
 pub mod swift;
 
+#[cfg(target_os = "macos")]
+pub mod apps_view;
 #[cfg(target_vendor = "apple")]
 pub mod connections;
 #[cfg(target_vendor = "apple")]
@@ -82,9 +84,12 @@ impl Models {
     }
 }
 
-/// The app's models, and its window while one is open.
+/// The app's models, and its window and the shell in it while one is open.
 #[cfg(target_vendor = "apple")]
-pub struct AppModels(pub Models, Option<koan_kit::app::AnyWindowHandle>);
+pub struct AppModels(
+    pub Models,
+    Option<(koan_kit::app::AnyWindowHandle, koan_kit::app::WeakEntity<shell::Shell>)>,
+);
 
 #[cfg(target_vendor = "apple")]
 impl koan_kit::app::Global for AppModels {}
@@ -94,12 +99,20 @@ impl koan_kit::app::Global for AppModels {}
 /// macOS the app shows in the Dock and the app switcher.
 #[cfg(target_vendor = "apple")]
 pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
+    open_window_at(models, None, cx)
+}
+
+/// Opens the window, or brings it forward, on `tab` when one is given.
+pub fn open_window_at(models: &Models, tab: Option<shell::Tab>, cx: &mut koan_kit::app::App) {
     use koan_kit::app::*;
     use koan_kit::components::{MainWindow, ToolbarMetrics};
 
-    if let Some(handle) = cx.try_global::<AppModels>().and_then(|m| m.1) {
+    if let Some((handle, shell)) = cx.try_global::<AppModels>().and_then(|m| m.1.clone()) {
         let shown = handle.update(cx, |_, window, _| window.activate_window());
         if shown.is_ok() {
+            if let (Some(tab), Some(shell)) = (tab, shell.upgrade()) {
+                shell.update(cx, |s, cx| s.show(tab, cx));
+            }
             #[cfg(target_os = "macos")]
             dock::show(true);
             cx.activate(true);
@@ -110,6 +123,8 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
     dock::show(true);
     models.tunnel.update(cx, |t, cx| t.watch(true, cx));
     let opening = models.clone();
+    let made = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let making = made.clone();
     let opened = MainWindow::new("sbr", "cc.blit.sbr")
         .size(880.0, 720.0)
         .buttons_at(ToolbarMetrics::WINDOW_BUTTONS_ORIGIN)
@@ -117,19 +132,26 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
             let closing = opening.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 closing.tunnel.update(cx, |t, cx| t.watch(false, cx));
+                #[cfg(target_os = "macos")]
+                closing
+                    .firewall
+                    .update(cx, |f, cx| f.watch(firewall::Watcher::Page, false, cx));
                 cx.update_global::<AppModels, _>(|m, _| m.1 = None);
                 #[cfg(target_os = "macos")]
                 dock::show(false);
                 true
             });
-            cx.new(|cx| shell::Shell::new(opening, shell::Tab::Tunnel, window, cx))
+            let shell = cx.new(|cx| shell::Shell::new(opening, tab.unwrap_or(shell::Tab::Tunnel), window, cx));
+            *making.borrow_mut() = Some(shell.downgrade());
+            shell
         });
-    match opened {
-        Ok(handle) => {
-            cx.update_global::<AppModels, _>(|m, _| m.1 = Some(handle));
+    match (opened, made.take()) {
+        (Ok(handle), Some(shell)) => {
+            cx.update_global::<AppModels, _>(|m, _| m.1 = Some((handle, shell)));
             cx.activate(true);
         }
-        Err(e) => eprintln!("sbr's window did not open: {e}"),
+        (Ok(_), None) => eprintln!("sbr's window opened without its shell"),
+        (Err(e), _) => eprintln!("sbr's window did not open: {e}"),
     }
 }
 

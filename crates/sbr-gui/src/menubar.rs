@@ -1,10 +1,11 @@
 //! sbr on macOS lives in the menu bar: the arch, lit while the tunnel is up,
 //! and a menu to connect and disconnect, switch profiles, pick each group's
-//! route, open the window, launch at login and quit. While the menu is open
-//! the tunnel is polled, so the rates and latencies in it are live; the
-//! menu is rebuilt only when what it shows changes. Its commands use macOS
-//! title case, as system chrome beside other apps' menus; the status line
-//! is the app's own label and stays lowercase.
+//! route, switch the app filter and trip mode and allow the busiest apps,
+//! open the window, launch at login and quit. While the menu is open the
+//! tunnel and the app filter are polled, so the rates and latencies in it
+//! are live; the menu is rebuilt only when what it shows changes. Its
+//! commands use macOS title case, as system chrome beside other apps'
+//! menus; the status line is the app's own label and stays lowercase.
 
 use std::collections::BTreeSet;
 
@@ -39,9 +40,31 @@ struct Shown {
     login: Login,
     /// The system extension waits for the user to allow it.
     needs_approval: bool,
-    /// The app filter, in a build that has one: whether it is on (once
-    /// known), and whether a change is being saved.
-    filter: Option<(Option<bool>, bool)>,
+    /// The app filter, in a build that has one.
+    filter: Option<Filter>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Filter {
+    /// Whether it is on, once known.
+    enabled: Option<bool>,
+    /// A change is being saved.
+    busy: bool,
+    /// Trip mode, once the filter has answered.
+    trip: Option<bool>,
+    /// What crossed the network today and this month.
+    metered: Option<String>,
+    apps: Vec<AppLine>,
+}
+
+#[derive(Clone, PartialEq)]
+struct AppLine {
+    key: String,
+    name: String,
+    allowed: bool,
+    essential: bool,
+    today: String,
+    rate: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,7 +93,11 @@ impl Global for MenuBar {}
 /// Puts sbr in the menu bar, following `models` from then on.
 pub fn install(models: &Models, cx: &mut App) {
     let tunnel = models.tunnel.clone();
-    let opened = move |open: bool, cx: &mut App| tunnel.update(cx, |t, cx| t.peek(open, cx));
+    let firewall = models.firewall.clone();
+    let opened = move |open: bool, cx: &mut App| {
+        tunnel.update(cx, |t, cx| t.peek(open, cx));
+        firewall.update(cx, |f, cx| f.watch(crate::firewall::Watcher::Menu, open, cx));
+    };
     let Some(item) = StatusItem::install("sbr", opened, cx) else {
         return;
     };
@@ -154,10 +181,38 @@ fn shown(models: &Models, cx: &App) -> Shown {
         testing: tunnel.testing.clone(),
         login: login(),
         needs_approval: vpn.needs_approval,
-        filter: crate::firewall::supported().then(|| {
-            let f = models.firewall.read(cx);
-            (f.enabled, f.busy)
+        filter: crate::firewall::supported().then(|| filter(models.firewall.read(cx))),
+    }
+}
+
+fn filter(f: &crate::firewall::Firewall) -> Filter {
+    let snapshot = f.snapshot.as_ref().filter(|_| f.enabled == Some(true));
+    Filter {
+        enabled: f.enabled,
+        busy: f.busy,
+        trip: snapshot.map(|s| s.trip),
+        metered: snapshot.map(|s| {
+            format!(
+                "today {} · this month {}",
+                bytes(s.metered.today.total() as f64),
+                bytes(s.metered.month.total() as f64)
+            )
         }),
+        apps: if snapshot.is_some() {
+            f.menu_apps()
+                .into_iter()
+                .map(|a| AppLine {
+                    key: a.key.clone(),
+                    name: a.name.clone(),
+                    allowed: a.allowed,
+                    essential: a.essential,
+                    today: format!("today {}", bytes(a.totals.today.total() as f64)),
+                    rate: (a.rate.up + a.rate.down >= 1.0).then(|| rate(a.rate.up + a.rate.down)),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -255,6 +310,62 @@ fn group_entry(g: &Group, all: &[Group], testing: bool, models: &Models) -> Entr
         })
 }
 
+/// The app filter's switch, trip mode, and the busiest apps, each ticked
+/// while it may use the network in trip mode; choosing one changes that.
+fn filter_entries(filter: &Filter, models: &Models, entries: &mut Vec<Entry>) {
+    let firewall = models.firewall.clone();
+    let on = filter.enabled == Some(true);
+    entries.push(
+        Entry::action("App Filter", move |cx| {
+            firewall.update(cx, |f, cx| f.set_enabled(!on, cx));
+        })
+        .subtitle(filter.metered.clone().unwrap_or_default())
+        .symbol("line.3.horizontal.decrease.circle")
+        .checked(on)
+        .enabled(filter.enabled.is_some() && !filter.busy),
+    );
+    let Some(trip) = filter.trip else { return };
+    let firewall = models.firewall.clone();
+    entries.push(
+        Entry::action("Trip Mode", move |cx| {
+            firewall.update(cx, |f, cx| f.set_trip(!trip, cx));
+        })
+        .subtitle(if trip {
+            "only ticked apps reach the network"
+        } else {
+            "every app reaches the network"
+        })
+        .symbol("airplane")
+        .checked(trip),
+    );
+    if !filter.apps.is_empty() {
+        entries.push(Entry::Header("Apps".into()));
+    }
+    for app in &filter.apps {
+        let (firewall, key) = (models.firewall.clone(), app.key.clone());
+        entries.push(
+            Entry::action(app.name.clone(), move |cx| {
+                firewall.update(cx, |f, cx| f.toggle(&key, cx));
+            })
+            .subtitle(if app.essential {
+                format!("{} · always allowed", app.today)
+            } else {
+                app.today.clone()
+            })
+            .badge(app.rate.clone())
+            .checked(app.allowed)
+            .enabled(!app.essential),
+        );
+    }
+    let opening = models.clone();
+    entries.push(
+        Entry::action("All Apps…", move |cx| {
+            crate::open_window_at(&opening, Some(crate::shell::Tab::Apps), cx)
+        })
+        .symbol("list.bullet"),
+    );
+}
+
 impl MenuBar {
     fn show(&mut self, shown: Shown, models: &Models) {
         if self.shown.as_ref() == Some(&shown) {
@@ -316,18 +427,9 @@ impl MenuBar {
             }
         }
 
-        if let Some((enabled, busy)) = shown.filter {
+        if let Some(filter) = &shown.filter {
             entries.push(Entry::Separator);
-            let firewall = models.firewall.clone();
-            let on = enabled == Some(true);
-            entries.push(
-                Entry::action("App Filter", move |cx| {
-                    firewall.update(cx, |f, cx| f.set_enabled(!on, cx));
-                })
-                .symbol("line.3.horizontal.decrease.circle")
-                .checked(on)
-                .enabled(enabled.is_some() && !busy),
-            );
+            filter_entries(filter, models, &mut entries);
         }
 
         entries.push(Entry::Separator);

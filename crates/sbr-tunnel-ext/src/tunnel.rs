@@ -163,6 +163,8 @@ impl Tunnel {
             ));
         }
         *self.path_monitor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(target_os = "macos")]
+        crate::filter::set_tunnel_networks(Vec::new());
         self.set_state(State::default());
         self.schedule_refresh(None);
         drop(self.swap_core(None));

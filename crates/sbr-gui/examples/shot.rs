@@ -1,7 +1,7 @@
 //! Draws the tunnel page offscreen on the demo figures, dark and light side
 //! by side, into a PNG. No window is shown; GPUI's headless renderer draws it.
 //!
-//! cargo run -p sbr-gui --features runtime-shaders --example shot -- target/shot.png [tunnel|profiles|connections|logs|settings] [--phone]
+//! cargo run -p sbr-gui --features runtime-shaders --example shot -- target/shot.png [tunnel|profiles|connections|apps|logs|settings] [--phone]
 //!
 //! `--phone` draws the window's shell at an iPhone's 390 x 844 points, with
 //! touch on and the phone's layout (`SBR_GUI_PHONE`). `--click x,y` clicks
@@ -34,8 +34,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => rest.push(a),
         }
     }
+    // SAFETY: set before any thread that reads the environment starts.
+    unsafe {
+        std::env::set_var("SBR_GUI_DEMO", "1");
+        if phone {
+            std::env::set_var("SBR_GUI_PHONE", "1");
+        }
+    }
     let mut args = rest.into_iter();
     let out = args.next().unwrap_or_else(|| "target/shot.png".into());
+    // The demo offers every tab its platform has, the apps tab included.
     let named = args.next().and_then(|name| sbr_gui::shell::Tab::named(&name));
     // The tunnel page alone, or another page in the window's shell; on a
     // phone, every page in the shell.
@@ -45,13 +53,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (named, _) => named,
     };
     let (width, height) = if phone { (390.0, 844.0) } else { (880.0, 900.0) };
-    // SAFETY: set before any thread that reads the environment starts.
-    unsafe {
-        std::env::set_var("SBR_GUI_DEMO", "1");
-        if phone {
-            std::env::set_var("SBR_GUI_PHONE", "1");
-        }
-    }
     let text_system = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(
         text_system,

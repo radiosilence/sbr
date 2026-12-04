@@ -43,6 +43,16 @@ fn strings(v: &[String]) -> Retained<NSArray<NSString>> {
 pub fn network_settings(config: &str) -> Result<Retained<NEPacketTunnelNetworkSettings>, String> {
     let plan: Plan =
         serde_json::from_value(sbr_apple::api::tun_network_settings(config)?).map_err(|e| e.to_string())?;
+    // The content filter tells tunneled flows by their local address.
+    #[cfg(target_os = "macos")]
+    crate::filter::set_tunnel_networks(
+        plan.ipv4
+            .iter()
+            .chain(&plan.ipv6)
+            .flat_map(|f| f.addresses.iter().zip(&f.prefixes))
+            .filter_map(|(a, p)| Some((a.parse().ok()?, u8::try_from(*p).ok()?)))
+            .collect(),
+    );
     // SAFETY: plain NetworkExtension value objects.
     unsafe {
         let settings = NEPacketTunnelNetworkSettings::initWithTunnelRemoteAddress(

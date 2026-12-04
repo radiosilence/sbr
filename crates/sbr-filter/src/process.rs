@@ -1,8 +1,10 @@
-//! What the kernel says about a process: its executable, its code signature
-//! and its parent. Lookups by audit token are immune to pid reuse; the
-//! parent chain is walked by pid, checked against each process's start time.
+//! What the kernel says about a process (macOS): its executable, its code
+//! signature and its parent. Lookups by audit token are immune to pid reuse;
+//! the parent chain is walked by pid.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+
+use crate::identity::{Facts, Signing};
 
 /// `audit_token_t`.
 #[repr(C)]
@@ -17,8 +19,8 @@ impl AuditToken {
             return None;
         }
         let mut val = [0u32; 8];
-        for (v, chunk) in val.iter_mut().zip(bytes.chunks_exact(4)) {
-            *v = u32::from_ne_bytes(chunk.try_into().ok()?);
+        for (v, chunk) in val.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *v = u32::from_ne_bytes(*chunk);
         }
         Some(AuditToken { val })
     }
@@ -55,17 +57,8 @@ fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// A process's code signature, as the kernel validated it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Signing {
-    pub identifier: Option<String>,
-    pub team: Option<String>,
-    /// Part of the operating system.
-    pub platform: bool,
-}
-
 /// One process, as found.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Process {
     pub pid: i32,
     pub ppid: i32,
@@ -200,6 +193,14 @@ fn signing(mut ops: impl FnMut(u32, *mut c_void, usize) -> c_int, errors: &mut V
     }
 }
 
+/// `pid`'s parent and start time (seconds since the epoch), which with the
+/// pid tell one process from a later one given the same pid.
+pub fn parent(pid: i32) -> Option<(i32, u64)> {
+    let mut errors = Vec::new();
+    let p = by_pid_info(pid, &mut errors);
+    errors.is_empty().then_some((p.ppid, p.started))
+}
+
 /// `pid`'s ancestors, nearest first, up to but not including launchd.
 pub fn ancestors(pid: i32, ppid: i32) -> Vec<Process> {
     let mut chain = Vec::new();
@@ -212,4 +213,46 @@ pub fn ancestors(pid: i32, ppid: i32) -> Vec<Process> {
         chain.push(p);
     }
     chain
+}
+
+impl Process {
+    /// What `identity::identify` needs.
+    pub fn facts(&self) -> Facts {
+        Facts {
+            pid: self.pid,
+            path: self.path.clone(),
+            name: self.name.clone(),
+            signing: self.signing.clone(),
+        }
+    }
+}
+
+/// This process's own code signature.
+pub fn own_signing() -> Signing {
+    by_pid(std::process::id() as i32).signing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_itself_and_its_parents() {
+        let me = by_pid(std::process::id() as i32);
+        assert!(me.path.is_some(), "{:?}", me.errors);
+        assert!(me.ppid > 0);
+        let parents = ancestors(me.pid, me.ppid);
+        assert!(!parents.is_empty());
+        assert!(parents.iter().all(|p| p.pid > 1));
+    }
+
+    #[test]
+    fn tokens_are_32_bytes() {
+        assert!(AuditToken::from_bytes(&[0; 31]).is_none());
+        let mut bytes = [0u8; 32];
+        bytes[20..24].copy_from_slice(&1234u32.to_ne_bytes());
+        bytes[28..32].copy_from_slice(&7u32.to_ne_bytes());
+        let t = AuditToken::from_bytes(&bytes).unwrap();
+        assert_eq!((t.pid(), t.pidversion()), (1234, 7));
+    }
 }

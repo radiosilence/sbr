@@ -163,6 +163,10 @@ pub struct Diagnostics {
     pub statistics_reports: u64,
     /// Statistics reports that carried byte counts.
     pub counted_reports: u64,
+    /// Statistics reports with lower counts than the flow's last: counts
+    /// taken for totals so far that are in fact deltas would show here.
+    #[serde(default)]
+    pub shrinking_reports: u64,
     pub closed_reports: u64,
     pub drops_requested: u64,
     /// Flows closed within five seconds of a drop being requested.

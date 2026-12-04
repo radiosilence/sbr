@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use block2::{Block, RcBlock};
 
 type Object = *mut c_void;
+type Handler = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
 
 const LISTENER: u64 = 1 << 0;
-const PRIVILEGED: u64 = 1 << 1;
 const BODY: &std::ffi::CStr = c"body";
 
 unsafe extern "C" {
@@ -100,7 +100,7 @@ pub fn listen(
     if listener.is_null() {
         return Err(format!("cannot listen on {service}"));
     }
-    let handle: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync> = Arc::new(handle);
+    let handle: Arc<Handler> = Arc::new(handle);
     let on_peer = RcBlock::new(move |peer: Object| {
         if !is_connection(peer) {
             return;
@@ -179,8 +179,9 @@ impl Client {
                 xpc_release(*c as Object);
             }
         }
-        // SAFETY: a valid name; the service must be the system's (root's).
-        let c = unsafe { xpc_connection_create_mach_service(self.service.as_ptr(), std::ptr::null_mut(), PRIVILEGED) };
+        // SAFETY: a valid name. No flags, as Apple's SimpleFirewall sample
+        // reaches its system extension's service.
+        let c = unsafe { xpc_connection_create_mach_service(self.service.as_ptr(), std::ptr::null_mut(), 0) };
         // SAFETY: a new connection, not yet resumed.
         unsafe { xpc_connection_set_peer_code_signing_requirement(c, self.requirement.as_ptr()) };
         let invalid = Arc::new(AtomicBool::new(false));

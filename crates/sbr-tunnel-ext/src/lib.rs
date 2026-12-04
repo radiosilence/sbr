@@ -19,8 +19,6 @@
 mod filter;
 #[cfg(target_vendor = "apple")]
 mod logs;
-#[cfg(target_os = "macos")]
-mod process;
 #[cfg(target_vendor = "apple")]
 mod provider;
 pub mod rules;
@@ -267,26 +265,26 @@ mod filter_class {
             }
 
             #[unsafe(method_id(handleInboundDataFromFlow:readBytesStartOffset:readBytes:))]
-            fn handle_inbound(&self, flow: &NEFilterFlow, offset: NSUInteger, bytes: &NSData) -> Retained<NEFilterDataVerdict> {
-                catch_unwind(AssertUnwindSafe(|| self.filter().data(flow, true, offset, bytes.length())))
+            fn handle_inbound(&self, flow: &NEFilterFlow, _offset: NSUInteger, _bytes: &NSData) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data(flow)))
                     .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
             }
 
             #[unsafe(method_id(handleOutboundDataFromFlow:readBytesStartOffset:readBytes:))]
-            fn handle_outbound(&self, flow: &NEFilterFlow, offset: NSUInteger, bytes: &NSData) -> Retained<NEFilterDataVerdict> {
-                catch_unwind(AssertUnwindSafe(|| self.filter().data(flow, false, offset, bytes.length())))
+            fn handle_outbound(&self, flow: &NEFilterFlow, _offset: NSUInteger, _bytes: &NSData) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data(flow)))
                     .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
             }
 
             #[unsafe(method_id(handleInboundDataCompleteForFlow:))]
-            fn handle_inbound_complete(&self, flow: &NEFilterFlow) -> Retained<NEFilterDataVerdict> {
-                catch_unwind(AssertUnwindSafe(|| self.filter().data_complete(flow, true)))
+            fn handle_inbound_complete(&self, _flow: &NEFilterFlow) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data_complete()))
                     .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
             }
 
             #[unsafe(method_id(handleOutboundDataCompleteForFlow:))]
-            fn handle_outbound_complete(&self, flow: &NEFilterFlow) -> Retained<NEFilterDataVerdict> {
-                catch_unwind(AssertUnwindSafe(|| self.filter().data_complete(flow, false)))
+            fn handle_outbound_complete(&self, _flow: &NEFilterFlow) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data_complete()))
                     .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
             }
 

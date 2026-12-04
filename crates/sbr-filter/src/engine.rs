@@ -69,6 +69,9 @@ const DAYS: usize = 400;
 const DROP_GRACE_MS: u64 = 5_000;
 /// A flow without a report for this long is idle.
 const STALE_MS: u64 = 3_000;
+/// Open flows kept track of at most: NetworkExtension may not report every
+/// flow's close, and the least recently active go first.
+const MAX_FLOWS: usize = 16_384;
 
 #[derive(Default)]
 struct AppState {
@@ -98,6 +101,8 @@ struct FlowState {
     last: Option<(u64, Usage)>,
     rate: Rate,
     drop_requested: Option<u64>,
+    /// When it opened or last reported, on the monotonic clock.
+    active: u64,
 }
 
 pub struct Engine {
@@ -147,10 +152,13 @@ impl Engine {
                 chain.push(a.key.clone());
             }
         }
-        // Listed under the nearest app, or the nearest that has a rule.
-        let parent = flow.chain[1..]
-            .iter()
-            .find(|a| a.key != me.key && (a.kind == AppKind::App || self.rules.contains_key(&a.key)))
+        // Listed under the nearest app, or the nearest that has a rule; with
+        // neither above it, under the outermost tool, such as the tmux
+        // server a shell runs in, so its sessions can be allowed together.
+        let others = || flow.chain[1..].iter().filter(|a| a.key != me.key);
+        let parent = others()
+            .find(|a| a.kind == AppKind::App || self.rules.contains_key(&a.key))
+            .or_else(|| others().rfind(|a| a.kind == AppKind::Tool))
             .map(|a| a.key.clone());
         if let Some(meta) = self.known.get_mut(&me.key)
             && parent.is_some()
@@ -184,9 +192,33 @@ impl Engine {
                 last: None,
                 rate: Rate::default(),
                 drop_requested: None,
+                active: now.mono_ms,
             },
         );
         true
+    }
+
+    /// Forgets the least recently active flows beyond `MAX_FLOWS`, down to
+    /// three quarters of it; answers which, so their owner lets go of them.
+    pub fn prune(&mut self) -> Vec<FlowId> {
+        if self.flows.len() <= MAX_FLOWS {
+            return Vec::new();
+        }
+        let mut by_age: Vec<(u64, FlowId)> = self.flows.iter().map(|(id, f)| (f.active, *id)).collect();
+        by_age.sort_unstable();
+        let gone: Vec<FlowId> = by_age
+            .iter()
+            .take(self.flows.len() - MAX_FLOWS * 3 / 4)
+            .map(|(_, id)| *id)
+            .collect();
+        for id in &gone {
+            if let Some(f) = self.flows.remove(id)
+                && let Some(app) = self.apps.get_mut(&f.app)
+            {
+                app.open = app.open.saturating_sub(1);
+            }
+        }
+        gone
     }
 
     /// A flow's bytes so far, and whether it is now known to go through
@@ -196,6 +228,10 @@ impl Engine {
         if let Some(t) = tunneled {
             f.tunneled = t;
         }
+        if total.up < f.usage.up || total.down < f.usage.down {
+            self.diagnostics.shrinking_reports += 1;
+        }
+        f.active = now.mono_ms;
         let delta = Usage {
             up: total.up.saturating_sub(f.usage.up),
             down: total.down.saturating_sub(f.usage.down),
@@ -220,6 +256,14 @@ impl Engine {
         self.account(&app, delta, tunneled, now);
     }
 
+    /// Whether a flow goes through sbr's tunnel, once its local address is
+    /// known.
+    pub fn tunneled(&mut self, id: FlowId, tunneled: bool) {
+        if let Some(f) = self.flows.get_mut(&id) {
+            f.tunneled = tunneled;
+        }
+    }
+
     /// A flow ended, with its final counts.
     pub fn close(&mut self, id: FlowId, total: Usage, now: Now) {
         self.counts(id, total, None, now);
@@ -235,6 +279,12 @@ impl Engine {
     /// Whether a flow is still open, as far as the engine knows.
     pub fn is_open(&self, id: FlowId) -> bool {
         self.flows.contains_key(&id)
+    }
+
+    /// Whether the flow has been asked to drop: its next verdict drops it
+    /// too, in case it was not yet past its first data when asked.
+    pub fn dropping(&self, id: FlowId) -> bool {
+        self.flows.get(&id).is_some_and(|f| f.drop_requested.is_some())
     }
 
     fn account(&mut self, key: &str, delta: Usage, tunneled: bool, now: Now) {
@@ -606,6 +656,40 @@ mod tests {
     }
 
     #[test]
+    fn the_least_recently_active_flows_are_forgotten_past_the_limit() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let curl = id("apple/com.apple.curl", AppKind::System);
+        for n in 0..=MAX_FLOWS as u128 {
+            assert!(e.open(flow(n, &[&curl]), now(0)));
+        }
+        // The first flow is the only one heard from since it opened.
+        e.counts(0, Usage { up: 1, down: 1 }, None, now(5));
+        let gone = e.prune();
+        assert_eq!(e.flows.len(), MAX_FLOWS * 3 / 4);
+        assert_eq!(gone.len(), MAX_FLOWS + 1 - MAX_FLOWS * 3 / 4);
+        assert!(e.is_open(0), "the active flow is kept");
+        let snap = e.snapshot(now(5));
+        assert_eq!(snap.apps[0].open as usize, MAX_FLOWS * 3 / 4);
+        assert!(e.prune().is_empty());
+    }
+
+    #[test]
+    fn tools_with_no_app_above_them_follow_the_outermost_tool() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let claude = id("Q6L2SF6YDW/com.anthropic.claude-code", AppKind::Tool);
+        let zsh = id("apple/com.apple.zsh", AppKind::System);
+        let tmux = id("path:/opt/homebrew/Cellar/tmux/*/bin/tmux", AppKind::Tool);
+        let chain = [&claude, &zsh, &tmux];
+        assert!(e.open(flow(1, &chain), now(1)));
+        let snap = e.snapshot(now(1));
+        let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
+        assert_eq!(c.parent.as_deref(), Some(tmux.key.as_str()));
+        e.set_allowed(&tmux.key, Some(true), now(2));
+        e.set_trip(true, now(2));
+        assert!(e.open(flow(2, &chain), now(3)), "allowing tmux allows what runs in it");
+    }
+
+    #[test]
     fn children_follow_the_app_they_run_under() {
         let mut e = Engine::new(Saved::default(), now(0));
         let claude = id("Q6L2SF6YDW/com.anthropic.claude-code", AppKind::Tool);
@@ -625,8 +709,10 @@ mod tests {
         assert!(snap.apps.iter().any(|a| a.key == herdr.key));
 
         // Its own rule beats the parent's, and blocking drops its flows.
+        assert!(!e.dropping(1));
         let drops = e.set_allowed(&claude.key, Some(false), now(2));
         assert_eq!(drops, vec![1]);
+        assert!(e.dropping(1));
         assert!(!e.open(flow(2, &chain), now(2)));
         // Unallowing the parent drops nothing more: its own rule decides.
         assert!(e.set_allowed(&herdr.key, Some(false), now(3)).is_empty());
