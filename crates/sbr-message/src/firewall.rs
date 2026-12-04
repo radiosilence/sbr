@@ -1,0 +1,172 @@
+//! The messages between the app and sbr's content filter, which runs in the
+//! macOS system extension beside the tunnel. They travel over XPC on the
+//! extension's Mach service, as JSON, since the filter has no
+//! `sendProviderMessage` of its own and runs whether or not the tunnel does.
+
+use serde::{Deserialize, Serialize};
+
+/// App → filter.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum FirewallRequest {
+    /// Every app seen this month, with its rates and totals.
+    Snapshot {},
+    /// One app's open flows, its child processes' included.
+    Flows { app: String },
+    /// An app's own rule: allowed (true) or not (false) while trip mode is
+    /// on. None removes it, so the app follows the one it runs under.
+    SetAllowed {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed: Option<bool>,
+    },
+    /// Trip mode: block every app that is not allowed.
+    SetTrip { on: bool },
+    /// Zero the session totals.
+    ResetSession {},
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+pub struct FirewallResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<FirewallSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flows: Option<Vec<FlowEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallSnapshot {
+    pub trip: bool,
+    pub apps: Vec<AppEntry>,
+    /// What crossed the network, rather than what apps sent: traffic that
+    /// went through sbr's tunnel is counted once, as the tunnel's.
+    pub metered: Totals,
+    /// Unix milliseconds.
+    pub session_start: i64,
+    pub diagnostics: Diagnostics,
+}
+
+/// Bytes each way.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq)]
+pub struct Usage {
+    pub up: u64,
+    pub down: u64,
+}
+
+impl Usage {
+    pub fn total(self) -> u64 {
+        self.up + self.down
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, o: Usage) {
+        self.up += o.up;
+        self.down += o.down;
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq)]
+pub struct Totals {
+    pub session: Usage,
+    pub today: Usage,
+    pub month: Usage,
+}
+
+/// Bytes a second each way.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq)]
+pub struct Rate {
+    pub up: f64,
+    pub down: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppKind {
+    /// An application bundle, helpers included.
+    App,
+    /// A command-line tool or other bare executable.
+    #[default]
+    Tool,
+    /// Part of macOS.
+    System,
+    /// sbr's tunnel: its connections to the proxy servers.
+    Tunnel,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppEntry {
+    /// What rules and totals are kept by.
+    pub key: String,
+    pub name: String,
+    /// The bundle or executable, for its icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub kind: AppKind,
+    /// The app it last ran under, when that app is listed too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Its own rule; none follows `parent`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<bool>,
+    /// Whether trip mode lets it through.
+    pub allowed: bool,
+    /// The app whose rule decided `allowed`, when not its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    /// Never blocked: what keeps the Mac on the network, and sbr itself.
+    pub essential: bool,
+    pub rate: Rate,
+    /// Bytes a second, both ways together, for each of the last seconds,
+    /// oldest first.
+    pub history: Vec<f32>,
+    pub totals: Totals,
+    /// Of the session's bytes, those that went through sbr's tunnel.
+    pub tunneled: Usage,
+    /// Open flows.
+    pub open: u32,
+    /// Flows refused this session.
+    pub blocked: u32,
+    /// Unix milliseconds.
+    pub last_seen: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowEntry {
+    pub id: String,
+    /// The process that opened it: its name and pid.
+    pub process: String,
+    pub remote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `tcp` or `udp`.
+    pub protocol: String,
+    pub inbound: bool,
+    pub usage: Usage,
+    pub rate: Rate,
+    /// Unix milliseconds.
+    pub start: i64,
+    pub tunneled: bool,
+}
+
+/// What the filter has been able to see, for telling a broken lookup or
+/// an OS that withholds statistics from an idle Mac.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostics {
+    pub flows: u64,
+    pub statistics_reports: u64,
+    /// Statistics reports that carried byte counts.
+    pub counted_reports: u64,
+    pub closed_reports: u64,
+    pub drops_requested: u64,
+    /// Flows closed within five seconds of a drop being requested.
+    pub drops_closed: u64,
+    /// Distinct process lookup failures, as `what: errno`.
+    pub lookup_errors: Vec<String>,
+}

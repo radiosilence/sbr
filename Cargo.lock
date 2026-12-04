@@ -6369,6 +6369,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sbr-filter"
+version = "0.5.1"
+dependencies = [
+ "block2 0.6.2",
+ "libc",
+ "sbr-message",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sbr-gui"
 version = "0.5.1"
 dependencies = [

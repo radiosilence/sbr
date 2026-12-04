@@ -10,6 +10,9 @@
 #   apple/macos-release.sh notarise-dmg          notarise the image, staple the
 #                                                app, then remake, notarise and
 #                                                staple the image
+#   apple/macos-release.sh notarise-app          notarise and staple the app
+#                                                alone, for a test build:
+#                                                apple/build/macos/sbr.app.zip
 #
 # CI runs build and package before the release is published and notarise-dmg
 # after it, so Apple's queue holds up nothing. Notarising the image covers the
@@ -26,7 +29,7 @@
 # "sbr mac Developer ID" and "sbr mac tunnel Developer ID" profiles installed
 # (tools/fetch-profiles.py); build and package need a Developer ID Application
 # identity in a keychain; notarise-dmg needs that too, and APPLE_API_KEY_PATH,
-# APPLE_API_KEY_ID and APPLE_API_ISSUER_ID.
+# APPLE_API_KEY_ID and APPLE_API_ISSUER_ID, as notarise-app does.
 set -euo pipefail
 cd "$(dirname "$0")/App"
 
@@ -169,9 +172,21 @@ notarise-dmg)
   spctl --assess --type open --context context:primary-signature -vv "$dmg"
   echo "notarised $dmg"
   ;;
+notarise-app)
+  [ -f "$zip" ] || { echo "$zip is missing: run the build step" >&2; exit 1; }
+  # The zip's acceptance gives the app inside it a ticket, which the app then
+  # carries in a zip made again around it.
+  notarise "$zip"
+  xcrun stapler staple "$out/sbr.app"
+  xcrun stapler validate "$out/sbr.app"
+  codesign --verify --deep --strict "$out/sbr.app"
+  rm "$zip"
+  ditto -c -k --keepParent "$out/sbr.app" "$zip"
+  echo "notarised and stapled $out/sbr.app, zipped as $zip"
+  ;;
 
 *)
-  echo "usage: apple/macos-release.sh build [build-number] | package | notarise-dmg" >&2
+  echo "usage: apple/macos-release.sh build [build-number] | package | notarise-dmg | notarise-app" >&2
   exit 2
   ;;
 esac

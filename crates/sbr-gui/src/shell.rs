@@ -101,7 +101,9 @@ fn mint() -> Option<Sleeve> {
 
 impl Shell {
     pub fn new(models: Models, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let Models { tunnel, profiles, vpn } = models;
+        let Models {
+            tunnel, profiles, vpn, ..
+        } = models;
         let connections = cx.new(|cx| Connections::new(tunnel.clone(), cx));
         let logs = cx.new(|cx| Logs::new(tunnel.clone(), &vpn, cx));
         let washed = tunnel.read(cx).status.is_on();

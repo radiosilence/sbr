@@ -99,12 +99,24 @@ impl Logger {
     pub fn debug(&self, s: &str) {
         self.log(Level::Debug, s, "");
     }
+
+    /// At the default level, which the unified log keeps on disk.
+    pub fn notice(&self, s: &str) {
+        self.raw(OS_LOG_TYPE_DEFAULT, s, "");
+    }
 }
 
 /// The provider's own messages.
 pub fn tunnel() -> &'static Logger {
     static L: OnceLock<Logger> = OnceLock::new();
     L.get_or_init(|| Logger::new("tunnel"))
+}
+
+/// The content filter's messages.
+#[cfg(target_os = "macos")]
+pub fn filter() -> &'static Logger {
+    static L: OnceLock<Logger> = OnceLock::new();
+    L.get_or_init(|| Logger::new("filter"))
 }
 
 /// The core's messages, forwarded from `sbr-apple`'s log callback.

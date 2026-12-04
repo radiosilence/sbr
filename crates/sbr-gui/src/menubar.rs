@@ -39,6 +39,9 @@ struct Shown {
     login: Login,
     /// The system extension waits for the user to allow it.
     needs_approval: bool,
+    /// The app filter, in a build that has one: whether it is on (once
+    /// known), and whether a change is being saved.
+    filter: Option<(Option<bool>, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,7 +62,7 @@ fn login() -> Login {
 pub struct MenuBar {
     item: StatusItem,
     shown: Option<Shown>,
-    _observe: [Subscription; 3],
+    _observe: [Subscription; 4],
 }
 
 impl Global for MenuBar {}
@@ -82,6 +85,7 @@ pub fn install(models: &Models, cx: &mut App) {
         cx.observe(&models.tunnel, move |_, cx| refresh(cx)),
         cx.observe(&models.profiles, move |_, cx| refresh(cx)),
         cx.observe(&models.vpn, move |_, cx| refresh(cx)),
+        cx.observe(&models.firewall, move |_, cx| refresh(cx)),
     ];
     let shown = shown(models, cx);
     let mut bar = MenuBar {
@@ -130,7 +134,12 @@ fn shown(models: &Models, cx: &App) -> Shown {
     };
     Shown {
         lit: tunnel.status == crate::ne::Status::On,
-        error: tunnel.error.clone().or_else(|| vpn.error.clone()).map(|e| brief(&e)),
+        error: tunnel
+            .error
+            .clone()
+            .or_else(|| vpn.error.clone())
+            .or_else(|| models.firewall.read(cx).error.clone())
+            .map(|e| brief(&e)),
         status,
         live,
         on,
@@ -145,6 +154,10 @@ fn shown(models: &Models, cx: &App) -> Shown {
         testing: tunnel.testing.clone(),
         login: login(),
         needs_approval: vpn.needs_approval,
+        filter: crate::firewall::supported().then(|| {
+            let f = models.firewall.read(cx);
+            (f.enabled, f.busy)
+        }),
     }
 }
 
@@ -301,6 +314,20 @@ impl MenuBar {
             for g in &shown.groups {
                 entries.push(group_entry(g, &shown.groups, shown.testing.contains(&g.tag), models));
             }
+        }
+
+        if let Some((enabled, busy)) = shown.filter {
+            entries.push(Entry::Separator);
+            let firewall = models.firewall.clone();
+            let on = enabled == Some(true);
+            entries.push(
+                Entry::action("App Filter", move |cx| {
+                    firewall.update(cx, |f, cx| f.set_enabled(!on, cx));
+                })
+                .symbol("line.3.horizontal.decrease.circle")
+                .checked(on)
+                .enabled(enabled.is_some() && !busy),
+            );
         }
 
         entries.push(Entry::Separator);

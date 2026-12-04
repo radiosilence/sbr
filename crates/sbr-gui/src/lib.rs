@@ -18,6 +18,8 @@ pub mod connections_view;
 pub mod demo;
 #[cfg(target_vendor = "apple")]
 pub mod diagnose;
+#[cfg(target_os = "macos")]
+pub mod firewall;
 #[cfg(target_vendor = "apple")]
 pub mod graph;
 #[cfg(target_vendor = "apple")]
@@ -58,6 +60,8 @@ pub struct Models {
     pub tunnel: koan_kit::app::Entity<tunnel::Tunnel>,
     pub profiles: koan_kit::app::Entity<profiles::Profiles>,
     pub vpn: koan_kit::app::Entity<install::Vpn>,
+    #[cfg(target_os = "macos")]
+    pub firewall: koan_kit::app::Entity<firewall::Firewall>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -68,7 +72,13 @@ impl Models {
         let profiles = cx.new(profiles::Profiles::new);
         let vpn = cx.new(|cx| install::Vpn::new(tunnel.clone(), profiles.clone(), cx));
         vpn.update(cx, |v, cx| v.refresh_profiles(cx));
-        Models { tunnel, profiles, vpn }
+        Models {
+            tunnel,
+            profiles,
+            vpn,
+            #[cfg(target_os = "macos")]
+            firewall: cx.new(firewall::Firewall::new),
+        }
     }
 }
 
