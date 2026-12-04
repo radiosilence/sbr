@@ -8,8 +8,10 @@
 //! menus; the status line is the app's own label and stays lowercase.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use koan_kit::app::*;
+
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::Models;
@@ -74,11 +76,43 @@ enum Login {
     NeedsApproval,
 }
 
+/// The login item's status as last read. Reading it is a round trip to
+/// launchd that can take a good part of a second, and the menu is refreshed
+/// whenever a model changes, several times a second while the tunnel is
+/// polled: so it is read off the main thread, at launch, when the menu opens
+/// and after it is changed.
+static LOGIN: AtomicU8 = AtomicU8::new(0);
+
 fn login() -> Login {
-    match unsafe { SMAppService::mainAppService().status() } {
-        SMAppServiceStatus::Enabled => Login::On,
-        SMAppServiceStatus::RequiresApproval => Login::NeedsApproval,
+    match LOGIN.load(Ordering::Relaxed) {
+        1 => Login::On,
+        2 => Login::NeedsApproval,
         _ => Login::Off,
+    }
+}
+
+fn reread_login(cx: &mut App) {
+    let read = cx.background_spawn(async {
+        match unsafe { SMAppService::mainAppService().status() } {
+            SMAppServiceStatus::Enabled => 1,
+            SMAppServiceStatus::RequiresApproval => 2,
+            _ => 0,
+        }
+    });
+    cx.spawn(async move |cx| {
+        let status = read.await;
+        if LOGIN.swap(status, Ordering::Relaxed) != status {
+            cx.update(refresh);
+        }
+    })
+    .detach();
+}
+
+fn refresh(cx: &mut App) {
+    if cx.has_global::<MenuBar>() {
+        let models = cx.global::<crate::AppModels>().0.clone();
+        let shown = shown(&models, cx);
+        cx.update_global::<MenuBar, _>(|bar, _| bar.show(shown, &models));
     }
 }
 
@@ -95,18 +129,14 @@ pub fn install(models: &Models, cx: &mut App) {
     let tunnel = models.tunnel.clone();
     let firewall = models.firewall.clone();
     let opened = move |open: bool, cx: &mut App| {
+        if open {
+            reread_login(cx);
+        }
         tunnel.update(cx, |t, cx| t.peek(open, cx));
         firewall.update(cx, |f, cx| f.watch(crate::firewall::Watcher::Menu, open, cx));
     };
     let Some(item) = StatusItem::install("sbr", opened, cx) else {
         return;
-    };
-    let refresh = |cx: &mut App| {
-        if cx.has_global::<MenuBar>() {
-            let models = cx.global::<crate::AppModels>().0.clone();
-            let shown = shown(&models, cx);
-            cx.update_global::<MenuBar, _>(|bar, _| bar.show(shown, &models));
-        }
     };
     let _observe = [
         cx.observe(&models.tunnel, move |_, cx| refresh(cx)),
@@ -122,6 +152,7 @@ pub fn install(models: &Models, cx: &mut App) {
     };
     bar.show(shown, models);
     cx.set_global(bar);
+    reread_login(cx);
 }
 
 fn shown(models: &Models, cx: &App) -> Shown {
@@ -453,8 +484,7 @@ impl MenuBar {
                     });
                 } else {
                     // The status is not observable: read it again now.
-                    let tunnel = cx.global::<crate::AppModels>().0.tunnel.clone();
-                    tunnel.update(cx, |_, cx| cx.notify());
+                    reread_login(cx);
                 }
             })
             .checked(login == Login::On),

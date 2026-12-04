@@ -40,6 +40,13 @@ pub struct Identity {
     pub kind: AppKind,
     /// Never blocked.
     pub essential: bool,
+    /// For a team-signed process in a bundle, the key the same executable
+    /// has outside one: a copy run from elsewhere, such as a command-line
+    /// launcher, counts as the app.
+    pub signed: Option<String>,
+    /// A macOS service that uses little data and that the Mac is the worse
+    /// without: allowed in trip mode until it is given a rule.
+    pub quiet: bool,
 }
 
 /// The key of sbr's own tunnel connections.
@@ -57,6 +64,25 @@ const ESSENTIAL: &[&str] = &[
     "com.apple.nesessionmanager",
 ];
 
+/// macOS services that use little data and that trip mode allows unless
+/// told otherwise: push notifications, iMessage and FaceTime, calendar and
+/// contact sync, Apple Account sign-in, location, the captive portal check
+/// for hotel and café Wi-Fi, and AirDrop, Handoff and iPhone pairing, which
+/// mostly stay on the local network. Updates, iCloud Drive and Photos, and
+/// downloaded assets are left out: they are where the data goes.
+const QUIET: &[&str] = &[
+    "com.apple.apsd",
+    "com.apple.identityservicesd",
+    "com.apple.imagent",
+    "com.apple.dataaccess.dataaccessd",
+    "com.apple.akd",
+    "com.apple.locationd",
+    "com.apple.captiveagent",
+    "com.apple.sharingd",
+    "com.apple.rapportd",
+    "com.apple.CoreDevice.remotepairingd",
+];
+
 /// Who is asking: the filter's own process and its team.
 #[derive(Clone, Debug, Default)]
 pub struct Own {
@@ -72,12 +98,15 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
             path: None,
             kind: AppKind::Tunnel,
             essential: true,
+            signed: None,
+            quiet: false,
         };
     }
     let s = &p.signing;
     let ours =
         s.team.is_some() && s.team == own.team && s.identifier.as_deref().is_some_and(|i| i.starts_with("cc.blit.sbr"));
     let essential = ours || (s.platform && s.identifier.as_deref().is_some_and(|i| ESSENTIAL.contains(&i)));
+    let quiet = s.platform && s.identifier.as_deref().is_some_and(|i| QUIET.contains(&i));
     let base = p.path.as_deref().and_then(basename).unwrap_or(&p.name);
 
     if let Some(bundle) = p.path.as_deref().and_then(outermost_bundle) {
@@ -93,6 +122,12 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
             path: Some(bundle.to_owned()),
             kind: AppKind::App,
             essential,
+            signed: s
+                .team
+                .as_ref()
+                .zip(s.identifier.as_ref())
+                .map(|(t, i)| format!("{t}/{i}")),
+            quiet,
         };
     }
 
@@ -120,6 +155,8 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
         path: p.path.clone(),
         kind,
         essential,
+        signed: None,
+        quiet,
     }
 }
 
@@ -317,5 +354,45 @@ mod tests {
             .key,
             "unknown"
         );
+    }
+
+    #[test]
+    fn a_bundled_executable_says_what_it_is_called_bare() {
+        let own = Own::default();
+        let bundled = identify(
+            &facts(
+                "/Users/u/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS/herdr-core",
+                Some("dev.herdr.core"),
+                Some("T"),
+                false,
+            ),
+            &own,
+        );
+        let bare = identify(
+            &facts(
+                "/Users/u/.local/bin/herdr-core",
+                Some("dev.herdr.core"),
+                Some("T"),
+                false,
+            ),
+            &own,
+        );
+        assert_eq!(bundled.key, "T/Herdr Core.app");
+        assert_eq!(bundled.signed.as_deref(), Some(bare.key.as_str()));
+        assert_eq!(bare.signed, None);
+    }
+
+    #[test]
+    fn only_listed_macos_services_are_quiet() {
+        let own = Own::default();
+        let apsd = identify(&facts("/S/apsd", Some("com.apple.apsd"), None, true), &own);
+        let assets = identify(
+            &facts("/S/mobileassetd", Some("com.apple.mobileassetd"), None, true),
+            &own,
+        );
+        let fake = identify(&facts("/u/apsd", Some("com.apple.apsd"), Some("T"), false), &own);
+        assert!(apsd.quiet);
+        assert!(!assets.quiet);
+        assert!(!fake.quiet, "only the system's own copy");
     }
 }

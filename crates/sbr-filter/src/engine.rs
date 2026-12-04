@@ -117,6 +117,7 @@ pub struct Engine {
     rules: BTreeMap<String, bool>,
     known: BTreeMap<String, Meta>,
     days: BTreeMap<u32, BTreeMap<String, [u64; 4]>>,
+    aliases: BTreeMap<String, String>,
     apps: HashMap<String, AppState>,
     flows: HashMap<FlowId, FlowState>,
     session_start: i64,
@@ -131,6 +132,7 @@ impl Engine {
             rules: saved.rules,
             known: saved.known,
             days: saved.days,
+            aliases: saved.aliases,
             apps: HashMap::new(),
             flows: HashMap::new(),
             session_start: now.unix_ms,
@@ -145,8 +147,27 @@ impl Engine {
 
     /// Whether a new flow may go ahead. A refused flow is counted against
     /// its app and forgotten.
-    pub fn open(&mut self, flow: NewFlow, now: Now) -> bool {
+    pub fn open(&mut self, mut flow: NewFlow, now: Now) -> bool {
         self.diagnostics.flows += 1;
+        for id in &flow.chain {
+            if let Some(signed) = &id.signed {
+                self.remember(id);
+                self.alias(signed, &id.key);
+            }
+        }
+        for id in &mut flow.chain {
+            if let Some((key, meta)) = self.aliases.get(&id.key).and_then(|k| Some((k, self.known.get(k)?))) {
+                *id = Identity {
+                    key: key.clone(),
+                    name: meta.name.clone(),
+                    path: meta.path.clone(),
+                    kind: meta.kind,
+                    essential: meta.essential || id.essential,
+                    signed: None,
+                    quiet: meta.quiet || id.quiet,
+                };
+            }
+        }
         let Some(me) = flow.chain.first().cloned() else {
             return true;
         };
@@ -330,17 +351,18 @@ impl Engine {
     fn decide(&self, key: &str, chain: &[String]) -> (bool, Option<String>) {
         match self.rules.get(key) {
             Some(&allowed) => (allowed, None),
-            None => self.inherit(chain),
+            None => self.inherit(key, chain),
         }
     }
 
-    /// The rule an app running under `chain` follows without one of its
-    /// own: the nearest app's that has one. With none, it is not allowed.
-    fn inherit(&self, chain: &[String]) -> (bool, Option<String>) {
+    /// The rule `key`, running under `chain`, follows without one of its
+    /// own: the nearest app's that has one. With none, only a quiet macOS
+    /// service is allowed.
+    fn inherit(&self, key: &str, chain: &[String]) -> (bool, Option<String>) {
         chain
             .iter()
             .find_map(|a| Some((*self.rules.get(a)?, Some(a.clone()))))
-            .unwrap_or((false, None))
+            .unwrap_or_else(|| (self.known.get(key).is_some_and(|m| m.quiet), None))
     }
 
     fn remember(&mut self, id: &Identity) {
@@ -350,13 +372,72 @@ impl Engine {
             kind: id.kind,
             essential: id.essential,
             parent: None,
+            quiet: id.quiet,
         });
-        if meta.name != id.name || meta.path != id.path || meta.kind != id.kind || meta.essential != id.essential {
+        if meta.name != id.name
+            || meta.path != id.path
+            || meta.kind != id.kind
+            || meta.essential != id.essential
+            || meta.quiet != id.quiet
+        {
             meta.name = id.name.clone();
             meta.path = id.path.clone();
             meta.kind = id.kind;
             meta.essential = id.essential;
+            meta.quiet = id.quiet;
             self.dirty = true;
+        }
+    }
+
+    /// Notes that `signed`, a bare executable's key, is the app `key`, and
+    /// moves what was kept under it to the app: its rule unless the app has
+    /// one, its totals, and the flows and apps that refer to it.
+    fn alias(&mut self, signed: &str, key: &str) {
+        if signed == key || self.aliases.get(signed).is_some_and(|k| k == key) {
+            return;
+        }
+        self.aliases.insert(signed.to_owned(), key.to_owned());
+        self.dirty = true;
+        self.known.remove(signed);
+        if let Some(rule) = self.rules.remove(signed) {
+            self.rules.entry(key.to_owned()).or_insert(rule);
+        }
+        for apps in self.days.values_mut() {
+            if let Some(old) = apps.remove(signed) {
+                let day = apps.entry(key.to_owned()).or_default();
+                for (d, o) in day.iter_mut().zip(old) {
+                    *d += o;
+                }
+            }
+        }
+        if let Some(old) = self.apps.remove(signed) {
+            let app = self.apps.entry(key.to_owned()).or_default();
+            app.session += old.session;
+            app.tunneled += old.tunneled;
+            app.open += old.open;
+            app.blocked += old.blocked;
+            app.last_seen = app.last_seen.max(old.last_seen);
+        }
+        let rename = |chain: &mut Vec<String>, own: &str| {
+            for k in chain.iter_mut().filter(|k| *k == signed) {
+                *k = key.to_owned();
+            }
+            let mut seen = BTreeSet::new();
+            chain.retain(|k| k != own && seen.insert(k.clone()));
+        };
+        for f in self.flows.values_mut() {
+            if f.app == signed {
+                f.app = key.to_owned();
+            }
+            rename(&mut f.chain, &f.app);
+        }
+        for (k, a) in self.apps.iter_mut() {
+            rename(&mut a.chain, k);
+        }
+        for (k, m) in self.known.iter_mut() {
+            if m.parent.as_deref() == Some(signed) {
+                m.parent = (k != key).then(|| key.to_owned());
+            }
         }
     }
 
@@ -512,7 +593,8 @@ impl Engine {
                 rule: self.rules.get(key).copied(),
                 allowed: essential || allowed,
                 decided_by,
-                inherited: self.inherit(&chain).0,
+                inherited: self.inherit(key, &chain).0,
+                quiet: meta.is_some_and(|m| m.quiet),
                 essential,
                 rate,
                 history,
@@ -602,6 +684,7 @@ impl Engine {
             rules: self.rules.clone(),
             known: self.known.clone(),
             days: self.days.clone(),
+            aliases: self.aliases.clone(),
         })
     }
 }
@@ -636,6 +719,8 @@ mod tests {
             path: None,
             kind,
             essential: false,
+            signed: None,
+            quiet: false,
         }
     }
 
@@ -791,6 +876,53 @@ mod tests {
         assert_eq!(c.parent.as_deref(), Some(terminal.key.as_str()));
         assert!(c.allowed);
         assert!(!c.inherited);
+    }
+
+    #[test]
+    fn a_bare_copy_of_an_apps_executable_counts_as_the_app() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some("T/dev.herdr.core".into()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        let claude = id("T/claude", AppKind::Tool);
+        e.open(flow(1, &[&bare]), now(0));
+        e.counts(1, Usage { up: 10, down: 100 }, None, now(1));
+        e.set_allowed(&bare.key, Some(true), now(1));
+        // The bundled copy, started by the bare one, shows they are one app.
+        e.open(flow(2, &[&claude, &bundled, &bare]), now(2));
+        e.open(flow(3, &[&bare]), now(2));
+        let snap = e.snapshot(now(3));
+        assert!(snap.apps.iter().all(|a| a.key != bare.key), "listed once");
+        let app = snap.apps.iter().find(|a| a.key == bundled.key).unwrap();
+        assert_eq!(app.rule, Some(true), "the bare copy's rule moved to the app");
+        assert_eq!(app.totals.today, Usage { up: 10, down: 100 });
+        assert_eq!(app.open, 2);
+        let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
+        assert_eq!(c.parent.as_deref(), Some(bundled.key.as_str()));
+        let saved = e.save().unwrap();
+        assert_eq!(saved.aliases.get(&bare.key), Some(&bundled.key));
+        // Remembered: after a restart the bare copy alone is the app too.
+        let mut e = Engine::new(saved, now(4));
+        e.open(flow(4, &[&bare]), now(4));
+        assert!(e.snapshot(now(5)).apps.iter().all(|a| a.key != bare.key));
+    }
+
+    #[test]
+    fn quiet_macos_services_are_allowed_until_given_a_rule() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let apsd = Identity {
+            quiet: true,
+            ..id("apple/com.apple.apsd", AppKind::System)
+        };
+        e.set_trip(true, now(0));
+        assert!(e.open(flow(1, &[&apsd]), now(0)));
+        let snap = e.snapshot(now(1));
+        let a = &snap.apps[0];
+        assert!(a.quiet && a.allowed && a.inherited && a.decided_by.is_none());
+        e.set_allowed(&apsd.key, Some(false), now(1));
+        assert!(!e.open(flow(2, &[&apsd]), now(1)), "a rule overrides it");
     }
 
     #[test]

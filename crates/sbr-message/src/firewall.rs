@@ -134,6 +134,9 @@ pub struct AppEntry {
     /// nearest app above it with a rule says, or not at all.
     #[serde(default)]
     pub inherited: bool,
+    /// A macOS service that uses little data, allowed without a rule.
+    #[serde(default)]
+    pub quiet: bool,
     /// Never blocked: what keeps the Mac on the network, and sbr itself.
     pub essential: bool,
     pub rate: Rate,
