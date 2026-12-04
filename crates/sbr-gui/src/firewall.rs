@@ -7,14 +7,15 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use futures::future::{Either, select};
 use koan_kit::app::*;
-use objc2_foundation::{NSBundle, NSString};
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSBundle, NSDictionary, NSNumber, NSString};
 use objc2_network_extension::{NEFilterManager, NEFilterProviderConfiguration};
-use sbr_filter::proto::{AppEntry, FirewallRequest, FirewallResponse, FirewallSnapshot};
+use sbr_filter::proto::{AppEntry, ERASE_ON_START, FirewallRequest, FirewallResponse, FirewallSnapshot};
 use sbr_filter::xpc;
 
 use crate::ne::completed;
@@ -24,6 +25,8 @@ const POLL: Duration = Duration::from_secs(1);
 const MENU: usize = 8;
 /// An answer later than this is no answer: the extension is not running.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// How long erasing waits for a filter it started to answer.
+const STARTING: Duration = Duration::from_secs(10);
 
 /// Who is looking at the filter's figures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -137,6 +140,40 @@ impl Firewall {
                 }
                 if !on {
                     f.snapshot = None;
+                }
+                f.repoll(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Part of erasing everything: the filter forgets its rules and totals
+    /// and deletes what it keeps, then its configuration is removed. A
+    /// filter that is off is started for that alone, told to erase as it
+    /// starts, so trip mode has nothing to block while it runs.
+    pub fn erase(&mut self, cx: &mut Context<Self>) {
+        self.snapshot = None;
+        self.menu_order = None;
+        self.unreachable = None;
+        self.error = None;
+        cx.notify();
+        if self.demo {
+            crate::demo::firewall(&FirewallRequest::Erase {});
+            return;
+        }
+        if !supported() {
+            return;
+        }
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let result = erase(&this, cx).await;
+            let _ = this.update(cx, |f, cx| {
+                f.busy = false;
+                f.snapshot = None;
+                match result {
+                    Ok(()) => f.enabled = Some(false),
+                    Err(e) => f.error = Some(e),
                 }
                 f.repoll(cx);
                 cx.notify();
@@ -328,6 +365,45 @@ impl Firewall {
     }
 }
 
+async fn erase(this: &WeakEntity<Firewall>, cx: &mut AsyncApp) -> Result<(), String> {
+    let manager = unsafe { NEFilterManager::sharedManager() };
+    completed(|b| unsafe { manager.loadFromPreferencesWithCompletionHandler(b) }).await?;
+    let Some(config) = (unsafe { manager.providerConfiguration() }) else {
+        return Ok(());
+    };
+    if !unsafe { manager.isEnabled() } {
+        let yes = NSNumber::new_bool(true);
+        let yes: &AnyObject = &yes;
+        let marker = NSDictionary::from_slices(&[&*NSString::from_str(ERASE_ON_START)], &[yes]);
+        unsafe {
+            config.setVendorConfiguration(Some(&marker));
+            manager.setProviderConfiguration(Some(&config));
+            manager.setEnabled(true);
+        }
+        completed(|b| unsafe { manager.saveToPreferencesWithCompletionHandler(b) }).await?;
+    }
+    // A filter just started takes a moment to answer.
+    let deadline = Instant::now() + STARTING;
+    let answered = loop {
+        let ask = this
+            .update(cx, |f, cx| f.ask(FirewallRequest::Erase {}, cx))
+            .map_err(|_| "the app closed while erasing".to_owned())?;
+        match ask.await {
+            Ok(r) if r.error.is_none() => break true,
+            _ if Instant::now() >= deadline => break false,
+            _ => cx.background_executor().timer(POLL).await,
+        }
+    };
+    // Removing it stops it, and a filter whose configuration is removed
+    // deletes its record as it stops.
+    completed(|b| unsafe { manager.removeFromPreferencesWithCompletionHandler(b) }).await?;
+    if answered {
+        Ok(())
+    } else {
+        Err("the app filter did not answer, so its rules and totals may not be erased".into())
+    }
+}
+
 async fn save(on: bool) -> Result<(), String> {
     let bundle = crate::ne::tunnel_bundle_id().ok_or("this build names no system extension")?;
     if on {
@@ -337,16 +413,22 @@ async fn save(on: bool) -> Result<(), String> {
     }
     let manager = unsafe { NEFilterManager::sharedManager() };
     completed(|b| unsafe { manager.loadFromPreferencesWithCompletionHandler(b) }).await?;
-    if unsafe { manager.providerConfiguration() }.is_none() {
+    let config = unsafe { manager.providerConfiguration() }.unwrap_or_else(|| {
         let config = unsafe { NEFilterProviderConfiguration::new() };
         unsafe {
             config.setFilterSockets(true);
             config.setFilterPackets(false);
             config.setFilterDataProviderBundleIdentifier(Some(&NSString::from_str(&bundle)));
-            manager.setProviderConfiguration(Some(&config));
-            manager.setLocalizedDescription(Some(&NSString::from_str("sbr")));
         }
+        config
+    });
+    unsafe {
+        // An erase cut short leaves its marker, which would erase again at
+        // every start.
+        config.setVendorConfiguration(None);
+        manager.setProviderConfiguration(Some(&config));
+        manager.setLocalizedDescription(Some(&NSString::from_str("sbr")));
+        manager.setEnabled(on);
     }
-    unsafe { manager.setEnabled(on) };
     completed(|b| unsafe { manager.saveToPreferencesWithCompletionHandler(b) }).await
 }

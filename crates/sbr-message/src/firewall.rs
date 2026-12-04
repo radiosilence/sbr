@@ -24,7 +24,16 @@ pub enum FirewallRequest {
     SetTrip { on: bool },
     /// Zero the session totals.
     ResetSession {},
+    /// Forget every rule and total and turn trip mode off. The filter
+    /// deletes what it keeps on disk and saves nothing more until it next
+    /// starts: part of erasing everything.
+    Erase {},
 }
+
+/// The key in the filter configuration's vendor configuration with which
+/// the app starts a filter that is off, only to have it erase what it
+/// keeps: it starts with nothing kept, so trip mode blocks nothing.
+pub const ERASE_ON_START: &str = "erase";
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct FirewallResponse {

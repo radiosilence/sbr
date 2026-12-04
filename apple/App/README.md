@@ -122,11 +122,20 @@ ones dropped. Name resolution, the network configuration daemons and sbr itself
 are always allowed, so trip mode cannot cut the Mac off from the network or the
 tunnel off from its servers.
 
-Totals come from the filter's statistics reports, per app and day, kept for
-about a year in the extension's container (`firewall.json`). An app's traffic
-through sbr's tunnel crosses the network again as the tunnel's own connections,
-listed as the `sbr tunnel` app, so the metered totals subtract it from the app
-and count it once.
+Totals come from the filter's statistics reports, per app and day, kept in the
+extension's container (`firewall.json`) for the last 62 days with traffic: this
+month and the last, enough for a billing period that starts mid-month, and no
+more, since the record says which apps were used when. An app's traffic through
+sbr's tunnel crosses the network again as the tunnel's own connections, listed
+as the `sbr tunnel` app, so the metered totals subtract it from the app and
+count it once.
+
+Turning the filter off keeps its rules and totals for when it is turned on
+again. Removing its configuration deletes them, and "erase everything" does
+both: the filter deletes its record and stops saving, then its configuration is
+removed. A filter that is off when erasing is started for that alone, with an
+`erase` key in its configuration's vendor configuration that has it delete its
+record before loading it, so trip mode has nothing to block while it runs.
 
 The app reads and changes the filter over XPC on the extension's Mach service
 (`NEMachServiceName`, `<TEAM_ID>.cc.blit.sbr.tunnel`). Each side requires the

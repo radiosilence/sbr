@@ -63,8 +63,10 @@ pub struct NewFlow {
 
 /// Seconds of per-second history kept for each app.
 const HISTORY: usize = 60;
-/// Days of totals kept.
-const DAYS: usize = 400;
+/// Days of totals kept: this month's and the last, enough for a billing
+/// period that starts mid-month. No more, since the record says which apps
+/// used the network on which days.
+const DAYS: usize = 62;
 /// A drop counts as done when its flow closes within this.
 const DROP_GRACE_MS: u64 = 5_000;
 /// A flow without a report for this long is idle.
@@ -411,6 +413,7 @@ impl Engine {
             FirewallRequest::SetAllowed { app, allowed } => drops = self.set_allowed(&app, allowed, now),
             FirewallRequest::SetTrip { on } => drops = self.set_trip(on, now),
             FirewallRequest::ResetSession {} => self.reset_session(now),
+            FirewallRequest::Erase {} => *self = Engine::new(Saved::default(), now),
         }
         response.snapshot = Some(self.snapshot(now));
         (response, drops)
@@ -729,6 +732,35 @@ mod tests {
         e.set_allowed(&dns.key, Some(false), now(0));
         assert!(e.open(flow(1, &[&dns]), now(0)));
         assert!(e.set_trip(true, now(1)).is_empty());
+    }
+
+    #[test]
+    fn erasing_forgets_rules_totals_and_trip_mode() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.open(flow(1, &[&app]), now(0));
+        e.counts(1, Usage { up: 100, down: 1000 }, None, now(1));
+        e.handle(
+            FirewallRequest::SetAllowed {
+                app: app.key.clone(),
+                allowed: Some(false),
+            },
+            now(2),
+        );
+        let (_, drops) = e.handle(FirewallRequest::SetTrip { on: true }, now(2));
+        assert_eq!(drops, vec![1]);
+
+        let (r, drops) = e.handle(FirewallRequest::Erase {}, now(3));
+        assert!(drops.is_empty());
+        let snap = r.snapshot.unwrap();
+        assert!(!snap.trip);
+        assert!(snap.apps.is_empty());
+        assert_eq!(snap.metered, Totals::default());
+        assert!(!e.dropping(1));
+        // The flow it forgot reports again and is counted nowhere.
+        e.counts(1, Usage { up: 200, down: 2000 }, None, now(4));
+        assert!(e.snapshot(now(4)).apps.is_empty());
+        assert!(e.save().is_none());
     }
 
     #[test]

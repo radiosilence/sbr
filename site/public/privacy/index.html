@@ -42,7 +42,8 @@
 <h2>what stays on your device</h2>
 <p>Your profiles, including their server credentials and remote profile URLs, are stored in the Keychain, kept out of iCloud Keychain and never restored onto another device. The Mac app's tunnel runs as a system extension, outside your Keychain, so on a Mac the active profile is also held in the system's VPN configuration. The routing rules you add, the Wi-Fi networks you mark as trusted and the app's settings are stored in the app's own storage.</p>
 <p>Logs stay on the device. The tunnel writes to the system log, where connection destinations, domains and error text are marked private, and keeps a session log of up to 4 MB in its own private directory, excluded from backups. It also records crashes and a periodic memory reading so it can report why it stopped. None of this is uploaded.</p>
-<p><strong>erase everything</strong> in the app deletes all of the above: profiles, the VPN configuration, settings, rules, trusted networks and logs. On iPhone and iPad, Keychain items outlive deleting the app, so erase before deleting it.</p>
+<p>On the Mac, the app filter, once turned on, sees which app opens each connection, where to, and how many bytes it moves, without reading what is sent. It keeps your allow and block choices and each app's daily totals for the last 62 days with traffic in the system extension's private directory, and sends none of it anywhere.</p>
+<p><strong>erase everything</strong> in the app deletes all of the above: profiles, the VPN configuration, settings, rules, trusted networks and logs, and on the Mac the app filter's choices and totals. On iPhone and iPad, Keychain items outlive deleting the app, so erase before deleting it.</p>
 <p>The app does not ask for your location and does not read the name of the Wi-Fi network you are on; trusted networks are typed in by name.</p>
 
 <h2>apple</h2>

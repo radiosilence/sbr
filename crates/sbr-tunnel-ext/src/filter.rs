@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,10 +30,11 @@ use objc2::rc::{Retained, Weak};
 use objc2_foundation::{NSBundle, NSData, NSDictionary, NSString};
 use objc2_network_extension::{
     NEFilterDataProvider, NEFilterDataVerdict, NEFilterFlow, NEFilterNewFlowVerdict, NEFilterReport,
-    NEFilterReportEvent, NEFilterReportFrequency, NEFilterSocketFlow, NETrafficDirection, NWEndpoint, NWHostEndpoint,
+    NEFilterReportEvent, NEFilterReportFrequency, NEFilterSocketFlow, NEProviderStopReason, NETrafficDirection,
+    NWEndpoint, NWHostEndpoint,
 };
 use sbr_filter::process::{self, AuditToken};
-use sbr_filter::proto::{FirewallRequest, FirewallResponse, Usage};
+use sbr_filter::proto::{ERASE_ON_START, FirewallRequest, FirewallResponse, Usage};
 use sbr_filter::store as saved;
 use sbr_filter::{Engine, FlowId, Identity, NewFlow, Now, Own, identify, xpc};
 
@@ -116,17 +117,49 @@ pub struct Filter {
     own: Own,
     started: Instant,
     path: Option<PathBuf>,
+    /// Held across a save. True once told to erase, after which nothing is
+    /// saved again.
+    erased: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the app started this filter only to have it erase what it keeps
+/// (`ERASE_ON_START` in its configuration).
+fn erase_on_start(provider: &NEFilterDataProvider) -> bool {
+    // SAFETY: the provider's own configuration, read while it starts.
+    let config = unsafe { provider.filterConfiguration() };
+    unsafe { config.vendorConfiguration() }
+        .is_some_and(|v| v.objectForKey(&NSString::from_str(ERASE_ON_START)).is_some())
+}
+
+/// Deletes the saved state, and the copy a save may have left half written.
+fn forget(path: Option<&Path>) {
+    let Some(path) = path else { return };
+    for file in [path.to_path_buf(), path.with_extension("tmp")] {
+        match std::fs::remove_file(&file) {
+            Ok(()) => logs::filter().notice("erased the filter's rules and totals"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => logs::filter().notice(&format!("cannot erase the filter's state: {e}")),
+        }
+    }
+}
+
 impl Filter {
     pub fn new(provider: &NEFilterDataProvider) -> Self {
         let path = store::private_file("firewall.json");
         let started = Instant::now();
-        let saved = path.as_deref().map(saved::load).unwrap_or_default();
+        let erasing = erase_on_start(provider);
+        if erasing {
+            forget(path.as_deref());
+        }
+        let saved = path
+            .as_deref()
+            .filter(|_| !erasing)
+            .map(saved::load)
+            .unwrap_or_default();
         Filter {
             provider: FilterProvider(Weak::from(provider)),
             engine: Mutex::new(Engine::new(saved, now(started))),
@@ -138,6 +171,7 @@ impl Filter {
             },
             started,
             path,
+            erased: Mutex::new(erasing),
         }
     }
 
@@ -181,6 +215,11 @@ impl Filter {
             *current = None;
         }
         drop(current);
+        // Removing the filter, rather than turning it off, takes its record
+        // with it.
+        if reason == NEProviderStopReason::ConfigurationRemoved.0 {
+            self.erase();
+        }
         self.save();
         lock(&self.flows).clear();
     }
@@ -188,6 +227,10 @@ impl Filter {
     /// Writes what changed since the last save.
     fn save(&self) {
         let Some(path) = &self.path else { return };
+        let erased = lock(&self.erased);
+        if *erased {
+            return;
+        }
         let Some(state) = lock(&self.engine).save() else { return };
         if let Err(e) = saved::write(path, &state) {
             logs::filter().notice(&format!("cannot save the firewall's state: {e}"));
@@ -314,6 +357,17 @@ impl Filter {
         }
     }
 
+    /// Forgets every rule and total, deletes what is kept on disk and saves
+    /// nothing more. Under the save lock, so a save under way cannot write
+    /// the file again after it is deleted.
+    fn erase(&self) -> FirewallResponse {
+        let mut erased = lock(&self.erased);
+        *erased = true;
+        let (response, _) = lock(&self.engine).handle(FirewallRequest::Erase {}, self.now());
+        forget(self.path.as_deref());
+        response
+    }
+
     /// Answers the app.
     fn handle(&self, body: &[u8]) -> Vec<u8> {
         let response = match serde_json::from_slice::<FirewallRequest>(body) {
@@ -321,6 +375,7 @@ impl Filter {
                 error: Some(e.to_string()),
                 ..FirewallResponse::default()
             },
+            Ok(FirewallRequest::Erase {}) => self.erase(),
             Ok(request) => {
                 let changes = matches!(
                     request,
