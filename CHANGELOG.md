@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+### Changed
+
+- **App firewall (macOS).** The app filter's blocking switch, which lets only ticked apps reach the network, is now called the app firewall, in the menu bar, the apps tab and the docs. The README and the site's compare page describe the app filter.
+
 ## 0.7.0
 
 ### Added
