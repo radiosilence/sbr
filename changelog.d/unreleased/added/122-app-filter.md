@@ -1,0 +1,1 @@
+- **App filter (macOS).** The Developer ID app's system extension also hosts a content filter, switched on from the menu bar's App Filter item, which sees each app's connections whether or not the VPN is up. It is the groundwork for a per-app firewall: this version allows everything and logs what it sees.

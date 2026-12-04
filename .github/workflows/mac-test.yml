@@ -23,7 +23,11 @@ concurrency:
 jobs:
   build:
     name: Mac test build
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mac-test-build')
+    # Another label being added is no reason to build again.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.action == 'labeled' && github.event.label.name == 'mac-test-build')
+      || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'mac-test-build'))
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
