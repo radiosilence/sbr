@@ -40,9 +40,10 @@ pub struct Identity {
     pub kind: AppKind,
     /// Never blocked.
     pub essential: bool,
-    /// For a team-signed process in a bundle, the key the same executable
-    /// has outside one: a copy run from elsewhere, such as a command-line
-    /// launcher, counts as the app.
+    /// For a team-signed app's main executable, the key the same executable
+    /// has outside its bundle: a copy run from elsewhere, such as a
+    /// command-line launcher, counts as the app. Helpers have none, since
+    /// several apps may ship the same one.
     pub signed: Option<String>,
     /// A macOS service that uses little data and that the Mac is the worse
     /// without: allowed in trip mode until it is given a rule.
@@ -122,10 +123,12 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
             path: Some(bundle.to_owned()),
             kind: AppKind::App,
             essential,
-            signed: s
-                .team
-                .as_ref()
-                .zip(s.identifier.as_ref())
+            signed: p
+                .path
+                .as_deref()
+                .and_then(|path| path.strip_prefix(bundle)?.strip_prefix("/Contents/MacOS/"))
+                .filter(|exe| !exe.contains('/'))
+                .and(s.team.as_ref().zip(s.identifier.as_ref()))
                 .map(|(t, i)| format!("{t}/{i}")),
             quiet,
         };
@@ -377,6 +380,16 @@ mod tests {
             ),
             &own,
         );
+        let helper = identify(
+            &facts(
+                "/A/Claude.app/Contents/Resources/bin/claude",
+                Some("claude"),
+                Some("T"),
+                false,
+            ),
+            &own,
+        );
+        assert_eq!(helper.signed, None, "only the main executable");
         assert_eq!(bundled.key, "T/Herdr Core.app");
         assert_eq!(bundled.signed.as_deref(), Some(bare.key.as_str()));
         assert_eq!(bare.signed, None);

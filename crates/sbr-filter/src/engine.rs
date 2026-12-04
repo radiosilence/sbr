@@ -118,6 +118,8 @@ pub struct Engine {
     known: BTreeMap<String, Meta>,
     days: BTreeMap<u32, BTreeMap<String, [u64; 4]>>,
     aliases: BTreeMap<String, String>,
+    /// Open flows an alias left blocked, for the extension to drop.
+    drops: Vec<FlowId>,
     apps: HashMap<String, AppState>,
     flows: HashMap<FlowId, FlowState>,
     session_start: i64,
@@ -133,6 +135,7 @@ impl Engine {
             known: saved.known,
             days: saved.days,
             aliases: saved.aliases,
+            drops: Vec::new(),
             apps: HashMap::new(),
             flows: HashMap::new(),
             session_start: now.unix_ms,
@@ -152,7 +155,7 @@ impl Engine {
         for id in &flow.chain {
             if let Some(signed) = &id.signed {
                 self.remember(id);
-                self.alias(signed, &id.key);
+                self.alias(signed, &id.key, now);
             }
         }
         for id in &mut flow.chain {
@@ -389,18 +392,26 @@ impl Engine {
         }
     }
 
+    /// Open flows to drop that no request asked about: those an alias left
+    /// blocked.
+    pub fn take_drops(&mut self) -> Vec<FlowId> {
+        std::mem::take(&mut self.drops)
+    }
+
     /// Notes that `signed`, a bare executable's key, is the app `key`, and
-    /// moves what was kept under it to the app: its rule unless the app has
-    /// one, its totals, and the flows and apps that refer to it.
-    fn alias(&mut self, signed: &str, key: &str) {
-        if signed == key || self.aliases.get(signed).is_some_and(|k| k == key) {
+    /// moves what was kept under it to the app: its totals, the flows and
+    /// apps that refer to it, and a block, which the app takes unless it has
+    /// a rule. An allow is not moved, since it would let the whole app and
+    /// what runs in it through. The first app to claim a key keeps it.
+    fn alias(&mut self, signed: &str, key: &str, now: Now) {
+        if signed == key || self.aliases.contains_key(signed) {
             return;
         }
         self.aliases.insert(signed.to_owned(), key.to_owned());
         self.dirty = true;
         self.known.remove(signed);
-        if let Some(rule) = self.rules.remove(signed) {
-            self.rules.entry(key.to_owned()).or_insert(rule);
+        if self.rules.remove(signed) == Some(false) {
+            self.rules.entry(key.to_owned()).or_insert(false);
         }
         for apps in self.days.values_mut() {
             if let Some(old) = apps.remove(signed) {
@@ -417,6 +428,14 @@ impl Engine {
             app.open += old.open;
             app.blocked += old.blocked;
             app.last_seen = app.last_seen.max(old.last_seen);
+            let mut seconds: Vec<(u64, Usage)> = app.seconds.drain(..).chain(old.seconds).collect();
+            seconds.sort_by_key(|(t, _)| *t);
+            for (t, u) in seconds {
+                match app.seconds.back_mut() {
+                    Some((last, sum)) if *last == t => *sum += u,
+                    _ => app.seconds.push_back((t, u)),
+                }
+            }
         }
         let rename = |chain: &mut Vec<String>, own: &str| {
             for k in chain.iter_mut().filter(|k| *k == signed) {
@@ -439,6 +458,8 @@ impl Engine {
                 m.parent = (k != key).then(|| key.to_owned());
             }
         }
+        let blocked = self.enforce(now);
+        self.drops.extend(blocked);
     }
 
     /// Sets an app's own rule; answers the open flows that must now drop.
@@ -889,24 +910,49 @@ mod tests {
         let claude = id("T/claude", AppKind::Tool);
         e.open(flow(1, &[&bare]), now(0));
         e.counts(1, Usage { up: 10, down: 100 }, None, now(1));
-        e.set_allowed(&bare.key, Some(true), now(1));
+        e.set_allowed(&bare.key, Some(false), now(1));
         // The bundled copy, started by the bare one, shows they are one app.
         e.open(flow(2, &[&claude, &bundled, &bare]), now(2));
         e.open(flow(3, &[&bare]), now(2));
         let snap = e.snapshot(now(3));
         assert!(snap.apps.iter().all(|a| a.key != bare.key), "listed once");
         let app = snap.apps.iter().find(|a| a.key == bundled.key).unwrap();
-        assert_eq!(app.rule, Some(true), "the bare copy's rule moved to the app");
+        assert_eq!(app.rule, Some(false), "the bare copy's block moved to the app");
         assert_eq!(app.totals.today, Usage { up: 10, down: 100 });
         assert_eq!(app.open, 2);
         let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
         assert_eq!(c.parent.as_deref(), Some(bundled.key.as_str()));
+        let other = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Other.app", AppKind::App)
+        };
+        e.open(flow(5, &[&other]), now(3));
         let saved = e.save().unwrap();
-        assert_eq!(saved.aliases.get(&bare.key), Some(&bundled.key));
+        assert_eq!(
+            saved.aliases.get(&bare.key),
+            Some(&bundled.key),
+            "the first app keeps it"
+        );
         // Remembered: after a restart the bare copy alone is the app too.
         let mut e = Engine::new(saved, now(4));
         e.open(flow(4, &[&bare]), now(4));
         assert!(e.snapshot(now(5)).apps.iter().all(|a| a.key != bare.key));
+    }
+
+    #[test]
+    fn an_alias_neither_spreads_an_allow_nor_keeps_flows_it_blocks() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        e.set_trip(true, now(0));
+        e.set_allowed(&bare.key, Some(true), now(0));
+        assert!(e.open(flow(1, &[&bare]), now(0)));
+        assert!(!e.open(flow(2, &[&bundled]), now(1)), "the app has no rule");
+        assert_eq!(e.take_drops(), vec![1], "the launcher's flow is the app's now");
+        assert!(e.take_drops().is_empty());
     }
 
     #[test]

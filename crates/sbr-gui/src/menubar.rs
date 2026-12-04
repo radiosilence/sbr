@@ -71,6 +71,8 @@ struct AppLine {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Login {
+    /// Not read yet.
+    Unknown,
     Off,
     On,
     NeedsApproval,
@@ -81,12 +83,13 @@ enum Login {
 /// whenever a model changes, several times a second while the tunnel is
 /// polled: so it is read off the main thread, at launch, when the menu opens
 /// and after it is changed.
-static LOGIN: AtomicU8 = AtomicU8::new(0);
+static LOGIN: AtomicU8 = AtomicU8::new(3);
 
 fn login() -> Login {
     match LOGIN.load(Ordering::Relaxed) {
         1 => Login::On,
         2 => Login::NeedsApproval,
+        3 => Login::Unknown,
         _ => Login::Off,
     }
 }
@@ -487,7 +490,8 @@ impl MenuBar {
                     reread_login(cx);
                 }
             })
-            .checked(login == Login::On),
+            .checked(login == Login::On)
+            .enabled(login != Login::Unknown),
         });
         entries.push(Entry::Separator);
         entries.push(Entry::action("Quit sbr", |cx| cx.quit()).key("q"));

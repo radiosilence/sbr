@@ -182,7 +182,7 @@ fn detail(a: &AppEntry, names: &HashMap<&str, &str>, trip: bool) -> String {
     } else if a.rule.is_none() {
         match a.decided_by.as_deref() {
             Some(k) => parts.push(format!("follows {}", names.get(k).copied().unwrap_or(k))),
-            None if a.quiet => parts.push("allowed: uses little data".to_owned()),
+            None if trip && a.quiet => parts.push("allowed: uses little data".to_owned()),
             None if trip => parts.push("blocked: no rule".to_owned()),
             None => {}
         }
@@ -257,7 +257,8 @@ impl Render for AppsPage {
                  blocks nothing: trip mode does that."
             } else {
                 "sees which app makes each connection, through the tunnel or not, and counts what \
-                 each one uses. with trip mode on, only the apps ticked here reach the network."
+                 each one uses. with trip mode on, only the apps ticked here reach the network. macos may \
+                 ask to allow it."
             }),
             TypeRole::Meta,
             Tone::Muted,
