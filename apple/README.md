@@ -471,7 +471,11 @@ the app by itself, and uploads `sbr.app.zip` as the run's `sbr-macos-test`
 artifact for 14 days: `gh run download <run> -n sbr-macos-test`. A newer push
 cancels a build under way; its concurrency group is on the job, so a run
 started by some other label, whose job is skipped, cancels nothing. Pull
-requests from forks get no secrets, so it cannot sign theirs.
+requests from forks get no secrets, so it cannot sign theirs. Closing or
+merging a pull request cancels its runs, this build included
+(`cancel-closed-pr.yml`), and sbr's changes merge as soon as they are reviewed,
+so a merged change's build comes from main instead:
+`gh workflow run mac-test.yml --ref main`.
 
 These jobs use these repository secrets, the same names kōan uses:
 

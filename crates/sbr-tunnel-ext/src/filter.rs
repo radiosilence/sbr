@@ -287,7 +287,13 @@ impl Filter {
             chain.apps.first().map_or("?", |a| &a.key),
             new.remote
         ));
-        if !lock(&self.engine).open(new, self.now()) {
+        let (allowed, drops) = {
+            let mut engine = lock(&self.engine);
+            let allowed = engine.open(new, self.now());
+            (allowed, engine.take_drops())
+        };
+        self.drop_flows(&drops);
+        if !allowed {
             // SAFETY: as above.
             return unsafe { NEFilterNewFlowVerdict::dropVerdict() };
         }

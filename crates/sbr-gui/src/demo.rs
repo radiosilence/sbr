@@ -248,6 +248,8 @@ mod filter {
             path: None,
             kind: a.kind,
             essential: a.essential,
+            signed: None,
+            quiet: false,
         }
     }
 

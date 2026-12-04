@@ -22,6 +22,9 @@ pub struct Saved {
     /// through sbr's tunnel, up and down.
     #[serde(default)]
     pub days: BTreeMap<u32, BTreeMap<String, [u64; 4]>>,
+    /// The app each bare executable's key is the same program as.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
 }
 
 /// What an app is called, and the app it last ran under.
@@ -36,6 +39,8 @@ pub struct Meta {
     pub essential: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 /// The saved state, or a fresh one if there is none or it does not parse.

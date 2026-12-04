@@ -182,6 +182,7 @@ fn detail(a: &AppEntry, names: &HashMap<&str, &str>, trip: bool) -> String {
     } else if a.rule.is_none() {
         match a.decided_by.as_deref() {
             Some(k) => parts.push(format!("follows {}", names.get(k).copied().unwrap_or(k))),
+            None if trip && a.quiet => parts.push("allowed: uses little data".to_owned()),
             None if trip => parts.push("blocked: no rule".to_owned()),
             None => {}
         }
@@ -250,18 +251,19 @@ impl Render for AppsPage {
                 .disabled(f.enabled.is_none() || f.busy)
                 .on_change(move |on, _, cx| firewall.update(cx, |f, cx| f.set_enabled(*on, cx))),
         );
-        if !on {
-            switches = switches.child(text(
-                label(
-                    "sees which app makes each connection, through the tunnel or not, and counts \
-                     what each one uses. with trip mode on, only the apps ticked here reach the \
-                     network. macos asks once to allow it.",
-                ),
-                TypeRole::Meta,
-                Tone::Muted,
-                &look,
-            ));
-        }
+        switches = switches.child(text(
+            label(if on {
+                "counts what each app sends and receives, through the tunnel or not. on its own it \
+                 blocks nothing: trip mode does that."
+            } else {
+                "sees which app makes each connection, through the tunnel or not, and counts what \
+                 each one uses. with trip mode on, only the apps ticked here reach the network. macos may \
+                 ask to allow it."
+            }),
+            TypeRole::Meta,
+            Tone::Muted,
+            &look,
+        ));
         if let Some(s) = &snapshot {
             let firewall = self.firewall.clone();
             switches = switches
