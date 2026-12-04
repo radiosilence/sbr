@@ -84,7 +84,13 @@ async fn sshd(bin: &Path) -> Sshd {
     std::fs::write(&auth, format!("{user_pub}\n")).unwrap();
     // free_port releases the port before sshd binds it, so another test can
     // take it in between; sshd then exits, and is started on a fresh port.
+    // Something answering on the port is not proof that this sshd bound it:
+    // in that window it may be another test's server, with another host key.
+    // sshd writes its pid file only once its listener is bound, so it is
+    // ready when the file holds its own pid.
+    let pid_file = dir.join("sshd.pid");
     for _ in 0..5 {
+        let _ = std::fs::remove_file(&pid_file);
         let port = free_port();
         let cfg = dir.join("sshd_config");
         std::fs::write(
@@ -95,7 +101,7 @@ async fn sshd(bin: &Path) -> Sshd {
                  AllowTcpForwarding yes\nPidFile {}\nLogLevel ERROR\n",
                 host_key.display(),
                 auth.display(),
-                dir.join("sshd.pid").display(),
+                pid_file.display(),
             ),
         )
         .unwrap();
@@ -109,7 +115,9 @@ async fn sshd(bin: &Path) -> Sshd {
             if child.try_wait().unwrap().is_some() {
                 break;
             }
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            let ours =
+                std::fs::read_to_string(&pid_file).is_ok_and(|p| p.trim().parse::<u32>().ok() == Some(child.id()));
+            if ours && tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 return Sshd {
                     child,
                     port,

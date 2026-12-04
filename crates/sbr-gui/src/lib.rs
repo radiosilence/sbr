@@ -1,13 +1,12 @@
 //! The sbr app on macOS and iOS. `SBR_GUI_DEMO=1` runs it on made-up
 //! figures, without a tunnel.
 
+pub mod live;
 pub mod profile;
 /// The app's side of the tunnel messages; the tunnel extension shares them.
 pub use sbr_message as proto;
 pub mod rules;
 
-#[cfg(target_os = "macos")]
-pub mod app_menu;
 pub mod swift;
 
 #[cfg(target_os = "macos")]
@@ -28,6 +27,8 @@ pub mod graph;
 pub mod install;
 #[cfg(target_vendor = "apple")]
 pub mod keychain;
+#[cfg(target_os = "ios")]
+pub mod live_activity;
 #[cfg(target_vendor = "apple")]
 pub mod logs;
 #[cfg(target_vendor = "apple")]
@@ -84,11 +85,15 @@ impl Models {
     }
 }
 
-/// The app's models, and its window and the shell in it while one is open.
+/// The app's models, and its window and the window's shell while one is
+/// open.
 #[cfg(target_vendor = "apple")]
 pub struct AppModels(
     pub Models,
-    Option<(koan_kit::app::AnyWindowHandle, koan_kit::app::WeakEntity<shell::Shell>)>,
+    Option<koan_kit::app::AnyWindowHandle>,
+    // Read only by the window-opening macOS commands (Settings, All Apps),
+    // which iOS has no use for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Option<koan_kit::app::WeakEntity<shell::Shell>>,
 );
 
 #[cfg(target_vendor = "apple")]
@@ -99,20 +104,12 @@ impl koan_kit::app::Global for AppModels {}
 /// macOS the app shows in the Dock and the app switcher.
 #[cfg(target_vendor = "apple")]
 pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
-    open_window_at(models, None, cx)
-}
-
-/// Opens the window, or brings it forward, on `tab` when one is given.
-pub fn open_window_at(models: &Models, tab: Option<shell::Tab>, cx: &mut koan_kit::app::App) {
     use koan_kit::app::*;
     use koan_kit::components::{MainWindow, ToolbarMetrics};
 
-    if let Some((handle, shell)) = cx.try_global::<AppModels>().and_then(|m| m.1.clone()) {
+    if let Some(handle) = cx.try_global::<AppModels>().and_then(|m| m.1) {
         let shown = handle.update(cx, |_, window, _| window.activate_window());
         if shown.is_ok() {
-            if let (Some(tab), Some(shell)) = (tab, shell.upgrade()) {
-                shell.update(cx, |s, cx| s.show(tab, cx));
-            }
             #[cfg(target_os = "macos")]
             dock::show(true);
             cx.activate(true);
@@ -123,8 +120,6 @@ pub fn open_window_at(models: &Models, tab: Option<shell::Tab>, cx: &mut koan_ki
     dock::show(true);
     models.tunnel.update(cx, |t, cx| t.watch(true, cx));
     let opening = models.clone();
-    let made = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let making = made.clone();
     let opened = MainWindow::new("sbr", "cc.blit.sbr")
         .size(880.0, 720.0)
         .buttons_at(ToolbarMetrics::WINDOW_BUTTONS_ORIGIN)
@@ -136,22 +131,37 @@ pub fn open_window_at(models: &Models, tab: Option<shell::Tab>, cx: &mut koan_ki
                 closing
                     .firewall
                     .update(cx, |f, cx| f.watch(firewall::Watcher::Page, false, cx));
-                cx.update_global::<AppModels, _>(|m, _| m.1 = None);
+                cx.update_global::<AppModels, _>(|m, _| (m.1, m.2) = (None, None));
                 #[cfg(target_os = "macos")]
                 dock::show(false);
                 true
             });
-            let shell = cx.new(|cx| shell::Shell::new(opening, tab.unwrap_or(shell::Tab::Tunnel), window, cx));
-            *making.borrow_mut() = Some(shell.downgrade());
+            let shell = cx.new(|cx| shell::Shell::new(opening, shell::Tab::Tunnel, window, cx));
+            let weak = shell.downgrade();
+            cx.update_global::<AppModels, _>(|m, _| m.2 = Some(weak));
             shell
         });
-    match (opened, made.take()) {
-        (Ok(handle), Some(shell)) => {
-            cx.update_global::<AppModels, _>(|m, _| m.1 = Some((handle, shell)));
+    match opened {
+        Ok(handle) => {
+            cx.update_global::<AppModels, _>(|m, _| m.1 = Some(handle));
             cx.activate(true);
         }
-        (Ok(_), None) => eprintln!("sbr's window opened without its shell"),
-        (Err(e), _) => eprintln!("sbr's window did not open: {e}"),
+        Err(e) => eprintln!("sbr's window did not open: {e}"),
+    }
+}
+
+/// Opens the window on `tab`: sbr → Settings… and ⌘, on settings, the menu
+/// bar's All Apps… on the apps. A sheet or question up in the window keeps
+/// its page under it: the window only comes forward.
+#[cfg(target_os = "macos")]
+pub fn open_tab(tab: shell::Tab, cx: &mut koan_kit::app::App) {
+    let models = cx.global::<AppModels>().0.clone();
+    open_window(&models, cx);
+    if koan_kit::components::sheet::showing(cx) {
+        return;
+    }
+    if let Some(shell) = cx.global::<AppModels>().2.as_ref().and_then(|s| s.upgrade()) {
+        shell.update(cx, |s, cx| s.show(tab, cx));
     }
 }
 
@@ -219,7 +229,7 @@ pub fn run() {
     application.run(|cx: &mut App| {
         theme::init(cx);
         let models = Models::new(cx);
-        cx.set_global(AppModels(models.clone(), None));
+        cx.set_global(AppModels(models.clone(), None, None));
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
             while let Some(urls) = opened.next().await {
@@ -233,7 +243,13 @@ pub fn run() {
             cx.set_quit_mode(QuitMode::Explicit);
             dock::show(false);
             menubar::install(&models, cx);
-            app_menu::install(cx);
+            koan_kit::menu_bar::MenuBar::new("sbr")
+                .version(env!("CARGO_PKG_VERSION"))
+                .settings()
+                .install(cx);
+            // Answered once GPUI hands back the window the action came
+            // through, which `open_window` brings to the front.
+            cx.on_action(|_: &koan_kit::menu_bar::Settings, cx| cx.defer(|cx| open_tab(shell::Tab::Settings, cx)));
             // Opened at launch only when there is nothing to connect yet,
             // or for the demo; otherwise from the menu bar, or by opening
             // sbr again.
@@ -242,6 +258,8 @@ pub fn run() {
                 open_window(&models, cx);
             }
         }
+        #[cfg(target_os = "ios")]
+        live_activity::install(&models, cx);
         #[cfg(not(target_os = "macos"))]
         open_window(&models, cx);
     });

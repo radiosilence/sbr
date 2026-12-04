@@ -67,14 +67,18 @@ impl Render for TunnelPage {
         let mean = |f: fn(&Sample) -> f64| recent.iter().map(f).sum::<f64>() / recent.len().max(1) as f64;
         let (down, up) = (mean(|s| s.down), mean(|s| s.up));
 
-        let route = t
-            .groups
-            .first()
-            .map(|g| match g.delay {
+        // Where unmatched traffic goes (`route.final`, else the first
+        // outbound), not the profile's first group, which may be an entry
+        // selector. Nothing until the running groups are in.
+        let start = self.vpn.as_ref().and_then(|v| v.read(cx).route_start());
+        let route = match crate::live::exit_group(start, &t.groups) {
+            _ if t.groups.is_empty() => String::new(),
+            Some(g) => match g.delay {
                 Some(ms) => format!("via {} · {ms} ms", g.now),
                 None => format!("via {}", g.now),
-            })
-            .unwrap_or_default();
+            },
+            None => start.map(|s| format!("via {s}")).unwrap_or_default(),
+        };
         // The header's detail line: the state in the accent while it is on,
         // then the route, in the line's own type.
         let status = div()

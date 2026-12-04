@@ -357,13 +357,7 @@ fn filter_entries(filter: &Filter, models: &Models, entries: &mut Vec<Entry>) {
             .enabled(!app.essential),
         );
     }
-    let opening = models.clone();
-    entries.push(
-        Entry::action("All Apps…", move |cx| {
-            crate::open_window_at(&opening, Some(crate::shell::Tab::Apps), cx)
-        })
-        .symbol("list.bullet"),
-    );
+    entries.push(Entry::action("All Apps…", |cx| crate::open_tab(crate::shell::Tab::Apps, cx)).symbol("list.bullet"));
 }
 
 impl MenuBar {

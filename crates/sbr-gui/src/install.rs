@@ -31,7 +31,9 @@ pub struct Settings {
     /// "Block traffic outside the tunnel"; none follows the profile's
     /// `strict_route`.
     pub strict: Option<bool>,
-    /// Under `strict`, let local-network traffic bypass the tunnel.
+    /// Under `strict`, let local-network traffic bypass the tunnel. On by
+    /// default on iOS, where strict mode is on by default and otherwise
+    /// breaks AirPlay, printers and LAN servers.
     pub allow_local_network: bool,
     /// Connect on demand everywhere but `trusted_networks`.
     pub auto_connect: bool,
@@ -45,7 +47,11 @@ pub struct Settings {
 }
 
 const STRICT: &str = "strict";
-const ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
+/// On iOS under a key of its own, since it defaults on there: every save
+/// wrote `allowLocalNetwork`, false for anyone who never touched it, while it
+/// did nothing on iOS. macOS keeps the old key and its default, off.
+const ALLOW_LOCAL_NETWORK: &str = if IOS { "localNetwork" } else { OLD_ALLOW_LOCAL_NETWORK };
+const OLD_ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
 const AUTO_CONNECT: &str = "autoConnect";
 const TRUSTED_NETWORKS: &str = "trustedNetworks";
 const USERSPACE_TCP: &str = "tcpStackUserspace";
@@ -56,7 +62,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             strict: None,
-            allow_local_network: false,
+            allow_local_network: IOS,
             auto_connect: false,
             trusted_networks: Vec::new(),
             userspace_tcp: true,
@@ -73,7 +79,11 @@ impl Settings {
         let has = |k: &str| d.objectForKey(&key(k)).is_some();
         Settings {
             strict: has(STRICT).then(|| d.boolForKey(&key(STRICT))),
-            allow_local_network: d.boolForKey(&key(ALLOW_LOCAL_NETWORK)),
+            allow_local_network: if has(ALLOW_LOCAL_NETWORK) {
+                d.boolForKey(&key(ALLOW_LOCAL_NETWORK))
+            } else {
+                IOS
+            },
             auto_connect: d.boolForKey(&key(AUTO_CONNECT)),
             trusted_networks: d
                 .stringArrayForKey(&key(TRUSTED_NETWORKS))
@@ -93,6 +103,10 @@ impl Settings {
             None => d.removeObjectForKey(&key(STRICT)),
         }
         d.setBool_forKey(self.allow_local_network, &key(ALLOW_LOCAL_NETWORK));
+        if IOS {
+            // The iOS value nothing reads any more.
+            d.removeObjectForKey(&key(OLD_ALLOW_LOCAL_NETWORK));
+        }
         d.setBool_forKey(self.auto_connect, &key(AUTO_CONNECT));
         d.setBool_forKey(self.userspace_tcp, &key(USERSPACE_TCP));
         d.setBool_forKey(self.verbose, &key(VERBOSE));
@@ -110,6 +124,7 @@ impl Settings {
         for k in [
             STRICT,
             ALLOW_LOCAL_NETWORK,
+            OLD_ALLOW_LOCAL_NETWORK,
             AUTO_CONNECT,
             TRUSTED_NETWORKS,
             USERSPACE_TCP,
@@ -119,6 +134,16 @@ impl Settings {
             d.removeObjectForKey(&NSString::from_str(k));
         }
     }
+}
+
+const IOS: bool = cfg!(target_os = "ios");
+
+/// Strict mode: what the user set, else on iOS on, where it is enforced
+/// routes and an on-demand restart and, with "allow the local network",
+/// leaves the LAN working; elsewhere the profile's `strict_route`, since on
+/// macOS it is `includeAllNetworks`, which breaks local traffic.
+fn strict(set: Option<bool>, profile: bool, ios: bool) -> bool {
+    set.unwrap_or(ios || profile)
 }
 
 /// The active profile as the VPN configuration names it.
@@ -156,6 +181,9 @@ pub struct Vpn {
     /// The profile's `strict_route`, which `strict` follows until set.
     profile_strict: bool,
     active: Active,
+    /// Where the active profile's unmatched traffic goes (`live::exit_start`),
+    /// worked out once per profile rather than on each render.
+    route_start: Option<String>,
     /// The last install failed part-way, so the saved configuration may
     /// name an older profile; the next connect saves it again.
     install_failed: bool,
@@ -184,6 +212,7 @@ impl Vpn {
             error: None,
             profile_strict: false,
             active: Active::default(),
+            route_start: demo.then(|| crate::live::exit_start(crate::demo::CONFIG)).flatten(),
             install_failed: false,
             tunnel,
             profiles,
@@ -230,7 +259,7 @@ impl Vpn {
     }
 
     pub fn strict(&self) -> bool {
-        self.settings.strict.unwrap_or(self.profile_strict)
+        strict(self.settings.strict, self.profile_strict, IOS)
     }
 
     /// Change the settings, keep them, and save the configuration so the
@@ -258,6 +287,12 @@ impl Vpn {
     pub fn remove_rule(&mut self, id: String, cx: &mut Context<Self>) {
         self.update_settings(None, cx, |s| s.rules.retain(|r| r.id != id));
         self.reload_running(cx);
+    }
+
+    /// Where the active profile's unmatched traffic goes: `route.final`,
+    /// else its first outbound.
+    pub fn route_start(&self) -> Option<&str> {
+        self.route_start.as_deref()
     }
 
     /// Outbounds a personal rule can name in the active profile.
@@ -331,6 +366,9 @@ impl Vpn {
             return;
         }
         self.profile_strict = next.config.as_deref().is_some_and(sbr_apple::app::strict_route);
+        if !self.demo {
+            self.route_start = next.config.as_deref().and_then(crate::live::exit_start);
+        }
         self.active = next;
         cx.notify();
         if self.active.config.is_none() || self.tunnel.read(cx).manager().is_none() {
@@ -711,4 +749,18 @@ async fn erase_tunnel_files(m: Option<&Manager>, cx: &AsyncApp) -> Result<(), St
     let began = wait(m, cx, |s| s != Status::Off).await;
     let ended = wait(m, cx, |s| matches!(s, Status::Off | Status::Invalid)).await;
     if began && ended { Ok(()) } else { Err(failed()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict;
+
+    #[test]
+    fn strict_is_on_by_default_on_ios_and_follows_the_profile_elsewhere() {
+        assert!(strict(None, false, true));
+        assert!(!strict(None, false, false));
+        assert!(strict(None, true, false));
+        assert!(!strict(Some(false), true, true));
+        assert!(strict(Some(true), false, false));
+    }
 }

@@ -129,9 +129,11 @@ mod class {
             #[unsafe(method(wake))]
             fn wake(&self) {
                 let tunnel = self.tunnel();
+                // Taken now, so a sleep that overtakes the thread wins.
+                let sleeps = tunnel.sleeps();
                 spawn("sbr-wake", move || {
                     let _ = catch(|| {
-                        tunnel.wake();
+                        tunnel.wake(sleeps);
                         Ok(())
                     });
                 });

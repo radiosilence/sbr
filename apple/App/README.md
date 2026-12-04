@@ -36,7 +36,7 @@ open Sbr.xcodeproj
 | `SbrTunnel` | iOS, macOS, tvOS | packet tunnel **app extension**, embedded in `Sbr` and `SbrTV` |
 | `SbrMac` | macOS | the same app for Developer ID distribution |
 | `SbrTunnelSystemExtension` | macOS | the tunnel as a **system extension**, embedded in `SbrMac` |
-| `SbrWidgets` | iOS 18+ | Control Center and Lock Screen toggle (`cc.blit.sbr.widgets`), embedded in `Sbr` |
+| `SbrWidgets` | iOS 18+ | Control Center and Lock Screen toggle, and the tunnel's Live Activity (`cc.blit.sbr.widgets`), embedded in `Sbr` |
 
 The App Store and TestFlight route uses the app extension on every platform.
 Developer ID distribution outside the store needs the system extension, which
@@ -217,11 +217,15 @@ new route. The profiles tab lists the rules for deleting.
 ## Blocking traffic outside the tunnel
 
 **Block traffic outside the tunnel** is SbrKit's leak protection (see
-`apple/README.md`, "Leak protection"). It follows the active profile's
+`apple/README.md`, "Leak protection"). On iOS it is on until the user turns it
+off: there it is route enforcement and an on-demand restart, and with **allow
+local network** the LAN still works. On macOS it follows the active profile's
 `strict_route` until the user changes it, and is off for profiles without it,
-because it stops AirDrop, CarPlay, AirPlay and LAN servers and can leave the
-device offline during an app update. On iOS and macOS, **allow local network**
-under it lets local traffic bypass the tunnel again. tvOS gets only the route
+because there it is `includeAllNetworks`, which stops AirDrop, CarPlay, AirPlay
+and LAN servers and can leave the device offline during an app update. On iOS
+and macOS, **allow local network**
+under it, on by default on iOS, lets local traffic bypass the tunnel again
+(`excludeLocalNetworks`); turning it off keeps the LocalNet protection. tvOS gets only the route
 enforcement, so a LAN server stays reachable there only through a
 `route_exclude_address` entry in the profile. Changes apply on reconnect.
 
@@ -246,6 +250,29 @@ App Intents: **Connect**, **Disconnect**, **Toggle Tunnel** and **Select
 Outbound** (a selector group and one of its members, offered from the running
 tunnel). The Control Center toggle uses the same code (`Shared/`), which needs
 only the saved VPN configuration and so also runs in the widget extension.
+
+## Live Activity
+
+On iOS, while the tunnel is up, the lock screen and the Dynamic Island show
+it: on or reconnecting and for how long, the profile, the exit (what the
+route's final outbound resolves to through the running groups), the public address traffic leaves with and its
+country's flag, and the entry (the server the device dials: the first hop of
+the exit's `detour` chain, or a WireGuard endpoint's peer).
+
+sbr-gui works the route out (`crates/sbr-gui/src/live.rs`, from the running
+groups and the active profile) and hands it to the Swift class
+`SbrLiveActivity` (`LiveActivity/`), since ActivityKit is Swift only; the
+widget extension draws it. The public address comes from
+`https://www.cloudflare.com/cdn-cgi/trace`, asked by the app through the
+tunnel two seconds after the route last changed, once per route.
+
+Only the running app can start or update an activity, and the tunnel
+extension cannot, so it shows what the app last saw: a tunnel stopped while
+the app is suspended (from Control Center or Settings) leaves it standing
+until the app next runs, and a tunnel brought up without the app (on demand)
+gets one when the app is next opened. The elapsed time counts on its own. iOS
+ends an activity after eight hours; the app starts it again when it next comes
+to the front, unless it was swiped away during that connection.
 
 ## Connections
 

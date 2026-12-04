@@ -1,0 +1,1 @@
+- **A Live Activity while the tunnel is up.** On iOS the lock screen and Dynamic Island show how long sbr has been connected, the profile, the exit outbound, the public address and its country, and the server the device connects to.

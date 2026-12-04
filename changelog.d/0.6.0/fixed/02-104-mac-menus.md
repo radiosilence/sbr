@@ -1,0 +1,1 @@
+- **The Mac app has the standard menus and keys.** About shows the version, ⌘Q quits, ⌘, opens settings, ⌘W closes the window and leaves sbr in the menu bar, the Window menu minimises and zooms, and Edit's Undo, Redo, Cut, Copy, Paste and Select All work in text fields. The menus come from koan-kit's `MenuBar`, which replaces sbr's own.

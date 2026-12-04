@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.2
+
+### Fixed
+
+- **iOS: "block traffic outside the tunnel" and "allow the local network" are on by default, and the local network one works.** Out of the box the LAN goes direct, everything else through the tunnel, and the network cannot route traffic around it; a tunnel iOS stops is started again. "Allow the local network" had done nothing on iOS since strict mode stopped using `includeAllNetworks`; it now sets `excludeLocalNetworks` there as on macOS. Turn it off on networks you do not trust.
+- **The site and privacy policy match the app.** The privacy policy names the address lookup the Live Activity makes through the tunnel, which it had left out, and the features page describes iOS leak protection as it now is, the Live Activity and the battery behaviour.
+
+## 0.6.1
+
+### Fixed
+
+- **Much less battery on iOS.** The tunnel no longer re-probes every server each time the phone wakes, stops probing while the phone sleeps, closes connections that have gone idle when it goes to sleep so nothing is kept alive through the night, skips data probes for servers that proved themselves within the hour, and its heartbeat no longer wakes the phone every second.
+
+### Internal
+
+- **The owner's pull requests skip the macOS build in CI.** Main builds it on every merge; other contributors' pull requests still run it.
+
+## 0.6.0
+
+### Added
+
+- **A Live Activity while the tunnel is up.** On iOS the lock screen and Dynamic Island show how long sbr has been connected, the profile, the exit outbound, the public address and its country, and the server the device connects to.
+
+### Fixed
+
+- **Updating sbr on iOS no longer cuts the phone off.** Strict mode on iOS used `includeAllNetworks`, which keeps blocking traffic while an update replaces the tunnel extension: the update could not finish, deleting the app did not release it, and only a restart did. On iOS strict mode is now enforced routes and an on-demand restart; macOS keeps `includeAllNetworks`.
+- **The Mac app has the standard menus and keys.** About shows the version, ⌘Q quits, ⌘, opens settings, ⌘W closes the window and leaves sbr in the menu bar, the Window menu minimises and zooms, and Edit's Undo, Redo, Cut, Copy, Paste and Select All work in text fields. The menus come from koan-kit's `MenuBar`, which replaces sbr's own.
+- **The Live Activity follows exit and entry switches.** It and the tunnel page's header showed the profile's first group, which in a profile listing its entry selector first is the entry, and resolved the entry from the config's default rather than what is selected.
+
+### Tests
+
+- **Two flaky engine tests fixed.** The SSH tests wait for their own sshd (its pid file) rather than whatever answers on the port, and the fragment test no longer counts on each read being one TCP segment.
+
+### Internal
+
+- **Internal TestFlight builds start at once.** Every push to main uploads an iOS build for the internal testers alongside the checks rather than after them; a release's iOS and tvOS builds still wait for every check before going to the public group.
+- **No separate Swift type-check in CI.** The `Apple` job builds every app target with Xcode, so the quicker check only took a scarce macOS runner.
+
 ## 0.5.1
 
 ### Added

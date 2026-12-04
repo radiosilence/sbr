@@ -54,6 +54,7 @@ impl Sbr {
                     launch,
                     config: config.to_owned(),
                     inbound,
+                    asleep: false,
                 }),
             }))
         })
@@ -150,6 +151,31 @@ impl Sbr {
         guard((), || {
             if let Some(e) = self.0.engine() {
                 e.network_changed();
+            }
+        })
+    }
+
+    /// The device is going to sleep: scheduled probing stops until
+    /// [`Self::wake`], in this engine and any a reload starts meanwhile.
+    pub fn sleep(&self) {
+        guard((), || {
+            let mut inner = self.0.lock();
+            inner.asleep = true;
+            if let Some(r) = &inner.running {
+                r.engine.sleep();
+            }
+        })
+    }
+
+    /// Back from sleep. `long`: asleep long enough for NAT mappings to have
+    /// lapsed, so pooled connections and UDP sessions are dropped (nothing
+    /// is sent until the next use). Nothing is re-probed either way.
+    pub fn wake(&self, long: bool) {
+        guard((), || {
+            let mut inner = self.0.lock();
+            inner.asleep = false;
+            if let Some(r) = &inner.running {
+                r.engine.wake(long);
             }
         })
     }

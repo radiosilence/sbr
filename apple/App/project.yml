@@ -9,7 +9,8 @@
 #                              whose provider is Rust (crates/sbr-tunnel-ext)
 #   SbrMac                     macOS Developer ID flavour of the same app ...
 #   SbrTunnelSystemExtension   ... shipping the tunnel as a system extension
-#   SbrWidgets                 iOS 18+ Control Center toggle, embedded in Sbr
+#   SbrWidgets                 iOS 18+ Control Center toggle and the tunnel's
+#                              Live Activity, embedded in Sbr
 name: Sbr
 
 options:
@@ -35,7 +36,7 @@ settings:
       -liconv -lresolv -lobjc
       -framework CoreFoundation -framework Foundation -framework Security
       -framework Network -framework NetworkExtension
-    MARKETING_VERSION: "0.5.1"
+    MARKETING_VERSION: "0.6.2"
     CURRENT_PROJECT_VERSION: "1"
     DEAD_CODE_STRIPPING: YES
     CODE_SIGN_STYLE: Automatic
@@ -50,8 +51,10 @@ packages:
     path: ..
 
 targets:
-  # iOS and macOS: the app is the sbr-gui library (SbrGui.xcframework); its
-  # only source is the `main` that calls it.
+  # iOS and macOS: the app is the sbr-gui library (SbrGui.xcframework),
+  # entered from the `main` that calls it. On iOS, Swift remains for the Live
+  # Activity, which ActivityKit offers to Swift alone; sbr-gui finds its class
+  # by name.
   Sbr:
     type: application
     platform: auto
@@ -63,6 +66,8 @@ targets:
     sources:
       - path: Gui
       - path: App/Assets.xcassets
+      - path: LiveActivity
+        destinationFilters: [iOS]
     dependencies:
       - framework: ../SbrGui.xcframework
         embed: false
@@ -101,6 +106,8 @@ targets:
             CFBundleURLSchemes: [sing-box, sbr]
         SbrTunnelBundleIdentifier: $(SBR_BUNDLE_ID).tunnel
         SbrKeychainGroup: $(SBR_KEYCHAIN_GROUP)
+        # The tunnel's Live Activity (iOS; macOS ignores it).
+        NSSupportsLiveActivities: true
     settings:
       base:
         # XcodeGen leaves a multi-platform target's deploymentTarget out of
@@ -231,6 +238,7 @@ targets:
       - path: Widgets
         excludes: ["*.entitlements"]
       - path: Shared
+      - path: LiveActivity/TunnelActivity.swift
     info:
       path: Support/Widgets-Info.plist
       properties:

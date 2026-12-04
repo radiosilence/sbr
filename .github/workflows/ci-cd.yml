@@ -3,13 +3,14 @@ name: CI/CD
 # CI checks the change and ends in `Checks`, the one status a ruleset needs to
 # require: a skipped job passes it, a failed or cancelled one fails it.
 #
-# CD runs after `Checks` has passed on main: every push uploads the iOS app to
-# TestFlight, built from the xcframework CI built: the `Apple` job's, or on a
-# release push `Release (macOS)`'s. A
-# push that changes the workspace version to one not yet released (a merged
-# `just release` pull request) also releases: the Developer ID macOS disk
-# image, the command-line binaries and the GitHub release, whose tag CI
-# creates, then the Homebrew formula for the command line. The Mac app's
+# Every push to main uploads an iOS build to TestFlight's internal testers at
+# once, alongside the checks rather than after them: a broken build is one tap
+# from the previous one, and waiting on the tests is the cost worth not paying.
+# CD runs after `Checks` has passed on main. A push that changes the workspace version to one not yet released (a merged
+# `just release` pull request) also releases: the iOS and tvOS builds to
+# TestFlight's public group, from `Release (macOS)`'s xcframework, the
+# Developer ID macOS disk image, the command-line binaries and the GitHub
+# release, whose tag CI creates, then the Homebrew formula for the command line. The Mac app's
 # release build is the longest job and publishes nothing, so it starts
 # alongside the checks rather than after them; the release waits for both.
 # Apple's notary comes last, after the release is out, so its queue holds up
@@ -203,18 +204,22 @@ jobs:
   # sing-box, Xray and apernet hysteria2 rather than skipping; then the
   # xcframework for every Apple platform the app ships on, and the app against
   # it, unsigned. Each check runs however an earlier one went, so one push
-  # reports every failure. Main keeps the xcframework for TestFlight, so CD
-  # ships what CI built.
+  # reports every failure.
   #
   # A release push skips it: its pull request ran it on the same tree, and
   # `Release (macOS)` builds the xcframework TestFlight takes, so the release
   # holds one macOS runner while the checks run rather than two.
+  #
+  # The owner's own pull requests skip it too: they are merged once reviewed
+  # and tested on main, whose run builds this anyway (CLAUDE.md), and the few
+  # macOS runners are better spent on main's TestFlight builds. Anyone
+  # else's pull request runs it.
   apple:
     name: Apple
     runs-on: macos-latest
     timeout-minutes: 150
     needs: changes
-    if: ${{ !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true') }}
+    if: ${{ !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true') && !(github.event_name == 'pull_request' && github.event.pull_request.author_association == 'OWNER') }}
     env:
       # The app has no Catalyst target; the slices build for nothing.
       SBR_SKIP_CATALYST: "1"
@@ -290,15 +295,6 @@ jobs:
               exit 1
             fi
           done
-      # Tarred: an artifact keeps neither symlinks nor modes.
-      - if: ${{ github.event_name != 'pull_request' && steps.xcframework.outcome == 'success' }}
-        run: tar czf "$RUNNER_TEMP/SbrCore.xcframework.tar.gz" -C apple SbrCore.xcframework SbrTunnel.xcframework SbrGui.xcframework
-      - if: ${{ github.event_name != 'pull_request' && steps.xcframework.outcome == 'success' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: SbrCore.xcframework
-          path: ${{ runner.temp }}/SbrCore.xcframework.tar.gz
-          retention-days: 1
 
   # CHANGELOG.md is generated from changelog.d/ (scripts/changelog.py). A pull
   # request adds fragments without regenerating it, so only its fragments and
@@ -416,18 +412,37 @@ jobs:
             exit 1
           fi
 
-  # ── CD ──────────────────────────────────────────────────────────────────
-
-  # Every push to main that passes uploads an iOS and a tvOS build: the
-  # version stays and the build number (the time) rises, so testers always
-  # have main. On a release push it waits for `Release (macOS)`, whose xcframework it takes.
+  # Every push to main that does not release uploads an iOS build to the
+  # internal testers at once, without waiting for the checks: a broken build
+  # is one tap from the previous one in TestFlight. It builds its own
+  # xcframework, since the `Apple` job's is not ready yet. The version stays
+  # and the build number (the time) rises, so testers always have main. A
+  # newer push cancels it with the rest of its run and uploads in its place.
   # Nothing waits on it; a failed upload is retried alone from ios.yml's
   # manual dispatch.
   testflight:
     name: TestFlight
-    needs: [checks, macos-release]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.macos-release.result != 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    needs: [changes]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.changes.outputs.release != 'true' }}
     uses: ./.github/workflows/ios.yml
+    with:
+      platform: ios
+      public: false
+    secrets: inherit
+
+  # ── CD ──────────────────────────────────────────────────────────────────
+
+  # A release's builds, iOS and tvOS, from `Release (macOS)`'s xcframework,
+  # go to the public group too: only once every check has passed. Nothing
+  # waits on it.
+  testflight-release:
+    name: TestFlight (release)
+    needs: [changes, checks, macos-release]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.changes.outputs.release == 'true' }}
+    uses: ./.github/workflows/ios.yml
+    with:
+      platform: both
+      public: true
     secrets: inherit
 
 

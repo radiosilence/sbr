@@ -114,6 +114,12 @@ impl Manager {
         Status::of(unsafe { self.0.connection().status() })
     }
 
+    /// When the tunnel last came up, in Unix seconds; none while it is not
+    /// up.
+    pub fn connected_since(&self) -> Option<f64> {
+        unsafe { self.0.connection().connectedDate() }.map(|d| d.timeIntervalSince1970())
+    }
+
     pub fn start(&self) -> Result<(), String> {
         unsafe { self.0.connection().startVPNTunnelAndReturnError() }.map_err(|e| e.localizedDescription().to_string())
     }
@@ -206,10 +212,10 @@ pub struct Configuration {
     pub bundle_id: String,
     /// Replaces the whole `providerConfiguration`.
     pub provider: Vec<(&'static str, ProviderValue)>,
-    /// `includeAllNetworks` and `enforceRoutes`: SbrKit's
+    /// `enforceRoutes`, and on macOS `includeAllNetworks`: SbrKit's
     /// `Sbr.applyLeakProtection`.
     pub leak_protection: bool,
-    /// Under leak protection, `excludeLocalNetworks`.
+    /// Under leak protection on iOS and macOS, `excludeLocalNetworks`.
     pub allow_local_network: bool,
     /// On-demand rules: off on these Wi-Fi networks, on everywhere else.
     /// None for no rules.
@@ -325,11 +331,16 @@ impl Manager {
             proto.setProviderBundleIdentifier(Some(&NSString::from_str(&c.bundle_id)));
             proto.setServerAddress(Some(&NSString::from_str("sbr")));
             proto.setProviderConfiguration(Some(&pc));
+            // iOS keeps blocking traffic while an update replaces the
+            // extension and can strand the device until it restarts, so
+            // there strict mode is enforced routes and on demand, with the
+            // local network exempt under "allow local network".
+            #[cfg(target_os = "macos")]
+            proto.setIncludeAllNetworks(c.leak_protection);
+            // Applies under enforceRoutes as well as includeAllNetworks, so
+            // on iOS too.
             #[cfg(not(target_os = "tvos"))]
-            {
-                proto.setIncludeAllNetworks(c.leak_protection);
-                proto.setExcludeLocalNetworks(c.leak_protection && c.allow_local_network);
-            }
+            proto.setExcludeLocalNetworks(c.leak_protection && c.allow_local_network);
             proto.setEnforceRoutes(c.leak_protection);
             self.0.setProtocolConfiguration(Some(&proto));
             self.0.setLocalizedDescription(Some(&NSString::from_str("sbr")));

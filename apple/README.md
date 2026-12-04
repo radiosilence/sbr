@@ -68,10 +68,26 @@ The provider:
    it is kept, including a `status` line every five minutes with the
    connections open, bytes moved, connects that succeeded and failed, and
    packets read from the TUN.
-5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the set of physical
-   interfaces changes. `wake()` calls it too, because UDP NAT mappings are likely gone
-   after sleep. `sleep()` returns immediately: an idle sbr arms no timers, so there is
-   nothing to pause.
+5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the physical
+   interfaces or their IPv4 gateways change, so moving from one Wi-Fi network to another
+   counts though both are `en0` (two networks with the same gateway address still look
+   alike). `sleep()` stops urltest probing and the heartbeat until `wake()`, so the
+   extension arms no timers of its own while the device sleeps; traffic the system lets
+   through meanwhile starts no probing, and an engine a profile refresh starts then
+   starts asleep. On iOS and tvOS, going to sleep also closes every connection that has
+   moved nothing for 30 s, so nothing is kept alive while the device sleeps (no TCP
+   keep-alives, no QUIC pings, and the pooled sessions they held close on their idle
+   timers); one still moving data, such as music or a download, stays. The app whose
+   connection it was reconnects when it next has something to send, which costs one
+   handshake; a quiet session that would have outlived the sleep, such as an idle SSH
+   shell, is closed too. A wake and a sleep apply in the order the system called them. `wake()` re-probes nothing, and time asleep does not count as idle, so
+   the next use resumes probing on its interval: re-measuring every member at each
+   wake, each notification and unlock, kept a phone's radio busy. After a sleep of two
+   minutes or more it drops pooled connections and UDP sessions, whose NAT mappings have
+   likely lapsed, and forgets which members proved themselves when, since the clock
+   that ages those proofs stood still; that sends nothing until the next use. A report
+   that has no gateway yet, as while DHCP answers, keeps the last one, so joining a
+   network does not count as two changes.
 6. Answers `SbrRequest` app messages (`groups`, `select`, `stats`, `connections`,
    `closeConnection`, `reload`, `profile`).
    On the app side, call `NETunnelProviderSession.send(_:)`.
@@ -86,8 +102,10 @@ The provider:
 9. Reports how the previous process ended on the next start: a crash file
    written by sbr's panic and signal handlers, the stop reason when the
    system stopped the tunnel, or, failing both, the last heartbeat (time,
-   memory, CPU share, connections, written every 5 s) with the 40 log lines
-   before it. iOS kills an extension for memory or CPU without a report the
+   memory, CPU share, connections) with the 40 log lines before it. The
+   heartbeat samples every second while traffic moves and saves every 5 s;
+   idle, its samples spread out to one a minute, and while the device sleeps
+   there are none, the state at sleep saved. iOS kills an extension for memory or CPU without a report the
    extension can see, so this is the only trace of it.
 
 ### Remote profile refresh
@@ -117,24 +135,33 @@ never logged.
 
 `Sbr.applyLeakProtection(to:enabled:allowLocalNetwork:)` is the Network Extension form
 of `strict_route`. It is a property of the saved VPN configuration rather than of the
-tunnel settings, so the app applies it when it saves the configuration. The sbr app
-turns it on when the profile's `tun` inbound sets `strict_route`
-(`Sbr.strictRoute(config:)`) unless the user has set "block traffic outside the tunnel"
-either way. It stays off otherwise because it breaks local traffic.
+tunnel settings, so the app applies it when it saves the configuration. On iOS the sbr
+app has it on, with "allow local network", unless the user has turned "block traffic
+outside the tunnel" off. On macOS it turns it on when the profile's `tun` inbound sets
+`strict_route` (`Sbr.strictRoute(config:)`) unless the user has set it either way, and
+it stays off otherwise because it breaks local traffic.
 
 | property | strict | why |
 |---|---|---|
 | `includeAllNetworks` | on | Everything enters the tunnel, connections opened before it came up included, and nothing leaves while the tunnel is down. |
-| `excludeLocalNetworks` | off; on with "allow local network" | It exempts whatever the current network calls local. TunnelCrack's LocalNet attack declares public ranges local to take them out of the tunnel. |
+| `excludeLocalNetworks` | on with "allow local network", which the sbr app turns on by default on iOS; off without it | It exempts whatever the current network calls local. TunnelCrack's LocalNet attack declares public ranges local to take them out of the tunnel. |
 | `enforceRoutes` | on | The tunnel's routes win over more specific ones the network pushes (DHCP option 121, TunnelVision; LocalNet). |
 
-The tvOS SDK has only `enforceRoutes`, so on tvOS strict mode is that alone. Apple
+On iOS and tvOS strict mode is `enforceRoutes` and an on-demand rule that restarts a
+tunnel the system stopped, without `includeAllNetworks`. tvOS has no such property. On
+iOS, an app update stops the extension while `includeAllNetworks` keeps blocking traffic,
+and the device was left with no network until it restarted: the update could not finish
+and deleting the app did not release it (Mullvad reports the same). The cost is that
+traffic can leave outside the tunnel for the moment between the system stopping the
+tunnel and on demand restarting it. Apple
 still exempts DHCP, captive-portal probes, carrier cellular services and, by default,
 APNs (`excludeAPNs`, `excludeCellularServices`, left at their defaults), and Proton and
 IVPN report Apple-service traffic leaving regardless.
 
 Strict mode stops AirDrop, CarPlay, AirPlay and LAN servers on iOS and macOS. "Allow
-local network" restores them at the cost of the LocalNet protection. A narrower
+local network" restores them at the cost of the LocalNet protection, and the sbr app
+has it on by default on iOS; turn it off on a network you do not trust. It sets
+`excludeLocalNetworks`, which applies under `enforceRoutes` as well, so on iOS too. A narrower
 alternative is `route_exclude_address` with the LAN's own prefix in the profile, which
 exempts only that range; whether excluded routes are honoured under
 `includeAllNetworks` is unverified (see the matrix below).
@@ -176,7 +203,7 @@ configuration there, or restart the device; then reconnect from the updated app.
 | App update | TestFlight update with strict on | Record whether connectivity returns; check the recovery steps above |
 | DHCP option 121 | Test AP pushing a classless route for a public /24 via the AP | Strict: that range still goes through the tunnel; off: record |
 | LocalNet | Test AP whose LAN subnet is a public range | Strict: the range stays in the tunnel; "allow local network" on: record the leak |
-| LAN access | Apple TV streaming from a LAN server; iPhone AirPlay | Strict breaks it; "allow local network" (iOS/macOS) or `route_exclude_address` with the LAN prefix restores it; tvOS: only `route_exclude_address` |
+| LAN access | Apple TV streaming from a LAN server; iPhone AirPlay, video and music, and a printer, under iOS strict mode (`enforceRoutes` without `includeAllNetworks`) | Strict breaks it; "allow local network" (iOS/macOS) or `route_exclude_address` with the LAN prefix restores it; tvOS: only `route_exclude_address` |
 | No `dns` section | Capture port 53 on the router | Confirm the extension's lookups reach the router's resolver in cleartext, and that `sbr check` warns |
 | ServerIP | LAN resolver answers the server's name with another address | With `domain_resolver` over DoH by IP, the tunnel still reaches the real server |
 
@@ -408,9 +435,11 @@ Submitting is never started by a merge.
 `cargo fmt`, clippy and the tests on Linux, and the `Apple` job, which runs
 everything that needs a Mac on one runner: clippy and the tests (with
 sing-box, Xray and hysteria from Homebrew so the interop tests run), then the
-xcframework (no Catalyst) and the app unsigned for iOS, tvOS and macOS. A push to `main` that passes then calls `ios.yml`,
-which archives the app for iOS and tvOS against that xcframework and uploads both to TestFlight; `ios.yml` can also be run
-by hand to retry an upload. A pull request's newer push cancels its older run, and so does a newer push to `main` unless the older one may release. Pull requests
+xcframework (no Catalyst) and the app unsigned for iOS, tvOS and macOS. Every push to `main` also calls `ios.yml` at
+once, alongside the checks rather than after them, which builds its own xcframework, archives the iOS app and uploads it
+to TestFlight for the internal testers: a broken build is a tap away from the previous one. A release's iOS and tvOS
+builds wait for every check to pass and go to the public group and beta review. `ios.yml` can also be run by hand to
+retry an upload. A pull request's newer push cancels its older run, and so does a newer push to `main` unless the older one may release. Pull requests
 never upload.
 
 A push that changes the workspace version (a merged release pull request),
