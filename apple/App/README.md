@@ -114,13 +114,22 @@ app and its helpers, the signing identifier for a signed tool (versioned names
 like Claude Code's change with each release), and otherwise the path with its
 version directories wildcarded. A tool is listed under the app it runs in, such
 as a terminal, or with no app above it under the outermost tool, such as a tmux
-server, and follows that one's rule until it has its own.
+server, and follows that one's rule until it has its own. A copy of an app's
+executable run from outside its bundle, such as a command-line launcher, is
+the same program: once the bundled copy has been seen with the same team and
+signing identifier, the bare copy counts as the app, and what was kept under
+it moves there.
 
 With **Trip Mode** off every app is allowed and only counted. With it on, only
 allowed apps reach the network: the rest have new connections refused and open
 ones dropped. Name resolution, the network configuration daemons and sbr itself
 are always allowed, so trip mode cannot cut the Mac off from the network or the
-tunnel off from its servers.
+tunnel off from its servers. A short list of macOS services that use little
+data and that the Mac is the worse without (push notifications, iMessage and
+FaceTime, calendar and contact sync, Apple Account sign-in, location, the
+captive portal check, and the local AirDrop, Handoff and iPhone pairing
+services) is allowed until given a rule, which can block it. Software updates,
+iCloud and downloaded assets are not on it: they are where the data goes.
 
 Totals come from the filter's statistics reports, per app and day, kept in the
 extension's container (`filter/firewall.json`, which the tunnel's own erase on
