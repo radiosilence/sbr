@@ -1,4 +1,4 @@
-//! What the firewall keeps on disk: trip mode, the rules, what each app is
+//! What the firewall keeps on disk: whether the app firewall is on, the rules, what each app is
 //! called, and daily totals. One JSON file in the extension's private
 //! directory, replaced whole.
 

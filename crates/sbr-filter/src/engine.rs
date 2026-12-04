@@ -3,12 +3,12 @@
 //! extension feeds it what NetworkExtension reports, with the time, and
 //! carries out the drops it asks for.
 //!
-//! **Decisions.** With trip mode off everything is allowed and only
+//! **Decisions.** With the app firewall off everything is allowed and only
 //! measured. With it on, a flow is allowed when its process's app is, and an
 //! app with no rule of its own follows the nearest app it runs under that
 //! has one: allowing a terminal allows what runs in it, until one of those
-//! gets a rule of its own. An app nothing decides is blocked, as in
-//! TripMode. Essential apps are never blocked.
+//! gets a rule of its own. An app nothing decides is blocked. Essential
+//! apps are never blocked.
 //!
 //! **Totals.** Statistics reports carry each flow's bytes so far; the
 //! difference since the last report is added to the flow's app, to the
@@ -763,14 +763,17 @@ mod tests {
     fn trip_mode_blocks_what_is_not_allowed() {
         let mut e = Engine::new(Saved::default(), now(0));
         let curl = id("apple/com.apple.curl", AppKind::System);
-        assert!(e.open(flow(1, &[&curl]), now(0)), "trip mode off allows everything");
+        assert!(
+            e.open(flow(1, &[&curl]), now(0)),
+            "the app firewall off allows everything"
+        );
         e.set_trip(true, now(1));
         assert!(!e.open(flow(2, &[&curl]), now(1)), "nothing allows curl");
         e.set_allowed(&curl.key, Some(true), now(2));
         assert!(e.open(flow(3, &[&curl]), now(2)));
         let snap = e.snapshot(now(3));
         let entry = snap.apps.iter().find(|a| a.key == curl.key).unwrap();
-        // Flow 1, dropped as trip mode came on, and flow 2.
+        // Flow 1, dropped as the app firewall came on, and flow 2.
         assert_eq!(entry.blocked, 2);
         assert_eq!(entry.open, 2);
         assert!(entry.allowed);

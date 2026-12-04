@@ -194,7 +194,7 @@ impl Filter {
 
     pub fn start(self: &Arc<Self>) {
         logs::filter().notice(&format!(
-            "filter starting in pid {} (sbr {}), trip mode {}",
+            "filter starting in pid {} (sbr {}), app firewall {}",
             self.own.pid,
             sbr_apple::api::version(),
             if lock(&self.engine).trip() { "on" } else { "off" }

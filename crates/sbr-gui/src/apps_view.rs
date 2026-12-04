@@ -1,7 +1,7 @@
-//! The apps page (macOS): the app filter's switch and trip mode, what
+//! The apps page (macOS): the app filter's switch and the app firewall, what
 //! crossed the network this session, today and this month, and every app
 //! the filter has seen, each tool and helper under the app it runs in. A
-//! row's box says whether the app may use the network while trip mode is
+//! row's box says whether the app may use the network while the app firewall is
 //! on; an app with no rule of its own follows the app above it. At the foot,
 //! what the filter has been able to see, which tells a filter that sees
 //! nothing from a quiet Mac.
@@ -254,10 +254,10 @@ impl Render for AppsPage {
         switches = switches.child(text(
             label(if on {
                 "counts what each app sends and receives, through the tunnel or not. on its own it \
-                 blocks nothing: trip mode does that."
+                 blocks nothing: the app firewall does that."
             } else {
                 "sees which app makes each connection, through the tunnel or not, and counts what \
-                 each one uses. with trip mode on, only the apps ticked here reach the network. macos may \
+                 each one uses. with the app firewall on, only the apps ticked here reach the network. macos may \
                  ask to allow it."
             }),
             TypeRole::Meta,
@@ -268,14 +268,14 @@ impl Render for AppsPage {
             let firewall = self.firewall.clone();
             switches = switches
                 .child(
-                    Toggle::new("trip-mode", "trip mode", s.trip)
+                    Toggle::new("app-firewall", "app firewall", s.trip)
                         .on_change(move |on, _, cx| firewall.update(cx, |f, cx| f.set_trip(*on, cx))),
                 )
                 .child(text(
                     label(if s.trip {
-                        "only ticked apps reach the network. the rest are refused until trip mode is off."
+                        "only ticked apps reach the network. the rest are refused until the app firewall is off."
                     } else {
-                        "every app reaches the network. tick the apps to allow before turning trip mode on."
+                        "every app reaches the network. tick the apps to allow before turning the app firewall on."
                     }),
                     TypeRole::Meta,
                     Tone::Muted,

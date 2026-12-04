@@ -46,7 +46,7 @@ pub struct Identity {
     /// several apps may ship the same one.
     pub signed: Option<String>,
     /// A macOS service that uses little data and that the Mac is the worse
-    /// without: allowed in trip mode until it is given a rule.
+    /// without: allowed with the app firewall on until it is given a rule.
     pub quiet: bool,
 }
 
@@ -55,7 +55,7 @@ pub const TUNNEL: &str = "sbr/tunnel";
 
 /// What keeps a Mac on the network: name resolution, DHCP and the network
 /// configuration, the clock, certificate checks and NetworkExtension
-/// itself. Trip mode never blocks them, whatever their rule.
+/// itself. The app firewall never blocks them, whatever their rule.
 const ESSENTIAL: &[&str] = &[
     "com.apple.mDNSResponder",
     "com.apple.mDNSResponderHelper",
@@ -65,7 +65,7 @@ const ESSENTIAL: &[&str] = &[
     "com.apple.nesessionmanager",
 ];
 
-/// macOS services that use little data and that trip mode allows unless
+/// macOS services that use little data and that the app firewall allows unless
 /// told otherwise: push notifications, iMessage and FaceTime, calendar and
 /// contact sync, Apple Account sign-in, location, the captive portal check
 /// for hotel and café Wi-Fi, and AirDrop, Handoff and iPhone pairing, which

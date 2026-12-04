@@ -1,6 +1,6 @@
 //! sbr on macOS lives in the menu bar: the arch, lit while the tunnel is up,
 //! and a menu to connect and disconnect, switch profiles, pick each group's
-//! route, switch the app filter and trip mode and allow the busiest apps,
+//! route, switch the app filter and the app firewall and allow the busiest apps,
 //! open the window, launch at login and quit. While the menu is open the
 //! tunnel and the app filter are polled, so the rates and latencies in it
 //! are live; the menu is rebuilt only when what it shows changes. Its
@@ -52,7 +52,7 @@ struct Filter {
     enabled: Option<bool>,
     /// A change is being saved.
     busy: bool,
-    /// Trip mode, once the filter has answered.
+    /// The app firewall, once the filter has answered.
     trip: Option<bool>,
     /// What crossed the network today and this month.
     metered: Option<String>,
@@ -344,8 +344,8 @@ fn group_entry(g: &Group, all: &[Group], testing: bool, models: &Models) -> Entr
         })
 }
 
-/// The app filter's switch, trip mode, and the busiest apps, each ticked
-/// while it may use the network in trip mode; choosing one changes that.
+/// The app filter's switch, the app firewall, and the busiest apps, each ticked
+/// while it may use the network with the app firewall on; choosing one changes that.
 fn filter_entries(filter: &Filter, models: &Models, entries: &mut Vec<Entry>) {
     let firewall = models.firewall.clone();
     let on = filter.enabled == Some(true);
@@ -361,7 +361,7 @@ fn filter_entries(filter: &Filter, models: &Models, entries: &mut Vec<Entry>) {
     let Some(trip) = filter.trip else { return };
     let firewall = models.firewall.clone();
     entries.push(
-        Entry::action("Trip Mode", move |cx| {
+        Entry::action("App Firewall", move |cx| {
             firewall.update(cx, |f, cx| f.set_trip(!trip, cx));
         })
         .subtitle(if trip {
