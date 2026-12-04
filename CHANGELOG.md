@@ -4,11 +4,11 @@
 
 ### Added
 
-- **App filter and trip mode (macOS).** The Developer ID app's system extension also hosts a content filter that counts what each app sends and receives, with or without the VPN, and with trip mode on lets only the apps ticked in the new apps tab or the menu bar reach the network. Tools follow the app they run in, so allowing a terminal allows what runs in it. Totals are kept per day for the last 62 days with traffic, counting traffic through the tunnel once, for a Mac on a metered connection; **erase everything** deletes them with the filter's rules.
+- **App filter and app firewall (macOS).** The Developer ID app's system extension also hosts a content filter that counts what each app sends and receives, with or without the VPN, and with the app firewall on lets only the apps ticked in the new apps tab or the menu bar reach the network. Tools follow the app they run in, so allowing a terminal allows what runs in it. Totals are kept per day for the last 62 days with traffic, counting traffic through the tunnel once, for a Mac on a metered connection; **erase everything** deletes them with the filter's rules.
 
 ### Fixed
 
-- **App filter (macOS).** A program that runs both from its app bundle and as a bare copy elsewhere, such as a command-line launcher, is listed and ruled once, as the app. In trip mode, macOS services that use little data (push notifications, iMessage and FaceTime, calendar and contact sync, Apple Account sign-in, location, the captive portal check, AirDrop, Handoff and iPhone pairing) are allowed until given a rule. The window no longer stutters about once a second: each menu bar refresh read the launch-at-login status from launchd on the main thread.
+- **App filter (macOS).** A program that runs both from its app bundle and as a bare copy elsewhere, such as a command-line launcher, is listed and ruled once, as the app. With the app firewall on, macOS services that use little data (push notifications, iMessage and FaceTime, calendar and contact sync, Apple Account sign-in, location, the captive portal check, AirDrop, Handoff and iPhone pairing) are allowed until given a rule. The window no longer stutters about once a second: each menu bar refresh read the launch-at-login status from launchd on the main thread.
 
 ## 0.6.2
 

@@ -288,6 +288,8 @@ brew install --cask radiosilence/tap/sbr
 
 or download `sbr-<version>.dmg` from the [latest release](https://github.com/radiosilence/sbr/releases/latest) and drag sbr to Applications. Either way, approve the network extension under System Settings › General › Login Items & Extensions on first connect. macOS 26 or later. The cask moves to a release once its disk image is notarised, which can lag the release by Apple's queue.
 
+The Mac app also has an app filter, separate from the tunnel: it counts each app's traffic by the day and month, and its app firewall lets only the apps you tick reach the network, for a Mac on a metered connection such as a phone's hotspot. Tools follow the app they run in, so allowing a terminal allows what runs in it. See apple/App/README.md, "App filter".
+
 ## CI
 
 Every push and pull request to `main` runs `cargo fmt`, clippy and the tests on Linux and macOS, with the interop tests running against sing-box, Xray and hysteria on macOS, and builds the xcframework and the Apple app. Each push to `main` uploads an iOS build to TestFlight's internal testers at once, without waiting for the checks; a release's iOS and tvOS builds go to the public group only once every check has passed. See [`apple/README.md`](apple/README.md#ci).

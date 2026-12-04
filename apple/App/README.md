@@ -91,13 +91,13 @@ While the system extension waits for approval, connecting reports it and the
 menu links to the settings pane, rather than waiting.
 
 In the Developer ID build the menu also switches the [app filter](#app-filter)
-and trip mode, and lists the apps that used the network most today, each ticked
+and the app firewall, and lists the apps that used the network most today, each ticked
 while it is allowed; choosing one allows or blocks it. The list keeps the order
 it had when the menu opened, so a line does not change app under the pointer.
 
 ## App filter
 
-A per-app firewall and meter in the manner of TripMode, for a Mac on a metered
+A per-app firewall and meter for a Mac on a metered
 connection. The Developer ID build's system extension hosts it beside the
 tunnel, as a content filter (`SbrFilterProvider`,
 `com.apple.networkextension.filter-data`) with its own NetworkExtension
@@ -120,10 +120,10 @@ the same program: once the bundled copy has been seen with the same team and
 signing identifier, the bare copy counts as the app, and what was kept under
 it moves there.
 
-With **Trip Mode** off every app is allowed and only counted. With it on, only
+With the **App Firewall** off every app is allowed and only counted. With it on, only
 allowed apps reach the network: the rest have new connections refused and open
 ones dropped. Name resolution, the network configuration daemons and sbr itself
-are always allowed, so trip mode cannot cut the Mac off from the network or the
+are always allowed, so the app firewall cannot cut the Mac off from the network or the
 tunnel off from its servers. A short list of macOS services that use little
 data and that the Mac is the worse without (push notifications, iMessage and
 FaceTime, calendar and contact sync, Apple Account sign-in, location, the
@@ -146,7 +146,7 @@ everything" does both: the filter forgets its rules and totals and deletes its
 record, then its configuration is removed, which deletes anything it saved in
 between. A filter that is off when erasing is started for that alone, with an
 `erase` key in its configuration's vendor configuration that has it delete its
-record before loading it, so trip mode has nothing to block while it runs. The
+record before loading it, so the app firewall has nothing to block while it runs. The
 key holds the time of the request and is ignored two minutes later, so a
 configuration an interrupted erase left behind does not erase again at the next
 start.

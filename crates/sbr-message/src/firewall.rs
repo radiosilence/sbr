@@ -13,18 +13,18 @@ pub enum FirewallRequest {
     Snapshot {},
     /// One app's open flows, its child processes' included.
     Flows { app: String },
-    /// An app's own rule: allowed (true) or not (false) while trip mode is
+    /// An app's own rule: allowed (true) or not (false) while the app firewall is
     /// on. None removes it, so the app follows the one it runs under.
     SetAllowed {
         app: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed: Option<bool>,
     },
-    /// Trip mode: block every app that is not allowed.
+    /// The app firewall: block every app that is not allowed.
     SetTrip { on: bool },
     /// Zero the session totals.
     ResetSession {},
-    /// Forget every rule and total and turn trip mode off. The filter
+    /// Forget every rule and total and turn the app firewall off. The filter
     /// deletes what it keeps on disk and saves nothing more until it next
     /// starts: part of erasing everything.
     Erase {},
@@ -32,7 +32,7 @@ pub enum FirewallRequest {
 
 /// The key in the filter configuration's vendor configuration with which
 /// the app starts a filter that is off, only to have it erase what it
-/// keeps: it starts with nothing kept, so trip mode blocks nothing. Its
+/// keeps: it starts with nothing kept, so the app firewall blocks nothing. Its
 /// value is when the erase was asked for, in Unix milliseconds, and a
 /// filter starting long after that ignores it, so a configuration an
 /// interrupted erase left behind does not erase again at a later start.
@@ -125,7 +125,7 @@ pub struct AppEntry {
     /// Its own rule; none follows `parent`'s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<bool>,
-    /// Whether trip mode lets it through.
+    /// Whether the app firewall lets it through.
     pub allowed: bool,
     /// The app whose rule decided `allowed`, when not its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]

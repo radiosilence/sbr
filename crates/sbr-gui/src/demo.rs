@@ -135,7 +135,7 @@ pub const CONFIG: &str = r#"{"outbounds":[
   "route":{"final":"exit-select"}}"#;
 
 /// The app filter's demo: the real engine, fed made-up flows from made-up
-/// apps, so rules, trip mode, blocking and the totals behave as on a Mac.
+/// apps, so rules, the app firewall, blocking and the totals behave as on a Mac.
 #[cfg(target_os = "macos")]
 pub fn firewall(request: &sbr_filter::proto::FirewallRequest) -> sbr_filter::proto::FirewallSnapshot {
     use std::sync::Mutex;

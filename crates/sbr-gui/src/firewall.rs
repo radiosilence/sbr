@@ -151,7 +151,7 @@ impl Firewall {
     /// Part of erasing everything: the filter forgets its rules and totals
     /// and deletes what it keeps, then its configuration is removed. A
     /// filter that is off is started for that alone, told to erase as it
-    /// starts, so trip mode has nothing to block while it runs.
+    /// starts, so the app firewall has nothing to block while it runs.
     pub fn erase(&mut self, cx: &mut Context<Self>) {
         self.snapshot = None;
         self.menu_order = None;
