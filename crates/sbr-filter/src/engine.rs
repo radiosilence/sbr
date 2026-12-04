@@ -59,6 +59,10 @@ pub struct NewFlow {
     pub inbound: bool,
     /// Into sbr's tunnel, as far as is known yet.
     pub tunneled: bool,
+    /// Never refused or dropped, whatever the rules: the filter could not
+    /// look up the process that opened it, and fails open. A property of
+    /// the flow, not of its app, so it is neither kept nor shown.
+    pub exempt: bool,
 }
 
 /// Seconds of per-second history kept for each app.
@@ -97,6 +101,7 @@ struct FlowState {
     protocol: String,
     inbound: bool,
     tunneled: bool,
+    exempt: bool,
     usage: Usage,
     start: i64,
     /// The last report's time and counts, and the rate since the one before.
@@ -169,7 +174,7 @@ impl Engine {
             meta.parent = parent;
             self.dirty = true;
         }
-        let allowed = me.essential || !self.trip || self.decide(&me.key, &chain).0;
+        let allowed = flow.exempt || me.essential || !self.trip || self.decide(&me.key, &chain).0;
         let app = self.apps.entry(me.key.clone()).or_default();
         app.chain = chain.clone();
         app.last_seen = now.unix_ms;
@@ -189,6 +194,7 @@ impl Engine {
                 protocol: flow.protocol,
                 inbound: flow.inbound,
                 tunneled: flow.tunneled,
+                exempt: flow.exempt,
                 usage: Usage::default(),
                 start: now.unix_ms,
                 last: None,
@@ -322,15 +328,19 @@ impl Engine {
     /// The rule that decides `key`, which runs under `chain`: whether it is
     /// allowed, and the app whose rule that is when not its own.
     fn decide(&self, key: &str, chain: &[String]) -> (bool, Option<String>) {
-        if let Some(&allowed) = self.rules.get(key) {
-            return (allowed, None);
+        match self.rules.get(key) {
+            Some(&allowed) => (allowed, None),
+            None => self.inherit(chain),
         }
-        for a in chain {
-            if let Some(&allowed) = self.rules.get(a) {
-                return (allowed, Some(a.clone()));
-            }
-        }
-        (false, None)
+    }
+
+    /// The rule an app running under `chain` follows without one of its
+    /// own: the nearest app's that has one. With none, it is not allowed.
+    fn inherit(&self, chain: &[String]) -> (bool, Option<String>) {
+        chain
+            .iter()
+            .find_map(|a| Some((*self.rules.get(a)?, Some(a.clone()))))
+            .unwrap_or((false, None))
     }
 
     fn remember(&mut self, id: &Identity) {
@@ -374,7 +384,7 @@ impl Engine {
         let blocked: Vec<FlowId> = self
             .flows
             .iter()
-            .filter(|(_, f)| f.drop_requested.is_none())
+            .filter(|(_, f)| f.drop_requested.is_none() && !f.exempt)
             .filter(|(_, f)| !self.known.get(&f.app).is_some_and(|m| m.essential))
             .filter(|(_, f)| !self.decide(&f.app, &f.chain).0)
             .map(|(id, _)| *id)
@@ -502,6 +512,7 @@ impl Engine {
                 rule: self.rules.get(key).copied(),
                 allowed: essential || allowed,
                 decided_by,
+                inherited: self.inherit(&chain).0,
                 essential,
                 rate,
                 history,
@@ -638,6 +649,7 @@ mod tests {
             protocol: "tcp".into(),
             inbound: false,
             tunneled: false,
+            exempt: false,
         }
     }
 
@@ -732,6 +744,53 @@ mod tests {
         e.set_allowed(&dns.key, Some(false), now(0));
         assert!(e.open(flow(1, &[&dns]), now(0)));
         assert!(e.set_trip(true, now(1)).is_empty());
+    }
+
+    #[test]
+    fn a_flow_the_filter_cannot_place_is_let_through_without_exempting_its_app() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.handle(FirewallRequest::SetTrip { on: true }, now(0));
+        let mut unplaced = flow(1, &[&app]);
+        unplaced.exempt = true;
+        assert!(e.open(unplaced, now(1)));
+        assert!(!e.open(flow(2, &[&app]), now(1)));
+        e.handle(
+            FirewallRequest::SetAllowed {
+                app: app.key.clone(),
+                allowed: Some(false),
+            },
+            now(2),
+        );
+        assert!(!e.dropping(1));
+        let snap = e.snapshot(now(3));
+        assert!(!snap.apps[0].essential);
+        assert!(!snap.apps[0].allowed);
+    }
+
+    #[test]
+    fn what_an_app_inherits_comes_from_its_whole_chain() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let claude = id("T/claude", AppKind::Tool);
+        let zsh = id("apple/zsh", AppKind::Tool);
+        let terminal = id("apple/Terminal.app", AppKind::App);
+        e.open(flow(1, &[&claude, &zsh, &terminal]), now(0));
+        for (app, allowed) in [(&terminal, true), (&zsh, false), (&claude, true)] {
+            e.handle(
+                FirewallRequest::SetAllowed {
+                    app: app.key.clone(),
+                    allowed: Some(allowed),
+                },
+                now(1),
+            );
+        }
+        let snap = e.snapshot(now(2));
+        let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
+        // Listed under the terminal, which was the nearest app when it
+        // last connected, but zsh's rule is the one it would follow.
+        assert_eq!(c.parent.as_deref(), Some(terminal.key.as_str()));
+        assert!(c.allowed);
+        assert!(!c.inherited);
     }
 
     #[test]

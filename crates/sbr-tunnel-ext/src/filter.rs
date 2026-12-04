@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::Message as _;
 use objc2::rc::{Retained, Weak};
-use objc2_foundation::{NSBundle, NSData, NSDictionary, NSString};
+use objc2_foundation::{NSBundle, NSData, NSDictionary, NSNumber, NSString};
 use objc2_network_extension::{
     NEFilterDataProvider, NEFilterDataVerdict, NEFilterFlow, NEFilterNewFlowVerdict, NEFilterReport,
     NEFilterReportEvent, NEFilterReportFrequency, NEFilterSocketFlow, NEProviderStopReason, NETrafficDirection,
@@ -98,6 +98,8 @@ unsafe impl Sync for FilterProvider {}
 struct Chain {
     apps: Vec<Identity>,
     process: String,
+    /// Its executable could not be looked up: its flows fail open.
+    exempt: bool,
 }
 
 #[derive(Default)]
@@ -117,22 +119,33 @@ pub struct Filter {
     own: Own,
     started: Instant,
     path: Option<PathBuf>,
-    /// Held across a save. True once told to erase, after which nothing is
-    /// saved again.
-    erased: Mutex<bool>,
+    /// Held across a save and across an erase, so a save under way cannot
+    /// write the file again after an erase deletes it.
+    saving: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the app started this filter only to have it erase what it keeps
-/// (`ERASE_ON_START` in its configuration).
+/// Whether the app started this filter only to have it erase what it keeps:
+/// `ERASE_ON_START` in its configuration, asked for no longer ago than
+/// this. An older one was left behind by an erase cut short.
 fn erase_on_start(provider: &NEFilterDataProvider) -> bool {
+    const RECENT_MS: i64 = 120_000;
     // SAFETY: the provider's own configuration, read while it starts.
     let config = unsafe { provider.filterConfiguration() };
-    unsafe { config.vendorConfiguration() }
-        .is_some_and(|v| v.objectForKey(&NSString::from_str(ERASE_ON_START)).is_some())
+    let Some(asked) = unsafe { config.vendorConfiguration() }
+        .and_then(|v| v.objectForKey(&NSString::from_str(ERASE_ON_START)))
+        .and_then(|v| v.downcast::<NSNumber>().ok())
+        .map(|n| n.as_i64())
+    else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    (now - asked).abs() <= RECENT_MS
 }
 
 /// Deletes the saved state, and the copy a save may have left half written.
@@ -149,7 +162,7 @@ fn forget(path: Option<&Path>) {
 
 impl Filter {
     pub fn new(provider: &NEFilterDataProvider) -> Self {
-        let path = store::private_file("firewall.json");
+        let path = store::private_file(store::FILTER_DIR).map(|d| d.join("firewall.json"));
         let started = Instant::now();
         let erasing = erase_on_start(provider);
         if erasing {
@@ -171,7 +184,7 @@ impl Filter {
             },
             started,
             path,
-            erased: Mutex::new(erasing),
+            saving: Mutex::new(()),
         }
     }
 
@@ -227,10 +240,7 @@ impl Filter {
     /// Writes what changed since the last save.
     fn save(&self) {
         let Some(path) = &self.path else { return };
-        let erased = lock(&self.erased);
-        if *erased {
-            return;
-        }
+        let _saving = lock(&self.saving);
         let Some(state) = lock(&self.engine).save() else { return };
         if let Err(e) = saved::write(path, &state) {
             logs::filter().notice(&format!("cannot save the firewall's state: {e}"));
@@ -268,6 +278,7 @@ impl Filter {
             },
             inbound: unsafe { flow.direction() } == NETrafficDirection::Inbound,
             tunneled: local.as_ref().and_then(|(h, _)| h.parse().ok()).is_some_and(tunneled),
+            exempt: chain.exempt,
         };
         logs::filter().debug(&format!(
             "new {:032x} {} {} -> {}",
@@ -357,12 +368,10 @@ impl Filter {
         }
     }
 
-    /// Forgets every rule and total, deletes what is kept on disk and saves
-    /// nothing more. Under the save lock, so a save under way cannot write
-    /// the file again after it is deleted.
+    /// Forgets every rule and total and deletes what is kept on disk. What
+    /// it sees afterwards is saved as usual.
     fn erase(&self) -> FirewallResponse {
-        let mut erased = lock(&self.erased);
-        *erased = true;
+        let _saving = lock(&self.saving);
         let (response, _) = lock(&self.engine).handle(FirewallRequest::Erase {}, self.now());
         forget(self.path.as_deref());
         response
@@ -424,20 +433,24 @@ impl Filter {
         // Looked up without the lock: these are system calls.
         let p = process::by_token(token);
         self.note_errors(&p.errors);
-        let mut me = identify(&p.facts(), &self.own);
-        // A process the filter cannot place is never refused: it fails open.
-        me.essential |= p.path.is_none();
-        let mut apps = vec![me];
+        let mut apps = vec![identify(&p.facts(), &self.own)];
         apps.extend(self.ancestors(p.ppid));
         let name = p
             .path
             .as_deref()
             .and_then(|path| path.rsplit('/').next())
             .unwrap_or(&p.name);
+        // A process the filter cannot place is never refused: it fails open,
+        // and is looked up again at its next flow rather than cached.
+        let exempt = p.path.is_none();
         let chain = Arc::new(Chain {
             apps,
             process: format!("{name} ({})", p.pid),
+            exempt,
         });
+        if exempt {
+            return chain;
+        }
         let mut processes = lock(&self.processes);
         if processes.chains.len() >= CACHED {
             *processes = Processes::default();

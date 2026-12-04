@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
 use futures::future::{Either, select};
@@ -297,8 +297,8 @@ impl Firewall {
         .detach();
     }
 
-    /// Ticks or unticks an app. One that runs under another app goes back
-    /// to following it when ticked to what that app is.
+    /// Ticks or unticks an app. One that would get the same without a rule
+    /// of its own goes back to following the apps it runs under.
     pub fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(snapshot) = &self.snapshot else { return };
         let Some(app) = snapshot.apps.iter().find(|a| a.key == key) else {
@@ -308,14 +308,7 @@ impl Firewall {
             return;
         }
         let allowed = !app.allowed;
-        let parent = app
-            .parent
-            .as_ref()
-            .and_then(|p| snapshot.apps.iter().find(|a| &a.key == p));
-        let rule = match parent {
-            Some(p) if p.allowed == allowed => None,
-            _ => Some(allowed),
-        };
+        let rule = (allowed != app.inherited).then_some(allowed);
         self.change(
             FirewallRequest::SetAllowed {
                 app: key.to_owned(),
@@ -372,9 +365,12 @@ async fn erase(this: &WeakEntity<Firewall>, cx: &mut AsyncApp) -> Result<(), Str
         return Ok(());
     };
     if !unsafe { manager.isEnabled() } {
-        let yes = NSNumber::new_bool(true);
-        let yes: &AnyObject = &yes;
-        let marker = NSDictionary::from_slices(&[&*NSString::from_str(ERASE_ON_START)], &[yes]);
+        let asked = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let asked = NSNumber::new_i64(asked);
+        let asked: &AnyObject = &asked;
+        let marker = NSDictionary::from_slices(&[&*NSString::from_str(ERASE_ON_START)], &[asked]);
         unsafe {
             config.setVendorConfiguration(Some(&marker));
             manager.setProviderConfiguration(Some(&config));

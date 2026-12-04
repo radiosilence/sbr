@@ -16,10 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: mac-test-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
     name: Mac test build
@@ -28,6 +24,11 @@ jobs:
       github.event_name == 'workflow_dispatch'
       || (github.event.action == 'labeled' && github.event.label.name == 'mac-test-build')
       || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'mac-test-build'))
+    # On the job rather than the workflow: a run whose job is skipped, as
+    # one for another label is, then never cancels a build under way.
+    concurrency:
+      group: mac-test-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: macos-latest
     timeout-minutes: 120
     steps:

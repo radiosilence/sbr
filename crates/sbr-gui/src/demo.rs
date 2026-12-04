@@ -356,6 +356,7 @@ mod filter {
                     protocol: if tunnel { "udp" } else { "tcp" }.into(),
                     inbound: false,
                     tunneled: a.tunneled,
+                    exempt: false,
                 };
                 if self.engine.open(flow, now) {
                     self.flows.push(Flow {

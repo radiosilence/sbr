@@ -340,8 +340,9 @@ apple/build-xcframework.sh          # on macOS with Xcode
 - iOS (arm64), iOS Simulator (arm64), macOS (arm64 + x86_64),
   Mac Catalyst (arm64 + x86_64), tvOS (arm64), tvOS Simulator (arm64), all on
   stable Rust. The simulators are arm64 only, since an Intel simulator needs an
-  Intel Mac. `SBR_SKIP_TVOS=1` skips tvOS and `SBR_SKIP_CATALYST=1` skips
-  Catalyst.
+  Intel Mac. `SBR_SKIP_TVOS=1` skips tvOS, `SBR_SKIP_CATALYST=1` skips
+  Catalyst, and `SBR_ONLY_MACOS=1` builds the macOS slices alone, which are
+  all the Developer ID Mac app links.
 - Every target builds in one cargo invocation, so the single-threaded final
   LTO passes overlap instead of queueing.
 - Release builds use fat LTO with one codegen unit, and the script prints each
@@ -458,6 +459,19 @@ the app inside it (sysextd refuses the system extension of an app carrying no
 ticket once Gatekeeper has passed it, so a ticket on the image alone is not
 enough) and notarises and staples a remade image around it; the job replaces
 the release's copy with that one, and writes `Casks/sbr.rb` in radiosilence/homebrew-tap. See the root README's "Releases".
+
+`.github/workflows/mac-test.yml`, the **Mac test build**, makes a signed and
+notarised `sbr.app` from a pull request without releasing anything. A system
+extension loads only from a notarised Developer ID app, so this is how a change
+to the Mac app or its extension is tried on a Mac that has no Xcode. It runs
+when a pull request gets the `mac-test-build` label, on each later push to it,
+and by hand. It builds the macOS slices alone (`SBR_ONLY_MACOS=1`), then
+`apple/macos-release.sh build` and `notarise-app`, which notarises and staples
+the app by itself, and uploads `sbr.app.zip` as the run's `sbr-macos-test`
+artifact for 14 days: `gh run download <run> -n sbr-macos-test`. A newer push
+cancels a build under way; its concurrency group is on the job, so a run
+started by some other label, whose job is skipped, cancels nothing. Pull
+requests from forks get no secrets, so it cannot sign theirs.
 
 These jobs use these repository secrets, the same names kōan uses:
 

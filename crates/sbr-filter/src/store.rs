@@ -49,6 +49,9 @@ pub fn load(path: &Path) -> Saved {
 /// Replaces the file atomically: written beside it, then renamed over it.
 pub fn write(path: &Path, saved: &Saved) -> std::io::Result<()> {
     let data = serde_json::to_vec(saved).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)

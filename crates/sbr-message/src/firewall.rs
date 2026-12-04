@@ -32,7 +32,10 @@ pub enum FirewallRequest {
 
 /// The key in the filter configuration's vendor configuration with which
 /// the app starts a filter that is off, only to have it erase what it
-/// keeps: it starts with nothing kept, so trip mode blocks nothing.
+/// keeps: it starts with nothing kept, so trip mode blocks nothing. Its
+/// value is when the erase was asked for, in Unix milliseconds, and a
+/// filter starting long after that ignores it, so a configuration an
+/// interrupted erase left behind does not erase again at a later start.
 pub const ERASE_ON_START: &str = "erase";
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
@@ -127,6 +130,10 @@ pub struct AppEntry {
     /// The app whose rule decided `allowed`, when not its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
+    /// Whether it would be allowed without a rule of its own: what the
+    /// nearest app above it with a rule says, or not at all.
+    #[serde(default)]
+    pub inherited: bool,
     /// Never blocked: what keeps the Mac on the network, and sbr itself.
     pub essential: bool,
     pub rate: Rate,

@@ -59,6 +59,11 @@ pub fn private_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// The macOS app filter's directory inside the private one. The tunnel's
+/// erase, which deleting the active profile runs too, leaves it alone: the
+/// filter's rules and totals go only when the filter erases them.
+pub const FILTER_DIR: &str = "filter";
+
 pub fn private_file(name: &str) -> Option<PathBuf> {
     private_dir().map(|d| d.join(name))
 }
