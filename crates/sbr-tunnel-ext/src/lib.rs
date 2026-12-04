@@ -15,6 +15,8 @@
 //! its work on a thread of its own, so NetworkExtension's queue is never
 //! held up and a slow start or reload cannot block a message.
 
+#[cfg(target_os = "macos")]
+mod filter;
 #[cfg(target_vendor = "apple")]
 mod logs;
 #[cfg(target_vendor = "apple")]
@@ -31,6 +33,8 @@ mod watch;
 
 #[cfg(target_vendor = "apple")]
 pub use class::{SbrTunnelProvider, sbr_tunnel_provider_register};
+#[cfg(target_os = "macos")]
+pub use filter_class::{SbrFilterProvider, sbr_filter_provider_register};
 
 #[cfg(target_vendor = "apple")]
 mod class {
@@ -200,4 +204,113 @@ mod class {
     #[used]
     #[unsafe(link_section = "__DATA,__mod_init_func")]
     static REGISTER: extern "C" fn() = sbr_tunnel_provider_register;
+}
+
+/// `SbrFilterProvider`, the content filter: an `NEFilterDataProvider`
+/// subclass, which only a macOS system extension can host. Registered as
+/// `SbrTunnelProvider` is.
+#[cfg(target_os = "macos")]
+mod filter_class {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, OnceLock};
+
+    use block2::DynBlock;
+    use objc2::rc::{Allocated, Retained};
+    use objc2::{ClassType, DefinedClass, define_class, msg_send};
+    use objc2_foundation::{NSData, NSError, NSObject, NSUInteger};
+    use objc2_network_extension::{
+        NEFilterDataProvider, NEFilterDataVerdict, NEFilterFlow, NEFilterNewFlowVerdict, NEFilterProvider,
+        NEFilterReport, NEProvider, NEProviderStopReason,
+    };
+
+    use crate::filter::Filter;
+
+    #[derive(Default)]
+    pub struct Ivars {
+        filter: OnceLock<Arc<Filter>>,
+    }
+
+    define_class!(
+        // SAFETY: NEFilterDataProvider is designed to be subclassed; the
+        // class does not implement Drop.
+        #[unsafe(super(NEFilterDataProvider, NEFilterProvider, NEProvider, NSObject))]
+        #[name = "SbrFilterProvider"]
+        #[ivars = Ivars]
+        pub struct SbrFilterProvider;
+
+        impl SbrFilterProvider {
+            #[unsafe(method_id(init))]
+            fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
+                let this = this.set_ivars(Ivars::default());
+                // SAFETY: NEFilterDataProvider's designated initializer.
+                unsafe { msg_send![super(this), init] }
+            }
+
+            #[unsafe(method(startFilterWithCompletionHandler:))]
+            fn start_filter(&self, completion: &DynBlock<dyn Fn(*mut NSError)>) {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.filter().start()));
+                completion.call((std::ptr::null_mut(),));
+            }
+
+            #[unsafe(method(stopFilterWithReason:completionHandler:))]
+            fn stop_filter(&self, reason: NEProviderStopReason, completion: &DynBlock<dyn Fn()>) {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.filter().stop(reason.0)));
+                completion.call(());
+            }
+
+            #[unsafe(method_id(handleNewFlow:))]
+            fn handle_new_flow(&self, flow: &NEFilterFlow) -> Retained<NEFilterNewFlowVerdict> {
+                // Whatever goes wrong, the flow is allowed: a filter that
+                // fails closed takes the Mac offline.
+                catch_unwind(AssertUnwindSafe(|| self.filter().new_flow(flow)))
+                    .unwrap_or_else(|_| unsafe { NEFilterNewFlowVerdict::allowVerdict() })
+            }
+
+            #[unsafe(method_id(handleInboundDataFromFlow:readBytesStartOffset:readBytes:))]
+            fn handle_inbound(&self, flow: &NEFilterFlow, _offset: NSUInteger, _bytes: &NSData) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data(flow)))
+                    .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
+            }
+
+            #[unsafe(method_id(handleOutboundDataFromFlow:readBytesStartOffset:readBytes:))]
+            fn handle_outbound(&self, flow: &NEFilterFlow, _offset: NSUInteger, _bytes: &NSData) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data(flow)))
+                    .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
+            }
+
+            #[unsafe(method_id(handleInboundDataCompleteForFlow:))]
+            fn handle_inbound_complete(&self, _flow: &NEFilterFlow) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data_complete()))
+                    .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
+            }
+
+            #[unsafe(method_id(handleOutboundDataCompleteForFlow:))]
+            fn handle_outbound_complete(&self, _flow: &NEFilterFlow) -> Retained<NEFilterDataVerdict> {
+                catch_unwind(AssertUnwindSafe(|| self.filter().data_complete()))
+                    .unwrap_or_else(|_| unsafe { NEFilterDataVerdict::allowVerdict() })
+            }
+
+            #[unsafe(method(handleReport:))]
+            fn handle_report(&self, report: &NEFilterReport) {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.filter().report(report)));
+            }
+        }
+    );
+
+    impl SbrFilterProvider {
+        fn filter(&self) -> Arc<Filter> {
+            self.ivars().filter.get_or_init(|| Arc::new(Filter::new(self))).clone()
+        }
+    }
+
+    /// Registers `SbrFilterProvider` with the Objective-C runtime, as
+    /// `sbr_tunnel_provider_register` does the tunnel's class.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn sbr_filter_provider_register() {
+        let _ = SbrFilterProvider::class();
+    }
+
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static REGISTER: extern "C" fn() = sbr_filter_provider_register;
 }

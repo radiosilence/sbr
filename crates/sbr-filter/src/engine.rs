@@ -1,0 +1,937 @@
+//! The firewall's state: rules, open flows, meters and daily totals, and the
+//! decisions and snapshots made from them. It knows no platform: the
+//! extension feeds it what NetworkExtension reports, with the time, and
+//! carries out the drops it asks for.
+//!
+//! **Decisions.** With trip mode off everything is allowed and only
+//! measured. With it on, a flow is allowed when its process's app is, and an
+//! app with no rule of its own follows the nearest app it runs under that
+//! has one: allowing a terminal allows what runs in it, until one of those
+//! gets a rule of its own. An app nothing decides is blocked, as in
+//! TripMode. Essential apps are never blocked.
+//!
+//! **Totals.** Statistics reports carry each flow's bytes so far; the
+//! difference since the last report is added to the flow's app, to the
+//! second it arrived in (for rates and history) and to the day (for today's
+//! and the month's totals). Bytes an app sent through sbr's tunnel are also
+//! counted by the tunnel's own connections, so the metered totals count
+//! them once.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use crate::identity::{Identity, TUNNEL};
+use crate::proto::{
+    AppEntry, AppKind, Diagnostics, FirewallRequest, FirewallResponse, FirewallSnapshot, FlowEntry, Rate, Totals, Usage,
+};
+use crate::store::{Meta, Saved};
+
+/// The time, as the engine needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Now {
+    /// Milliseconds on a monotonic clock.
+    pub mono_ms: u64,
+    /// Unix milliseconds.
+    pub unix_ms: i64,
+    /// The local date as `yyyymmdd`.
+    pub day: u32,
+}
+
+impl Now {
+    fn second(self) -> u64 {
+        self.mono_ms / 1000
+    }
+}
+
+pub type FlowId = u128;
+
+/// A flow NetworkExtension asks about.
+#[derive(Clone, Debug)]
+pub struct NewFlow {
+    pub id: FlowId,
+    /// The app of the process that opened it, then the apps of its
+    /// ancestors, nearest first.
+    pub chain: Vec<Identity>,
+    /// The process's name and pid.
+    pub process: String,
+    pub remote: String,
+    pub host: Option<String>,
+    pub protocol: String,
+    pub inbound: bool,
+    /// Into sbr's tunnel, as far as is known yet.
+    pub tunneled: bool,
+    /// Never refused or dropped, whatever the rules: the filter could not
+    /// look up the process that opened it, and fails open. A property of
+    /// the flow, not of its app, so it is neither kept nor shown.
+    pub exempt: bool,
+}
+
+/// Seconds of per-second history kept for each app.
+const HISTORY: usize = 60;
+/// Days of totals kept: this month's and the last, enough for a billing
+/// period that starts mid-month. No more, since the record says which apps
+/// used the network on which days.
+const DAYS: usize = 62;
+/// A drop counts as done when its flow closes within this.
+const DROP_GRACE_MS: u64 = 5_000;
+/// A flow without a report for this long is idle.
+const STALE_MS: u64 = 3_000;
+/// Open flows kept track of at most: NetworkExtension may not report every
+/// flow's close, and the least recently active go first.
+const MAX_FLOWS: usize = 16_384;
+
+#[derive(Default)]
+struct AppState {
+    /// The apps it last ran under, nearest first.
+    chain: Vec<String>,
+    session: Usage,
+    tunneled: Usage,
+    /// Bytes by monotonic second, oldest first.
+    seconds: VecDeque<(u64, Usage)>,
+    open: u32,
+    blocked: u32,
+    last_seen: i64,
+}
+
+struct FlowState {
+    app: String,
+    chain: Vec<String>,
+    process: String,
+    remote: String,
+    host: Option<String>,
+    protocol: String,
+    inbound: bool,
+    tunneled: bool,
+    exempt: bool,
+    usage: Usage,
+    start: i64,
+    /// The last report's time and counts, and the rate since the one before.
+    last: Option<(u64, Usage)>,
+    rate: Rate,
+    drop_requested: Option<u64>,
+    /// When it opened or last reported, on the monotonic clock.
+    active: u64,
+}
+
+pub struct Engine {
+    trip: bool,
+    rules: BTreeMap<String, bool>,
+    known: BTreeMap<String, Meta>,
+    days: BTreeMap<u32, BTreeMap<String, [u64; 4]>>,
+    apps: HashMap<String, AppState>,
+    flows: HashMap<FlowId, FlowState>,
+    session_start: i64,
+    pub diagnostics: Diagnostics,
+    dirty: bool,
+}
+
+impl Engine {
+    pub fn new(saved: Saved, now: Now) -> Self {
+        Engine {
+            trip: saved.trip,
+            rules: saved.rules,
+            known: saved.known,
+            days: saved.days,
+            apps: HashMap::new(),
+            flows: HashMap::new(),
+            session_start: now.unix_ms,
+            diagnostics: Diagnostics::default(),
+            dirty: false,
+        }
+    }
+
+    pub fn trip(&self) -> bool {
+        self.trip
+    }
+
+    /// Whether a new flow may go ahead. A refused flow is counted against
+    /// its app and forgotten.
+    pub fn open(&mut self, flow: NewFlow, now: Now) -> bool {
+        self.diagnostics.flows += 1;
+        let Some(me) = flow.chain.first().cloned() else {
+            return true;
+        };
+        for id in &flow.chain {
+            self.remember(id);
+        }
+        let mut chain: Vec<String> = Vec::new();
+        for a in &flow.chain[1..] {
+            if a.key != me.key && !chain.contains(&a.key) {
+                chain.push(a.key.clone());
+            }
+        }
+        // Listed under the nearest app, or the nearest that has a rule; with
+        // neither above it, under the outermost tool, such as the tmux
+        // server a shell runs in, so its sessions can be allowed together.
+        let others = || flow.chain[1..].iter().filter(|a| a.key != me.key);
+        let parent = others()
+            .find(|a| a.kind == AppKind::App || self.rules.contains_key(&a.key))
+            .or_else(|| others().rfind(|a| a.kind == AppKind::Tool))
+            .map(|a| a.key.clone());
+        if let Some(meta) = self.known.get_mut(&me.key)
+            && parent.is_some()
+            && meta.parent != parent
+        {
+            meta.parent = parent;
+            self.dirty = true;
+        }
+        let allowed = flow.exempt || me.essential || !self.trip || self.decide(&me.key, &chain).0;
+        let app = self.apps.entry(me.key.clone()).or_default();
+        app.chain = chain.clone();
+        app.last_seen = now.unix_ms;
+        if !allowed {
+            app.blocked += 1;
+            return false;
+        }
+        app.open += 1;
+        self.flows.insert(
+            flow.id,
+            FlowState {
+                app: me.key,
+                chain,
+                process: flow.process,
+                remote: flow.remote,
+                host: flow.host,
+                protocol: flow.protocol,
+                inbound: flow.inbound,
+                tunneled: flow.tunneled,
+                exempt: flow.exempt,
+                usage: Usage::default(),
+                start: now.unix_ms,
+                last: None,
+                rate: Rate::default(),
+                drop_requested: None,
+                active: now.mono_ms,
+            },
+        );
+        true
+    }
+
+    /// Forgets the least recently active flows beyond `MAX_FLOWS`, down to
+    /// three quarters of it; answers which, so their owner lets go of them.
+    pub fn prune(&mut self) -> Vec<FlowId> {
+        if self.flows.len() <= MAX_FLOWS {
+            return Vec::new();
+        }
+        let mut by_age: Vec<(u64, FlowId)> = self.flows.iter().map(|(id, f)| (f.active, *id)).collect();
+        by_age.sort_unstable();
+        let gone: Vec<FlowId> = by_age
+            .iter()
+            .take(self.flows.len() - MAX_FLOWS * 3 / 4)
+            .map(|(_, id)| *id)
+            .collect();
+        for id in &gone {
+            if let Some(f) = self.flows.remove(id)
+                && let Some(app) = self.apps.get_mut(&f.app)
+            {
+                app.open = app.open.saturating_sub(1);
+            }
+        }
+        gone
+    }
+
+    /// A flow's bytes so far, and whether it is now known to go through
+    /// the tunnel.
+    pub fn counts(&mut self, id: FlowId, total: Usage, tunneled: Option<bool>, now: Now) {
+        let Some(f) = self.flows.get_mut(&id) else { return };
+        if let Some(t) = tunneled {
+            f.tunneled = t;
+        }
+        if total.up < f.usage.up || total.down < f.usage.down {
+            self.diagnostics.shrinking_reports += 1;
+        }
+        f.active = now.mono_ms;
+        let delta = Usage {
+            up: total.up.saturating_sub(f.usage.up),
+            down: total.down.saturating_sub(f.usage.down),
+        };
+        f.usage = Usage {
+            up: f.usage.up.max(total.up),
+            down: f.usage.down.max(total.down),
+        };
+        match f.last {
+            Some((t0, u0)) if now.mono_ms > t0 + 200 => {
+                let dt = (now.mono_ms - t0) as f64 / 1000.0;
+                f.rate = Rate {
+                    up: f.usage.up.saturating_sub(u0.up) as f64 / dt,
+                    down: f.usage.down.saturating_sub(u0.down) as f64 / dt,
+                };
+                f.last = Some((now.mono_ms, f.usage));
+            }
+            Some(_) => {}
+            None => f.last = Some((now.mono_ms, f.usage)),
+        }
+        let (app, tunneled) = (f.app.clone(), f.tunneled);
+        self.account(&app, delta, tunneled, now);
+    }
+
+    /// Whether a flow goes through sbr's tunnel, once its local address is
+    /// known.
+    pub fn tunneled(&mut self, id: FlowId, tunneled: bool) {
+        if let Some(f) = self.flows.get_mut(&id) {
+            f.tunneled = tunneled;
+        }
+    }
+
+    /// A flow ended, with its final counts.
+    pub fn close(&mut self, id: FlowId, total: Usage, now: Now) {
+        self.counts(id, total, None, now);
+        let Some(f) = self.flows.remove(&id) else { return };
+        if let Some(app) = self.apps.get_mut(&f.app) {
+            app.open = app.open.saturating_sub(1);
+        }
+        if f.drop_requested.is_some_and(|at| now.mono_ms <= at + DROP_GRACE_MS) {
+            self.diagnostics.drops_closed += 1;
+        }
+    }
+
+    /// Whether a flow is still open, as far as the engine knows.
+    pub fn is_open(&self, id: FlowId) -> bool {
+        self.flows.contains_key(&id)
+    }
+
+    /// Whether the flow has been asked to drop: its next verdict drops it
+    /// too, in case it was not yet past its first data when asked.
+    pub fn dropping(&self, id: FlowId) -> bool {
+        self.flows.get(&id).is_some_and(|f| f.drop_requested.is_some())
+    }
+
+    fn account(&mut self, key: &str, delta: Usage, tunneled: bool, now: Now) {
+        if delta.total() == 0 {
+            return;
+        }
+        let app = self.apps.entry(key.to_owned()).or_default();
+        app.session += delta;
+        if tunneled {
+            app.tunneled += delta;
+        }
+        app.last_seen = now.unix_ms;
+        let second = now.second();
+        match app.seconds.back_mut() {
+            Some((s, u)) if *s == second => *u += delta,
+            _ => {
+                app.seconds.push_back((second, delta));
+                while app.seconds.len() > HISTORY + 2 {
+                    app.seconds.pop_front();
+                }
+            }
+        }
+        let day = self.days.entry(now.day).or_default().entry(key.to_owned()).or_default();
+        day[0] += delta.up;
+        day[1] += delta.down;
+        if tunneled {
+            day[2] += delta.up;
+            day[3] += delta.down;
+        }
+        self.dirty = true;
+    }
+
+    /// The rule that decides `key`, which runs under `chain`: whether it is
+    /// allowed, and the app whose rule that is when not its own.
+    fn decide(&self, key: &str, chain: &[String]) -> (bool, Option<String>) {
+        match self.rules.get(key) {
+            Some(&allowed) => (allowed, None),
+            None => self.inherit(chain),
+        }
+    }
+
+    /// The rule an app running under `chain` follows without one of its
+    /// own: the nearest app's that has one. With none, it is not allowed.
+    fn inherit(&self, chain: &[String]) -> (bool, Option<String>) {
+        chain
+            .iter()
+            .find_map(|a| Some((*self.rules.get(a)?, Some(a.clone()))))
+            .unwrap_or((false, None))
+    }
+
+    fn remember(&mut self, id: &Identity) {
+        let meta = self.known.entry(id.key.clone()).or_insert_with(|| Meta {
+            name: id.name.clone(),
+            path: id.path.clone(),
+            kind: id.kind,
+            essential: id.essential,
+            parent: None,
+        });
+        if meta.name != id.name || meta.path != id.path || meta.kind != id.kind || meta.essential != id.essential {
+            meta.name = id.name.clone();
+            meta.path = id.path.clone();
+            meta.kind = id.kind;
+            meta.essential = id.essential;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets an app's own rule; answers the open flows that must now drop.
+    pub fn set_allowed(&mut self, key: &str, allowed: Option<bool>, now: Now) -> Vec<FlowId> {
+        match allowed {
+            Some(a) => self.rules.insert(key.to_owned(), a),
+            None => self.rules.remove(key),
+        };
+        self.dirty = true;
+        self.enforce(now)
+    }
+
+    pub fn set_trip(&mut self, on: bool, now: Now) -> Vec<FlowId> {
+        self.trip = on;
+        self.dirty = true;
+        self.enforce(now)
+    }
+
+    /// The open flows the rules no longer allow, marked as being dropped.
+    fn enforce(&mut self, now: Now) -> Vec<FlowId> {
+        if !self.trip {
+            return Vec::new();
+        }
+        let blocked: Vec<FlowId> = self
+            .flows
+            .iter()
+            .filter(|(_, f)| f.drop_requested.is_none() && !f.exempt)
+            .filter(|(_, f)| !self.known.get(&f.app).is_some_and(|m| m.essential))
+            .filter(|(_, f)| !self.decide(&f.app, &f.chain).0)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &blocked {
+            if let Some(f) = self.flows.get_mut(id) {
+                f.drop_requested = Some(now.mono_ms);
+                if let Some(app) = self.apps.get_mut(&f.app) {
+                    app.blocked += 1;
+                }
+            }
+        }
+        self.diagnostics.drops_requested += blocked.len() as u64;
+        blocked
+    }
+
+    pub fn reset_session(&mut self, now: Now) {
+        self.session_start = now.unix_ms;
+        for app in self.apps.values_mut() {
+            app.session = Usage::default();
+            app.tunneled = Usage::default();
+            app.blocked = 0;
+        }
+    }
+
+    /// Answers a request from the app, with the flows to drop.
+    pub fn handle(&mut self, request: FirewallRequest, now: Now) -> (FirewallResponse, Vec<FlowId>) {
+        let mut drops = Vec::new();
+        let mut response = FirewallResponse::default();
+        match request {
+            FirewallRequest::Snapshot {} => {}
+            FirewallRequest::Flows { app } => {
+                response.flows = Some(self.flows_of(&app, now));
+                return (response, drops);
+            }
+            FirewallRequest::SetAllowed { app, allowed } => drops = self.set_allowed(&app, allowed, now),
+            FirewallRequest::SetTrip { on } => drops = self.set_trip(on, now),
+            FirewallRequest::ResetSession {} => self.reset_session(now),
+            FirewallRequest::Erase {} => *self = Engine::new(Saved::default(), now),
+        }
+        response.snapshot = Some(self.snapshot(now));
+        (response, drops)
+    }
+
+    pub fn snapshot(&self, now: Now) -> FirewallSnapshot {
+        let month = now.day / 100;
+        let mut keys: BTreeSet<&String> = self.apps.keys().collect();
+        keys.extend(self.rules.keys());
+        for (day, apps) in &self.days {
+            if day / 100 == month {
+                keys.extend(apps.keys());
+            }
+        }
+        // The apps they run under, even with no traffic of their own.
+        let parents: Vec<&String> = keys
+            .iter()
+            .filter_map(|k| self.known.get(*k)?.parent.as_ref())
+            .collect();
+        keys.extend(parents);
+
+        let second = now.second();
+        let mut metered = Totals::default();
+        let mut apps = Vec::with_capacity(keys.len());
+        for key in keys {
+            let meta = self.known.get(key);
+            let state = self.apps.get(key);
+            let day = |d: &u32| self.days.get(d).and_then(|a| a.get(key)).copied().unwrap_or_default();
+            let today = day(&now.day);
+            let mut this_month = [0u64; 4];
+            for apps in self.days.range(month * 100..month * 100 + 100).map(|(_, a)| a) {
+                if let Some(u) = apps.get(key) {
+                    for (sum, n) in this_month.iter_mut().zip(u) {
+                        *sum += n;
+                    }
+                }
+            }
+            let session = state.map(|s| s.session).unwrap_or_default();
+            let tunneled = state.map(|s| s.tunneled).unwrap_or_default();
+            metered.session += minus(session, tunneled);
+            metered.today += minus(usage(today), usage([today[2], today[3], 0, 0]));
+            metered.month += minus(usage(this_month), usage([this_month[2], this_month[3], 0, 0]));
+
+            let chain: Vec<String> = match state {
+                Some(s) => s.chain.clone(),
+                None => meta.and_then(|m| m.parent.clone()).into_iter().collect(),
+            };
+            let essential = meta.is_some_and(|m| m.essential);
+            let (allowed, decided_by) = self.decide(key, &chain);
+            let (rate, history) = state.map_or_else(
+                || (Rate::default(), Vec::new()),
+                |s| {
+                    let bucket = |sec: u64| {
+                        s.seconds
+                            .iter()
+                            .rev()
+                            .find(|(t, _)| *t == sec)
+                            .map(|(_, u)| *u)
+                            .unwrap_or_default()
+                    };
+                    let mut recent = bucket(second.saturating_sub(1));
+                    recent += bucket(second.saturating_sub(2));
+                    let rate = Rate {
+                        up: recent.up as f64 / 2.0,
+                        down: recent.down as f64 / 2.0,
+                    };
+                    let active = s.seconds.back().is_some_and(|(t, _)| t + HISTORY as u64 >= second);
+                    let history = if active {
+                        (1..=HISTORY as u64)
+                            .rev()
+                            .map(|ago| bucket(second.saturating_sub(ago)).total() as f32)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (rate, history)
+                },
+            );
+            let parent = meta.and_then(|m| m.parent.clone());
+            apps.push(AppEntry {
+                key: key.clone(),
+                name: meta.map_or_else(|| key.clone(), |m| m.name.clone()),
+                path: meta.and_then(|m| m.path.clone()),
+                kind: meta.map_or(AppKind::Tool, |m| m.kind),
+                parent,
+                rule: self.rules.get(key).copied(),
+                allowed: essential || allowed,
+                decided_by,
+                inherited: self.inherit(&chain).0,
+                essential,
+                rate,
+                history,
+                totals: Totals {
+                    session,
+                    today: usage(today),
+                    month: usage(this_month),
+                },
+                tunneled,
+                open: state.map_or(0, |s| s.open),
+                blocked: state.map_or(0, |s| s.blocked),
+                last_seen: state.map_or(0, |s| s.last_seen),
+            });
+        }
+        apps.sort_by(|a, b| {
+            let rate = |e: &AppEntry| e.rate.up + e.rate.down;
+            rate(b)
+                .total_cmp(&rate(a))
+                .then(b.last_seen.cmp(&a.last_seen))
+                .then(b.totals.today.total().cmp(&a.totals.today.total()))
+                .then(a.name.cmp(&b.name))
+        });
+        FirewallSnapshot {
+            trip: self.trip,
+            apps,
+            metered,
+            session_start: self.session_start,
+            diagnostics: self.diagnostics.clone(),
+        }
+    }
+
+    /// `key`'s open flows and those of everything running under it.
+    pub fn flows_of(&self, key: &str, now: Now) -> Vec<FlowEntry> {
+        let mut flows: Vec<(&FlowId, &FlowState)> = self
+            .flows
+            .iter()
+            .filter(|(_, f)| f.app == key || f.chain.iter().any(|a| a == key))
+            .collect();
+        let rate = |f: &FlowState| match f.last {
+            Some((t, _)) if now.mono_ms <= t + STALE_MS => f.rate,
+            _ => Rate::default(),
+        };
+        flows.sort_by(|(_, a), (_, b)| {
+            let r = |f: &FlowState| {
+                let r = rate(f);
+                r.up + r.down
+            };
+            r(b).total_cmp(&r(a)).then(b.start.cmp(&a.start))
+        });
+        flows
+            .into_iter()
+            .map(|(id, f)| FlowEntry {
+                id: format!("{id:032x}"),
+                process: f.process.clone(),
+                remote: f.remote.clone(),
+                host: f.host.clone(),
+                protocol: f.protocol.clone(),
+                inbound: f.inbound,
+                usage: f.usage,
+                rate: rate(f),
+                start: f.start,
+                tunneled: f.tunneled,
+            })
+            .collect()
+    }
+
+    /// What to keep on disk, when anything changed since last asked.
+    pub fn save(&mut self) -> Option<Saved> {
+        if !std::mem::take(&mut self.dirty) {
+            return None;
+        }
+        while self.days.len() > DAYS {
+            self.days.pop_first();
+        }
+        // Metadata only for apps something still refers to.
+        let mut used: BTreeSet<String> = self.rules.keys().cloned().collect();
+        used.extend(self.apps.keys().cloned());
+        for apps in self.days.values() {
+            used.extend(apps.keys().cloned());
+        }
+        let parents: Vec<String> = used.iter().filter_map(|k| self.known.get(k)?.parent.clone()).collect();
+        used.extend(parents);
+        used.insert(TUNNEL.to_owned());
+        self.known.retain(|k, _| used.contains(k));
+        Some(Saved {
+            trip: self.trip,
+            rules: self.rules.clone(),
+            known: self.known.clone(),
+            days: self.days.clone(),
+        })
+    }
+}
+
+fn usage(u: [u64; 4]) -> Usage {
+    Usage { up: u[0], down: u[1] }
+}
+
+fn minus(a: Usage, b: Usage) -> Usage {
+    Usage {
+        up: a.up.saturating_sub(b.up),
+        down: a.down.saturating_sub(b.down),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now(secs: u64) -> Now {
+        Now {
+            mono_ms: secs * 1000,
+            unix_ms: 1_700_000_000_000 + secs as i64 * 1000,
+            day: 20261204,
+        }
+    }
+
+    fn id(key: &str, kind: AppKind) -> Identity {
+        Identity {
+            key: key.into(),
+            name: key.rsplit('/').next().unwrap_or(key).into(),
+            path: None,
+            kind,
+            essential: false,
+        }
+    }
+
+    fn flow(n: u128, chain: &[&Identity]) -> NewFlow {
+        NewFlow {
+            id: n,
+            chain: chain.iter().map(|i| (*i).clone()).collect(),
+            process: "p (1)".into(),
+            remote: "1.2.3.4:443".into(),
+            host: None,
+            protocol: "tcp".into(),
+            inbound: false,
+            tunneled: false,
+            exempt: false,
+        }
+    }
+
+    #[test]
+    fn trip_mode_blocks_what_is_not_allowed() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let curl = id("apple/com.apple.curl", AppKind::System);
+        assert!(e.open(flow(1, &[&curl]), now(0)), "trip mode off allows everything");
+        e.set_trip(true, now(1));
+        assert!(!e.open(flow(2, &[&curl]), now(1)), "nothing allows curl");
+        e.set_allowed(&curl.key, Some(true), now(2));
+        assert!(e.open(flow(3, &[&curl]), now(2)));
+        let snap = e.snapshot(now(3));
+        let entry = snap.apps.iter().find(|a| a.key == curl.key).unwrap();
+        // Flow 1, dropped as trip mode came on, and flow 2.
+        assert_eq!(entry.blocked, 2);
+        assert_eq!(entry.open, 2);
+        assert!(entry.allowed);
+    }
+
+    #[test]
+    fn the_least_recently_active_flows_are_forgotten_past_the_limit() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let curl = id("apple/com.apple.curl", AppKind::System);
+        for n in 0..=MAX_FLOWS as u128 {
+            assert!(e.open(flow(n, &[&curl]), now(0)));
+        }
+        // The first flow is the only one heard from since it opened.
+        e.counts(0, Usage { up: 1, down: 1 }, None, now(5));
+        let gone = e.prune();
+        assert_eq!(e.flows.len(), MAX_FLOWS * 3 / 4);
+        assert_eq!(gone.len(), MAX_FLOWS + 1 - MAX_FLOWS * 3 / 4);
+        assert!(e.is_open(0), "the active flow is kept");
+        let snap = e.snapshot(now(5));
+        assert_eq!(snap.apps[0].open as usize, MAX_FLOWS * 3 / 4);
+        assert!(e.prune().is_empty());
+    }
+
+    #[test]
+    fn tools_with_no_app_above_them_follow_the_outermost_tool() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let claude = id("Q6L2SF6YDW/com.anthropic.claude-code", AppKind::Tool);
+        let zsh = id("apple/com.apple.zsh", AppKind::System);
+        let tmux = id("path:/opt/homebrew/Cellar/tmux/*/bin/tmux", AppKind::Tool);
+        let chain = [&claude, &zsh, &tmux];
+        assert!(e.open(flow(1, &chain), now(1)));
+        let snap = e.snapshot(now(1));
+        let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
+        assert_eq!(c.parent.as_deref(), Some(tmux.key.as_str()));
+        e.set_allowed(&tmux.key, Some(true), now(2));
+        e.set_trip(true, now(2));
+        assert!(e.open(flow(2, &chain), now(3)), "allowing tmux allows what runs in it");
+    }
+
+    #[test]
+    fn children_follow_the_app_they_run_under() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let claude = id("Q6L2SF6YDW/com.anthropic.claude-code", AppKind::Tool);
+        let zsh = id("apple/com.apple.zsh", AppKind::System);
+        let herdr = id("2W9652Q7QR/Herdr Core.app", AppKind::App);
+        let launcher = id("2W9652Q7QR/dev.herdr.core", AppKind::Tool);
+        e.set_trip(true, now(0));
+        e.set_allowed(&herdr.key, Some(true), now(0));
+        let chain = [&claude, &zsh, &claude, &herdr, &launcher];
+        assert!(e.open(flow(1, &chain), now(1)));
+        let snap = e.snapshot(now(1));
+        let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
+        assert_eq!(c.parent.as_deref(), Some(herdr.key.as_str()));
+        assert_eq!(c.decided_by.as_deref(), Some(herdr.key.as_str()));
+        assert!(c.allowed);
+        // The herdr app is listed although it sent nothing itself.
+        assert!(snap.apps.iter().any(|a| a.key == herdr.key));
+
+        // Its own rule beats the parent's, and blocking drops its flows.
+        assert!(!e.dropping(1));
+        let drops = e.set_allowed(&claude.key, Some(false), now(2));
+        assert_eq!(drops, vec![1]);
+        assert!(e.dropping(1));
+        assert!(!e.open(flow(2, &chain), now(2)));
+        // Unallowing the parent drops nothing more: its own rule decides.
+        assert!(e.set_allowed(&herdr.key, Some(false), now(3)).is_empty());
+    }
+
+    #[test]
+    fn essential_apps_are_never_blocked() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let dns = Identity {
+            essential: true,
+            ..id("apple/com.apple.mDNSResponder", AppKind::System)
+        };
+        e.set_trip(true, now(0));
+        e.set_allowed(&dns.key, Some(false), now(0));
+        assert!(e.open(flow(1, &[&dns]), now(0)));
+        assert!(e.set_trip(true, now(1)).is_empty());
+    }
+
+    #[test]
+    fn a_flow_the_filter_cannot_place_is_let_through_without_exempting_its_app() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.handle(FirewallRequest::SetTrip { on: true }, now(0));
+        let mut unplaced = flow(1, &[&app]);
+        unplaced.exempt = true;
+        assert!(e.open(unplaced, now(1)));
+        assert!(!e.open(flow(2, &[&app]), now(1)));
+        e.handle(
+            FirewallRequest::SetAllowed {
+                app: app.key.clone(),
+                allowed: Some(false),
+            },
+            now(2),
+        );
+        assert!(!e.dropping(1));
+        let snap = e.snapshot(now(3));
+        assert!(!snap.apps[0].essential);
+        assert!(!snap.apps[0].allowed);
+    }
+
+    #[test]
+    fn what_an_app_inherits_comes_from_its_whole_chain() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let claude = id("T/claude", AppKind::Tool);
+        let zsh = id("apple/zsh", AppKind::Tool);
+        let terminal = id("apple/Terminal.app", AppKind::App);
+        e.open(flow(1, &[&claude, &zsh, &terminal]), now(0));
+        for (app, allowed) in [(&terminal, true), (&zsh, false), (&claude, true)] {
+            e.handle(
+                FirewallRequest::SetAllowed {
+                    app: app.key.clone(),
+                    allowed: Some(allowed),
+                },
+                now(1),
+            );
+        }
+        let snap = e.snapshot(now(2));
+        let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
+        // Listed under the terminal, which was the nearest app when it
+        // last connected, but zsh's rule is the one it would follow.
+        assert_eq!(c.parent.as_deref(), Some(terminal.key.as_str()));
+        assert!(c.allowed);
+        assert!(!c.inherited);
+    }
+
+    #[test]
+    fn erasing_forgets_rules_totals_and_trip_mode() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.open(flow(1, &[&app]), now(0));
+        e.counts(1, Usage { up: 100, down: 1000 }, None, now(1));
+        e.handle(
+            FirewallRequest::SetAllowed {
+                app: app.key.clone(),
+                allowed: Some(false),
+            },
+            now(2),
+        );
+        let (_, drops) = e.handle(FirewallRequest::SetTrip { on: true }, now(2));
+        assert_eq!(drops, vec![1]);
+
+        let (r, drops) = e.handle(FirewallRequest::Erase {}, now(3));
+        assert!(drops.is_empty());
+        let snap = r.snapshot.unwrap();
+        assert!(!snap.trip);
+        assert!(snap.apps.is_empty());
+        assert_eq!(snap.metered, Totals::default());
+        assert!(!e.dropping(1));
+        // The flow it forgot reports again and is counted nowhere.
+        e.counts(1, Usage { up: 200, down: 2000 }, None, now(4));
+        assert!(e.snapshot(now(4)).apps.is_empty());
+        assert!(e.save().is_none());
+    }
+
+    #[test]
+    fn counts_rates_and_totals() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.open(flow(1, &[&app]), now(0));
+        e.counts(1, Usage { up: 100, down: 1000 }, None, now(10));
+        e.counts(1, Usage { up: 300, down: 5000 }, None, now(11));
+        let snap = e.snapshot(now(12));
+        let a = &snap.apps[0];
+        assert_eq!(a.totals.session, Usage { up: 300, down: 5000 });
+        assert_eq!(a.totals.today, a.totals.session);
+        assert_eq!(a.totals.month, a.totals.session);
+        // Seconds 10 and 11, over two seconds.
+        assert_eq!(
+            a.rate,
+            Rate {
+                up: 150.0,
+                down: 2500.0
+            }
+        );
+        assert_eq!(a.history.len(), HISTORY);
+        assert_eq!(*a.history.last().unwrap(), 4200.0);
+        let flows = e.flows_of(&app.key, now(11));
+        assert_eq!(
+            flows[0].rate,
+            Rate {
+                up: 200.0,
+                down: 4000.0
+            }
+        );
+        assert_eq!(e.flows_of(&app.key, now(20))[0].rate, Rate::default(), "stale");
+        // Counts never go backwards; the final count closes it.
+        e.counts(1, Usage { up: 10, down: 10 }, None, now(13));
+        e.close(1, Usage { up: 400, down: 5000 }, now(14));
+        let snap = e.snapshot(now(15));
+        assert_eq!(snap.apps[0].totals.session, Usage { up: 400, down: 5000 });
+        assert_eq!(snap.apps[0].open, 0);
+        assert_eq!(snap.metered.session, Usage { up: 400, down: 5000 });
+    }
+
+    #[test]
+    fn tunneled_bytes_are_metered_once() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        let tunnel = Identity {
+            essential: true,
+            ..id(TUNNEL, AppKind::Tunnel)
+        };
+        e.open(flow(1, &[&app]), now(0));
+        e.counts(1, Usage { up: 100, down: 1000 }, Some(true), now(1));
+        e.open(flow(2, &[&tunnel]), now(0));
+        e.counts(2, Usage { up: 150, down: 1100 }, None, now(1));
+        let snap = e.snapshot(now(2));
+        assert_eq!(snap.metered.session, Usage { up: 150, down: 1100 });
+        assert_eq!(snap.metered.today, Usage { up: 150, down: 1100 });
+        let a = snap.apps.iter().find(|a| a.key == app.key).unwrap();
+        assert_eq!(a.tunneled, Usage { up: 100, down: 1000 });
+        assert_eq!(a.totals.session, Usage { up: 100, down: 1000 });
+    }
+
+    #[test]
+    fn days_and_months() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.open(flow(1, &[&app]), now(0));
+        let mut yesterday = now(1);
+        yesterday.day = 20261203;
+        e.counts(1, Usage { up: 1, down: 10 }, None, yesterday);
+        let mut last_month = now(2);
+        last_month.day = 20261130;
+        e.counts(1, Usage { up: 2, down: 20 }, None, last_month);
+        e.counts(1, Usage { up: 3, down: 30 }, None, now(3));
+        let a = e.snapshot(now(4)).apps.remove(0);
+        assert_eq!(a.totals.today, Usage { up: 1, down: 10 });
+        assert_eq!(a.totals.month, Usage { up: 2, down: 20 });
+        assert_eq!(a.totals.session, Usage { up: 3, down: 30 });
+    }
+
+    #[test]
+    fn saves_and_restores() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.open(flow(1, &[&app]), now(0));
+        e.counts(1, Usage { up: 5, down: 50 }, None, now(1));
+        e.set_allowed(&app.key, Some(true), now(1));
+        e.set_trip(true, now(1));
+        let saved = e.save().expect("dirty");
+        assert!(e.save().is_none(), "nothing changed since");
+        let restored = Engine::new(saved, now(100));
+        assert!(restored.trip());
+        let a = restored.snapshot(now(100)).apps.remove(0);
+        assert_eq!(a.key, app.key);
+        assert_eq!(a.rule, Some(true));
+        assert_eq!(a.totals.today, Usage { up: 5, down: 50 });
+        assert_eq!(a.totals.session, Usage::default());
+        assert_eq!(a.name, "app.app");
+    }
+
+    #[test]
+    fn requests() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.open(flow(7, &[&app]), now(0));
+        let (r, drops) = e.handle(FirewallRequest::SetTrip { on: true }, now(1));
+        assert_eq!(drops, vec![7]);
+        assert!(r.snapshot.unwrap().trip);
+        let (r, _) = e.handle(FirewallRequest::Flows { app: app.key.clone() }, now(1));
+        assert_eq!(r.flows.unwrap()[0].id, format!("{:032x}", 7));
+        e.close(7, Usage::default(), now(2));
+        assert_eq!(e.diagnostics.drops_requested, 1);
+        assert_eq!(e.diagnostics.drops_closed, 1);
+    }
+}

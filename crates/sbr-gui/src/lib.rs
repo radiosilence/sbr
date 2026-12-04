@@ -9,6 +9,8 @@ pub mod rules;
 
 pub mod swift;
 
+#[cfg(target_os = "macos")]
+pub mod apps_view;
 #[cfg(target_vendor = "apple")]
 pub mod connections;
 #[cfg(target_vendor = "apple")]
@@ -17,6 +19,8 @@ pub mod connections_view;
 pub mod demo;
 #[cfg(target_vendor = "apple")]
 pub mod diagnose;
+#[cfg(target_os = "macos")]
+pub mod firewall;
 #[cfg(target_vendor = "apple")]
 pub mod graph;
 #[cfg(target_vendor = "apple")]
@@ -59,6 +63,8 @@ pub struct Models {
     pub tunnel: koan_kit::app::Entity<tunnel::Tunnel>,
     pub profiles: koan_kit::app::Entity<profiles::Profiles>,
     pub vpn: koan_kit::app::Entity<install::Vpn>,
+    #[cfg(target_os = "macos")]
+    pub firewall: koan_kit::app::Entity<firewall::Firewall>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -69,7 +75,13 @@ impl Models {
         let profiles = cx.new(profiles::Profiles::new);
         let vpn = cx.new(|cx| install::Vpn::new(tunnel.clone(), profiles.clone(), cx));
         vpn.update(cx, |v, cx| v.refresh_profiles(cx));
-        Models { tunnel, profiles, vpn }
+        Models {
+            tunnel,
+            profiles,
+            vpn,
+            #[cfg(target_os = "macos")]
+            firewall: cx.new(firewall::Firewall::new),
+        }
     }
 }
 
@@ -79,7 +91,8 @@ impl Models {
 pub struct AppModels(
     pub Models,
     Option<koan_kit::app::AnyWindowHandle>,
-    // Read only by the menu bar's Settings, which iOS has no use for.
+    // Read only by the window-opening macOS commands (Settings, All Apps),
+    // which iOS has no use for.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Option<koan_kit::app::WeakEntity<shell::Shell>>,
 );
 
@@ -114,6 +127,10 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
             let closing = opening.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 closing.tunnel.update(cx, |t, cx| t.watch(false, cx));
+                #[cfg(target_os = "macos")]
+                closing
+                    .firewall
+                    .update(cx, |f, cx| f.watch(firewall::Watcher::Page, false, cx));
                 cx.update_global::<AppModels, _>(|m, _| (m.1, m.2) = (None, None));
                 #[cfg(target_os = "macos")]
                 dock::show(false);
@@ -133,18 +150,18 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
     }
 }
 
-/// Opens the window on its Settings tab: sbr → Settings… and ⌘,. A sheet
-/// or question up in the window keeps its page under it: the window only
-/// comes forward.
+/// Opens the window on `tab`: sbr → Settings… and ⌘, on settings, the menu
+/// bar's All Apps… on the apps. A sheet or question up in the window keeps
+/// its page under it: the window only comes forward.
 #[cfg(target_os = "macos")]
-fn open_settings(cx: &mut koan_kit::app::App) {
+pub fn open_tab(tab: shell::Tab, cx: &mut koan_kit::app::App) {
     let models = cx.global::<AppModels>().0.clone();
     open_window(&models, cx);
     if koan_kit::components::sheet::showing(cx) {
         return;
     }
     if let Some(shell) = cx.global::<AppModels>().2.as_ref().and_then(|s| s.upgrade()) {
-        shell.update(cx, |s, cx| s.show(shell::Tab::Settings, cx));
+        shell.update(cx, |s, cx| s.show(tab, cx));
     }
 }
 
@@ -232,7 +249,7 @@ pub fn run() {
                 .install(cx);
             // Answered once GPUI hands back the window the action came
             // through, which `open_window` brings to the front.
-            cx.on_action(|_: &koan_kit::menu_bar::Settings, cx| cx.defer(open_settings));
+            cx.on_action(|_: &koan_kit::menu_bar::Settings, cx| cx.defer(|cx| open_tab(shell::Tab::Settings, cx)));
             // Opened at launch only when there is nothing to connect yet,
             // or for the demo; otherwise from the menu bar, or by opening
             // sbr again.

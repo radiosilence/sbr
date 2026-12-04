@@ -168,6 +168,8 @@ impl Tunnel {
             ));
         }
         *self.path_monitor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(target_os = "macos")]
+        crate::filter::set_tunnel_networks(Vec::new());
         self.set_state(State::default());
         self.schedule_refresh(None);
         drop(self.swap_core(None));
@@ -425,15 +427,18 @@ impl Tunnel {
         }
     }
 
-    /// Delete everything the extension keeps on disk: the cache file,
-    /// rule-sets, the downloaded profile and the session logs. The app stops
-    /// the tunnel next.
+    /// Delete everything the tunnel keeps on disk: the cache file,
+    /// rule-sets, the downloaded profile and the session logs. The app filter
+    /// erases its own record. The app stops the tunnel next.
     fn erase(&self) {
         self.stop_heartbeat();
         logs::close_file();
         let Some(dir) = store::private_dir() else { return };
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
+            if e.file_name().to_str() == Some(store::FILTER_DIR) {
+                continue;
+            }
             let p = e.path();
             let _ = if p.is_dir() {
                 std::fs::remove_dir_all(&p)

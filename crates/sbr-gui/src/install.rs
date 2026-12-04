@@ -9,7 +9,7 @@
 //! rules, the TCP stack and the log level.
 
 #[cfg(target_os = "macos")]
-mod sysext;
+pub(crate) mod sysext;
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -165,7 +165,7 @@ impl EventEmitter<VpnEvent> for Vpn {}
 
 /// Whether this build's tunnel is a system extension, which runs as root
 /// outside the user's Keychain and must be activated before each install.
-fn system_extension() -> bool {
+pub(crate) fn system_extension() -> bool {
     #[cfg(target_os = "macos")]
     return sysext::enabled();
     #[cfg(not(target_os = "macos"))]

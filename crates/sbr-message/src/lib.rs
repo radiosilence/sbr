@@ -1,6 +1,7 @@
 //! The messages the app sends the packet tunnel over
 //! `NETunnelProviderSession.sendProviderMessage`, and the values the two
-//! share through `providerConfiguration` and the Keychain.
+//! share through `providerConfiguration` and the Keychain. The content
+//! filter's messages are in `firewall`.
 //!
 //! Everything is encoded as SbrKit's Swift `Codable` types are by
 //! `JSONEncoder` with default strategies, so a Swift app and a Rust tunnel
@@ -13,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod firewall;
 pub mod rules;
 
 /// App → tunnel requests (`SbrRequest`).

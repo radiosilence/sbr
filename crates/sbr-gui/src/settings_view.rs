@@ -254,23 +254,35 @@ impl SettingsPage {
             .destructive(true)
             .on_click(move |_, window, cx| {
                 let vpn = vpn.clone();
+                #[allow(unused_mut)]
+                let mut lines: Vec<SharedString> = vec![
+                    "every profile and its credentials".into(),
+                    "the vpn configuration and the tunnel's files".into(),
+                    "settings, personal rules, trusted networks and logs".into(),
+                ];
+                #[cfg(target_os = "macos")]
+                if crate::firewall::supported() {
+                    lines.push("the app filter's rules and totals".into());
+                }
                 sheet::confirm(
                     Confirm {
                         title: "erase everything?".into(),
                         verb: "erase".into(),
                         destructive: true,
-                        lines: vec![
-                            "every profile and its credentials".into(),
-                            "the vpn configuration and the tunnel's files".into(),
-                            "settings, personal rules, trusted networks and logs".into(),
-                        ],
+                        lines,
                         note: Some(
                             "profiles can't be recovered. you'll need their links or files to add them again.".into(),
                         ),
                     },
                     window,
                     cx,
-                    move |cx| vpn.update(cx, |v, cx| v.erase(cx)),
+                    move |cx| {
+                        vpn.update(cx, |v, cx| v.erase(cx));
+                        #[cfg(target_os = "macos")]
+                        if let Some(firewall) = cx.try_global::<crate::AppModels>().map(|m| m.0.firewall.clone()) {
+                            firewall.update(cx, |f, cx| f.erase(cx));
+                        }
+                    },
                 );
             });
         FormSection::titled("erase")

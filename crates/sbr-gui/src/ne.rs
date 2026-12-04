@@ -225,7 +225,7 @@ pub struct Configuration {
 
 /// Waits for a NetworkExtension completion handler that reports only an
 /// error.
-async fn completed(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(), String> {
+pub(crate) async fn completed(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(), String> {
     let (tx, rx) = oneshot::channel::<Result<(), String>>();
     let tx = std::cell::Cell::new(Some(tx));
     let block = RcBlock::new(move |error: *mut NSError| {

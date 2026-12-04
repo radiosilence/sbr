@@ -320,13 +320,17 @@ targets:
         # refuses to activate the extension ("does not appear to belong to
         # any extension categories").
         CFBundlePackageType: SYSX
-        NSSystemExtensionUsageDescription: Routes this Mac's traffic through your sbr profile.
+        NSSystemExtensionUsageDescription: Routes this Mac's traffic through your sbr profile, and measures and filters it by app.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # The app the content filter's XPC service answers.
+        SbrAppIdentifier: $(SBR_BUNDLE_ID).mac
         NetworkExtension:
           NEMachServiceName: $(SBR_APP_GROUP).tunnel
+          # Both providers run in the extension's one process.
           NEProviderClasses:
             com.apple.networkextension.packet-tunnel: SbrTunnelProvider
+            com.apple.networkextension.filter-data: SbrFilterProvider
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(SBR_BUNDLE_ID).mac.tunnel

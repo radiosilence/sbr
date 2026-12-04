@@ -6330,6 +6330,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sbr-filter"
+version = "0.6.2"
+dependencies = [
+ "block2 0.6.2",
+ "libc",
+ "sbr-message",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sbr-gui"
 version = "0.6.2"
 dependencies = [
@@ -6351,6 +6362,7 @@ dependencies = [
  "objc2-system-extensions",
  "percent-encoding",
  "sbr-apple",
+ "sbr-filter",
  "sbr-message",
  "serde",
  "serde_json",
@@ -6411,6 +6423,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-network-extension",
  "sbr-apple",
+ "sbr-filter",
  "sbr-message",
  "serde",
  "serde_json",

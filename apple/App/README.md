@@ -90,6 +90,67 @@ extension cannot be activated from anywhere else.
 While the system extension waits for approval, connecting reports it and the
 menu links to the settings pane, rather than waiting.
 
+In the Developer ID build the menu also switches the [app filter](#app-filter)
+and trip mode, and lists the apps that used the network most today, each ticked
+while it is allowed; choosing one allows or blocks it. The list keeps the order
+it had when the menu opened, so a line does not change app under the pointer.
+
+## App filter
+
+A per-app firewall and meter in the manner of TripMode, for a Mac on a metered
+connection. The Developer ID build's system extension hosts it beside the
+tunnel, as a content filter (`SbrFilterProvider`,
+`com.apple.networkextension.filter-data`) with its own NetworkExtension
+configuration (`NEFilterManager`), so it runs whether the tunnel is up or not.
+The menu's **App Filter** item and the apps tab switch it; macOS asks once to
+allow sbr to filter network content. Only that build has it: iOS allows content
+filters only on supervised devices or through the Screen Time (Family Controls)
+entitlement, and a packet tunnel cannot tell which app sent a packet.
+
+Each new connection is put down to the app that opened it (the app a daemon
+acts for, where there is one) and to the processes above it. An app is known by
+its code signature, so its rule survives updates: the outermost bundle for an
+app and its helpers, the signing identifier for a signed tool (versioned names
+like Claude Code's change with each release), and otherwise the path with its
+version directories wildcarded. A tool is listed under the app it runs in, such
+as a terminal, or with no app above it under the outermost tool, such as a tmux
+server, and follows that one's rule until it has its own.
+
+With **Trip Mode** off every app is allowed and only counted. With it on, only
+allowed apps reach the network: the rest have new connections refused and open
+ones dropped. Name resolution, the network configuration daemons and sbr itself
+are always allowed, so trip mode cannot cut the Mac off from the network or the
+tunnel off from its servers.
+
+Totals come from the filter's statistics reports, per app and day, kept in the
+extension's container (`filter/firewall.json`, which the tunnel's own erase on
+deleting the active profile leaves alone) for the last 62 days with traffic: this
+month and the last, enough for a billing period that starts mid-month, and no
+more, since the record says which apps were used when. An app's traffic through
+sbr's tunnel crosses the network again as the tunnel's own connections, listed
+as the `sbr tunnel` app, so the metered totals subtract it from the app and
+count it once.
+
+Turning the filter off keeps its rules and totals for when it is turned on
+again. Removing its configuration while it runs deletes them, and "erase
+everything" does both: the filter forgets its rules and totals and deletes its
+record, then its configuration is removed, which deletes anything it saved in
+between. A filter that is off when erasing is started for that alone, with an
+`erase` key in its configuration's vendor configuration that has it delete its
+record before loading it, so trip mode has nothing to block while it runs. The
+key holds the time of the request and is ignored two minutes later, so a
+configuration an interrupted erase left behind does not erase again at the next
+start.
+
+The app reads and changes the filter over XPC on the extension's Mach service
+(`NEMachServiceName`, `<TEAM_ID>.cc.blit.sbr.tunnel`). Each side requires the
+other's code signature (the team, and the app's or the extension's identifier),
+since the filter runs as root and its answers name every app's traffic. The
+apps tab ends with what the filter has seen: connections, reports with byte
+counts and drops carried out, which tell a filter macOS is not feeding from a
+quiet Mac. `log stream --predicate 'subsystem == "cc.blit.sbr.mac.tunnel" AND
+category == "filter"'` shows its decisions.
+
 ## Profiles
 
 A profile is a sing-box config. Remote profiles keep their URL and re-download
