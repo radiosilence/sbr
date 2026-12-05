@@ -290,7 +290,7 @@ brew install --cask radiosilence/tap/sbr
 
 or download `sbr-<version>.dmg` from the [latest release](https://github.com/radiosilence/sbr/releases/latest) and drag sbr to Applications. Either way, approve the network extension under System Settings › General › Login Items & Extensions on first connect. macOS 26 or later. The cask moves to a release once its disk image is notarised, which can lag the release by Apple's queue.
 
-The Mac app also has an app filter, separate from the tunnel: it counts each app's traffic by the day and month, and its app firewall lets only the apps you tick reach the network, for a Mac on a metered connection such as a phone's hotspot. Tools follow the app they run in, so allowing a terminal allows what runs in it. See apple/App/README.md, "App filter".
+The Mac app also has an app filter, separate from the tunnel: it counts each app's traffic by the day and month, and its app firewall lets only the apps you tick reach the network, for a Mac on a metered connection such as a phone's hotspot. Tools follow the app they run in, so allowing a terminal allows what runs in it. See apple/App/README.md, "App filter". Its App Intents and the `sbrctl` helper inside the app drive the filter, the tunnel and the logs from Shortcuts and scripts, and a rule can be set to lapse after a given time (apple/App/README.md, "Automation on the Mac").
 
 ## CI
 

@@ -64,21 +64,10 @@ fn demo() -> bool {
     std::env::var_os("SBR_GUI_DEMO").is_some()
 }
 
-/// The extension's XPC service, which answers only sbr's app; the app in
-/// turn talks only to sbr's extension, signed by the same team. The team is
-/// the app's own signature's, or else its app group's prefix, which on
-/// macOS is the team.
+/// The extension's XPC service, which answers only sbr's app and `sbrctl`;
+/// the app in turn talks only to sbr's extension, signed by the same team.
 fn client() -> Option<xpc::Client> {
-    let group = NSBundle::mainBundle()
-        .objectForInfoDictionaryKey(&NSString::from_str("SbrAppGroup"))?
-        .downcast::<NSString>()
-        .ok()?
-        .to_string();
-    let extension = crate::ne::tunnel_bundle_id()?;
-    let team = sbr_filter::process::own_signing()
-        .team
-        .or_else(|| group.split('.').next().map(str::to_owned))?;
-    xpc::Client::new(&format!("{group}.tunnel"), &xpc::requirement(&team, &extension)).ok()
+    sbr_control::xpc::client(&NSBundle::mainBundle()).ok()
 }
 
 impl Firewall {
@@ -124,8 +113,16 @@ impl Firewall {
     /// Turns the filter on or off. Turning it on the first time asks the
     /// user to allow sbr to filter network content.
     pub fn set_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.busy || !supported() || self.demo {
-            return;
+        self.enable(on, cx).detach();
+    }
+
+    /// `set_enabled`, for an App Intent to wait on: whether it went through.
+    pub fn enable(&mut self, on: bool, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if self.busy {
+            return Task::ready(Err("the app filter is being changed".into()));
+        }
+        if !supported() || self.demo {
+            return Task::ready(Err("this build has no app filter".into()));
         }
         self.busy = true;
         self.error = None;
@@ -134,9 +131,9 @@ impl Firewall {
             let result = save(on).await;
             let _ = this.update(cx, |f, cx| {
                 f.busy = false;
-                match result {
+                match &result {
                     Ok(()) => f.enabled = Some(on),
-                    Err(e) => f.error = Some(e),
+                    Err(e) => f.error = Some(e.clone()),
                 }
                 if !on {
                     f.snapshot = None;
@@ -144,8 +141,22 @@ impl Firewall {
                 f.repoll(cx);
                 cx.notify();
             });
+            result
         })
-        .detach();
+    }
+
+    /// The extension's XPC client, for App Intents to run `sbr-control`'s
+    /// commands with; none in a build without the filter.
+    pub fn client(&self) -> Option<Arc<xpc::Client>> {
+        self.client.clone()
+    }
+
+    /// Asks the filter for its state again, after something other than
+    /// this model changed it.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.enabled == Some(true) {
+            self.change(FirewallRequest::Snapshot {}, cx);
+        }
     }
 
     /// Part of erasing everything: the filter forgets its rules and totals
@@ -313,6 +324,7 @@ impl Firewall {
             FirewallRequest::SetAllowed {
                 app: key.to_owned(),
                 allowed: rule,
+                for_secs: None,
             },
             cx,
         );

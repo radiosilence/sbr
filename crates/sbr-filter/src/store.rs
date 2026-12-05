@@ -29,6 +29,19 @@ pub struct Saved {
     /// The app each bare executable's key is the same program as.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, String>,
+    /// Rules set for a while, by app key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expiring: BTreeMap<String, Expiry>,
+}
+
+/// A rule set for a while: when it lapses, and the rule it replaced, which
+/// comes back then.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Expiry {
+    /// Unix milliseconds: wall-clock time, so it holds across restarts.
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<bool>,
 }
 
 impl Default for Saved {
@@ -40,6 +53,7 @@ impl Default for Saved {
             known: BTreeMap::new(),
             days: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            expiring: BTreeMap::new(),
         }
     }
 }

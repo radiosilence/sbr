@@ -12,6 +12,12 @@
 //! services are, unless it moves a lot of data. An app nothing decides is
 //! blocked. Essential apps are never blocked.
 //!
+//! **Expiring rules.** A rule set for a while remembers the rule it
+//! replaced, which comes back when it lapses. The engine lifts it itself,
+//! on the extension's tick and before any decision, so a block set by a
+//! script cannot outlive the script; the expiry is wall-clock time and is
+//! saved, so it holds across restarts.
+//!
 //! **Totals.** Statistics reports carry each flow's bytes so far; the
 //! difference since the last report is added to the flow's app, to the
 //! second it arrived in (for rates and history) and to the day (for today's
@@ -26,7 +32,7 @@ use crate::proto::{
     AppEntry, AppKind, Diagnostics, FirewallRequest, FirewallResponse, FirewallSnapshot, FlowEntry, Rate, Totals, Usage,
 };
 use crate::services::{self, Group};
-use crate::store::{Meta, Saved};
+use crate::store::{Expiry, Meta, Saved};
 
 /// The time, as the engine needs it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,7 +128,9 @@ pub struct Engine {
     known: BTreeMap<String, Meta>,
     days: BTreeMap<u32, BTreeMap<String, [u64; 4]>>,
     aliases: BTreeMap<String, String>,
-    /// Open flows an alias left blocked, for the extension to drop.
+    expiring: BTreeMap<String, Expiry>,
+    /// Open flows an alias or a lapsed rule left blocked, for the extension
+    /// to drop.
     drops: Vec<FlowId>,
     apps: HashMap<String, AppState>,
     flows: HashMap<FlowId, FlowState>,
@@ -140,6 +148,7 @@ impl Engine {
             known: saved.known,
             days: saved.days,
             aliases: saved.aliases,
+            expiring: saved.expiring,
             drops: Vec::new(),
             apps: HashMap::new(),
             flows: HashMap::new(),
@@ -157,6 +166,7 @@ impl Engine {
     /// its app and forgotten.
     pub fn open(&mut self, mut flow: NewFlow, now: Now) -> bool {
         self.diagnostics.flows += 1;
+        self.expire(now);
         for id in &flow.chain {
             if let Some(signed) = &id.signed {
                 self.remember(id);
@@ -428,8 +438,11 @@ impl Engine {
     /// Notes that `signed`, a bare executable's key, is the app `key`, and
     /// moves what was kept under it to the app: its totals, the flows and
     /// apps that refer to it, and a block, which the app takes unless it has
-    /// a rule. An allow is not moved, since it would let the whole app and
-    /// what runs in it through. The first app to claim a key keeps it.
+    /// a rule or a rule set for a while of its own. An allow is not moved,
+    /// since it would let the whole app and what runs in it through. A rule
+    /// set for a while moves the same way twice over: the block it is now,
+    /// and the block it will lapse back to. The first app to claim a key
+    /// keeps it.
     fn alias(&mut self, signed: &str, key: &str, now: Now) {
         if signed == key || self.aliases.contains_key(signed) {
             return;
@@ -437,8 +450,24 @@ impl Engine {
         self.aliases.insert(signed.to_owned(), key.to_owned());
         self.dirty = true;
         self.known.remove(signed);
-        if self.rules.remove(signed) == Some(false) {
-            self.rules.entry(key.to_owned()).or_insert(false);
+        let expiry = self.expiring.remove(signed);
+        let rule = self.rules.remove(signed);
+        if !self.rules.contains_key(key) && !self.expiring.contains_key(key) {
+            let block = |r: Option<bool>| (r == Some(false)).then_some(false);
+            let now_rule = block(rule);
+            set_rule(&mut self.rules, key, now_rule);
+            if let Some(x) = expiry {
+                let later = block(x.previous);
+                if later != now_rule {
+                    self.expiring.insert(
+                        key.to_owned(),
+                        Expiry {
+                            at: x.at,
+                            previous: later,
+                        },
+                    );
+                }
+            }
         }
         for apps in self.days.values_mut() {
             if let Some(old) = apps.remove(signed) {
@@ -489,14 +518,51 @@ impl Engine {
         self.drops.extend(blocked);
     }
 
-    /// Sets an app's own rule; answers the open flows that must now drop.
-    pub fn set_allowed(&mut self, key: &str, allowed: Option<bool>, now: Now) -> Vec<FlowId> {
-        match allowed {
-            Some(a) => self.rules.insert(key.to_owned(), a),
-            None => self.rules.remove(key),
-        };
+    /// Sets an app's own rule, for `for_secs` or for good; answers the open
+    /// flows that must now drop. A rule set for a while replaces any other
+    /// such rule of the app's, but what comes back when it lapses is still
+    /// the rule from before the first.
+    pub fn set_allowed(&mut self, key: &str, allowed: Option<bool>, for_secs: Option<u64>, now: Now) -> Vec<FlowId> {
+        match for_secs {
+            Some(secs) => {
+                let previous = match self.expiring.get(key) {
+                    Some(x) => x.previous,
+                    None => self.rules.get(key).copied(),
+                };
+                let at = now
+                    .unix_ms
+                    .saturating_add(i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+                self.expiring.insert(key.to_owned(), Expiry { at, previous });
+            }
+            None => {
+                self.expiring.remove(key);
+            }
+        }
+        set_rule(&mut self.rules, key, allowed);
         self.dirty = true;
         self.enforce(now)
+    }
+
+    /// Puts back the rules that lapsed by `now`; the open flows that must
+    /// drop as a result are left for `take_drops`. Answers whether any did.
+    pub fn expire(&mut self, now: Now) -> bool {
+        if !self.expiring.values().any(|x| x.at <= now.unix_ms) {
+            return false;
+        }
+        let lapsed: Vec<(String, Expiry)> = self
+            .expiring
+            .iter()
+            .filter(|(_, x)| x.at <= now.unix_ms)
+            .map(|(k, x)| (k.clone(), *x))
+            .collect();
+        for (key, x) in lapsed {
+            self.expiring.remove(&key);
+            set_rule(&mut self.rules, &key, x.previous);
+        }
+        self.dirty = true;
+        let blocked = self.enforce(now);
+        self.drops.extend(blocked);
+        true
     }
 
     pub fn set_trip(&mut self, on: bool, now: Now) -> Vec<FlowId> {
@@ -547,7 +613,8 @@ impl Engine {
 
     /// Answers a request from the app, with the flows to drop.
     pub fn handle(&mut self, request: FirewallRequest, now: Now) -> (FirewallResponse, Vec<FlowId>) {
-        let mut drops = Vec::new();
+        self.expire(now);
+        let mut drops = self.take_drops();
         let mut response = FirewallResponse::default();
         match request {
             FirewallRequest::Snapshot {} => {}
@@ -555,10 +622,14 @@ impl Engine {
                 response.flows = Some(self.flows_of(&app, now));
                 return (response, drops);
             }
-            FirewallRequest::SetAllowed { app, allowed } => drops = self.set_allowed(&app, allowed, now),
-            FirewallRequest::SetTrip { on } => drops = self.set_trip(on, now),
-            FirewallRequest::SetServices { on } => drops = self.set_services(on, now),
+            FirewallRequest::SetAllowed { app, allowed, for_secs } => {
+                drops.extend(self.set_allowed(&app, allowed, for_secs, now))
+            }
+            FirewallRequest::SetTrip { on } => drops.extend(self.set_trip(on, now)),
+            FirewallRequest::SetServices { on } => drops.extend(self.set_services(on, now)),
             FirewallRequest::ResetSession {} => self.reset_session(now),
+            // Answered by the extension, which keeps the log lines.
+            FirewallRequest::Logs {} => return (response, drops),
             FirewallRequest::Erase {} => *self = Engine::new(Saved::default(), now),
         }
         response.snapshot = Some(self.snapshot(now));
@@ -674,6 +745,7 @@ impl Engine {
                 ),
                 parent,
                 rule: self.rules.get(key).copied(),
+                expires: self.expiring.get(key).map(|x| x.at),
                 allowed: essential || allowed,
                 decided_by,
                 inherited: self.inherit(key, &chain).0,
@@ -769,8 +841,16 @@ impl Engine {
             known: self.known.clone(),
             days: self.days.clone(),
             aliases: self.aliases.clone(),
+            expiring: self.expiring.clone(),
         })
     }
+}
+
+fn set_rule(rules: &mut BTreeMap<String, bool>, key: &str, allowed: Option<bool>) {
+    match allowed {
+        Some(a) => rules.insert(key.to_owned(), a),
+        None => rules.remove(key),
+    };
 }
 
 fn usage(u: [u64; 4]) -> Usage {
@@ -832,7 +912,7 @@ mod tests {
         );
         e.set_trip(true, now(1));
         assert!(!e.open(flow(2, &[&curl]), now(1)), "nothing allows curl");
-        e.set_allowed(&curl.key, Some(true), now(2));
+        e.set_allowed(&curl.key, Some(true), None, now(2));
         assert!(e.open(flow(3, &[&curl]), now(2)));
         let snap = e.snapshot(now(3));
         let entry = snap.apps.iter().find(|a| a.key == curl.key).unwrap();
@@ -871,7 +951,7 @@ mod tests {
         let snap = e.snapshot(now(1));
         let c = snap.apps.iter().find(|a| a.key == claude.key).unwrap();
         assert_eq!(c.parent.as_deref(), Some(tmux.key.as_str()));
-        e.set_allowed(&tmux.key, Some(true), now(2));
+        e.set_allowed(&tmux.key, Some(true), None, now(2));
         e.set_trip(true, now(2));
         assert!(e.open(flow(2, &chain), now(3)), "allowing tmux allows what runs in it");
     }
@@ -884,7 +964,7 @@ mod tests {
         let herdr = id("2W9652Q7QR/Herdr Core.app", AppKind::App);
         let launcher = id("2W9652Q7QR/dev.herdr.core", AppKind::Tool);
         e.set_trip(true, now(0));
-        e.set_allowed(&herdr.key, Some(true), now(0));
+        e.set_allowed(&herdr.key, Some(true), None, now(0));
         let chain = [&claude, &zsh, &claude, &herdr, &launcher];
         assert!(e.open(flow(1, &chain), now(1)));
         let snap = e.snapshot(now(1));
@@ -897,12 +977,12 @@ mod tests {
 
         // Its own rule beats the parent's, and blocking drops its flows.
         assert!(!e.dropping(1));
-        let drops = e.set_allowed(&claude.key, Some(false), now(2));
+        let drops = e.set_allowed(&claude.key, Some(false), None, now(2));
         assert_eq!(drops, vec![1]);
         assert!(e.dropping(1));
         assert!(!e.open(flow(2, &chain), now(2)));
         // Unallowing the parent drops nothing more: its own rule decides.
-        assert!(e.set_allowed(&herdr.key, Some(false), now(3)).is_empty());
+        assert!(e.set_allowed(&herdr.key, Some(false), None, now(3)).is_empty());
     }
 
     #[test]
@@ -913,7 +993,7 @@ mod tests {
             ..id("apple/com.apple.mDNSResponder", AppKind::System)
         };
         e.set_trip(true, now(0));
-        e.set_allowed(&dns.key, Some(false), now(0));
+        e.set_allowed(&dns.key, Some(false), None, now(0));
         assert!(e.open(flow(1, &[&dns]), now(0)));
         assert!(e.set_trip(true, now(1)).is_empty());
     }
@@ -931,6 +1011,7 @@ mod tests {
             FirewallRequest::SetAllowed {
                 app: app.key.clone(),
                 allowed: Some(false),
+                for_secs: None,
             },
             now(2),
         );
@@ -952,6 +1033,7 @@ mod tests {
                 FirewallRequest::SetAllowed {
                     app: app.key.clone(),
                     allowed: Some(allowed),
+                    for_secs: None,
                 },
                 now(1),
             );
@@ -976,7 +1058,7 @@ mod tests {
         let claude = id("T/claude", AppKind::Tool);
         e.open(flow(1, &[&bare]), now(0));
         e.counts(1, Usage { up: 10, down: 100 }, None, now(1));
-        e.set_allowed(&bare.key, Some(false), now(1));
+        e.set_allowed(&bare.key, Some(false), None, now(1));
         // The bundled copy, started by the bare one, shows they are one app.
         e.open(flow(2, &[&claude, &bundled, &bare]), now(2));
         e.open(flow(3, &[&bare]), now(2));
@@ -1014,7 +1096,7 @@ mod tests {
             ..id("T/Herdr Core.app", AppKind::App)
         };
         e.set_trip(true, now(0));
-        e.set_allowed(&bare.key, Some(true), now(0));
+        e.set_allowed(&bare.key, Some(true), None, now(0));
         assert!(e.open(flow(1, &[&bare]), now(0)));
         assert!(!e.open(flow(2, &[&bundled]), now(1)), "the app has no rule");
         assert_eq!(e.take_drops(), vec![1], "the launcher's flow is the app's now");
@@ -1052,12 +1134,12 @@ mod tests {
         assert!(group.group && !group.allowed && group.name == services::UPDATES.name);
         assert_eq!(entry(&nslookup.key).parent.as_deref(), Some(terminal.key.as_str()));
 
-        e.set_allowed(services::UPDATES.key, Some(true), now(1));
+        e.set_allowed(services::UPDATES.key, Some(true), None, now(1));
         assert!(
             e.open(flow(5, &[&updates]), now(1)),
             "a ticked group lets its services through"
         );
-        e.set_allowed(&updates.key, Some(false), now(1));
+        e.set_allowed(&updates.key, Some(false), None, now(1));
         assert!(!e.open(flow(6, &[&updates]), now(1)), "a service's own rule wins");
 
         let drops = e.set_services(false, now(2));
@@ -1077,6 +1159,7 @@ mod tests {
             FirewallRequest::SetAllowed {
                 app: app.key.clone(),
                 allowed: Some(false),
+                for_secs: None,
             },
             now(2),
         );
@@ -1180,7 +1263,7 @@ mod tests {
         let app = id("T/app.app", AppKind::App);
         e.open(flow(1, &[&app]), now(0));
         e.counts(1, Usage { up: 5, down: 50 }, None, now(1));
-        e.set_allowed(&app.key, Some(true), now(1));
+        e.set_allowed(&app.key, Some(true), None, now(1));
         e.set_trip(true, now(1));
         let saved = e.save().expect("dirty");
         assert!(e.save().is_none(), "nothing changed since");
@@ -1207,5 +1290,182 @@ mod tests {
         e.close(7, Usage::default(), now(2));
         assert_eq!(e.diagnostics.drops_requested, 1);
         assert_eq!(e.diagnostics.drops_closed, 1);
+    }
+
+    #[test]
+    fn a_rule_set_for_a_while_puts_the_one_before_back() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let leech = id("path:/opt/homebrew/bin/leech", AppKind::Tool);
+        let ssh = id("apple/com.apple.ssh", AppKind::System);
+        e.set_trip(true, now(0));
+        e.set_allowed(&leech.key, Some(true), None, now(0));
+        assert!(e.open(flow(1, &[&ssh, &leech]), now(0)));
+        let drops = e.set_allowed(&leech.key, Some(false), Some(600), now(1));
+        assert_eq!(drops, vec![1], "what runs under it drops too");
+        assert!(!e.open(flow(2, &[&ssh, &leech]), now(2)));
+        let entry = e
+            .snapshot(now(2))
+            .apps
+            .into_iter()
+            .find(|a| a.key == leech.key)
+            .unwrap();
+        assert_eq!(entry.rule, Some(false));
+        assert_eq!(entry.expires, Some(now(601).unix_ms));
+
+        assert!(!e.expire(now(600)), "not yet");
+        assert!(e.expire(now(601)));
+        assert!(e.take_drops().is_empty());
+        assert!(e.open(flow(3, &[&ssh, &leech]), now(601)), "the allow is back");
+        let entry = e
+            .snapshot(now(602))
+            .apps
+            .into_iter()
+            .find(|a| a.key == leech.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (Some(true), None));
+    }
+
+    #[test]
+    fn a_lapsing_allow_drops_what_it_let_through() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let curl = id("path:/usr/bin/curl", AppKind::Tool);
+        e.set_trip(true, now(0));
+        e.handle(
+            FirewallRequest::SetAllowed {
+                app: curl.key.clone(),
+                allowed: Some(true),
+                for_secs: Some(60),
+            },
+            now(0),
+        );
+        assert!(e.open(flow(1, &[&curl]), now(1)));
+        // A new flow after the expiry is decided on the rule from before,
+        // and the open one is handed over to be dropped.
+        assert!(!e.open(flow(2, &[&curl]), now(61)));
+        assert_eq!(e.take_drops(), vec![1]);
+        assert_eq!(e.snapshot(now(61)).apps[0].rule, None);
+    }
+
+    #[test]
+    fn a_rule_for_good_cancels_the_expiry_and_a_second_keeps_the_first_rule() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.set_allowed(&app.key, Some(true), None, now(0));
+        e.set_allowed(&app.key, Some(false), Some(10), now(0));
+        e.set_allowed(&app.key, None, Some(100), now(5));
+        assert!(e.expire(now(105)));
+        assert_eq!(
+            e.snapshot(now(105)).apps[0].rule,
+            Some(true),
+            "the rule from before the first"
+        );
+
+        e.set_allowed(&app.key, Some(false), Some(10), now(200));
+        e.set_allowed(&app.key, Some(false), None, now(201));
+        assert!(!e.expire(now(300)));
+        let entry = &e.snapshot(now(300)).apps[0];
+        assert_eq!((entry.rule, entry.expires), (Some(false), None));
+    }
+
+    #[test]
+    fn an_expiry_survives_a_restart() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let app = id("T/app.app", AppKind::App);
+        e.set_trip(true, now(0));
+        e.set_allowed(&app.key, Some(true), None, now(0));
+        e.set_allowed(&app.key, Some(false), Some(60), now(0));
+        let saved = e.save().unwrap();
+        assert_eq!(saved.expiring[&app.key].at, now(60).unix_ms);
+        assert_eq!(saved.expiring[&app.key].previous, Some(true));
+
+        // Restarted before it lapses: still blocked until then.
+        let restarted = |s: &Saved| Engine::new(s.clone(), now(30));
+        let mut e = restarted(&saved);
+        assert!(!e.open(flow(1, &[&app]), now(30)));
+        let (r, _) = e.handle(FirewallRequest::Snapshot {}, now(59));
+        assert_eq!(r.snapshot.unwrap().apps[0].rule, Some(false));
+        let (r, _) = e.handle(FirewallRequest::Snapshot {}, now(60));
+        assert_eq!(r.snapshot.unwrap().apps[0].rule, Some(true));
+        assert!(e.save().unwrap().expiring.is_empty());
+
+        // Restarted after it lapsed, with the monotonic clock back at zero:
+        // lifted at the first decision.
+        let mut e = restarted(&saved);
+        let mut later = now(90);
+        later.mono_ms = 0;
+        assert!(e.open(flow(2, &[&app]), later));
+    }
+
+    #[test]
+    fn a_timed_allow_over_a_block_on_a_bare_copy_lapses_back_to_the_block_on_its_app() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        e.set_trip(true, now(0));
+        e.set_allowed(&bare.key, Some(false), None, now(0));
+        e.set_allowed(&bare.key, Some(true), Some(60), now(1));
+        // Aliased mid-way: the allow stays behind, the block it lapses to
+        // goes with the app.
+        e.open(flow(1, &[&bundled]), now(30));
+        let entry = e
+            .snapshot(now(30))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (None, Some(now(61).unix_ms)));
+        assert!(e.expire(now(61)));
+        let entry = e
+            .snapshot(now(61))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (Some(false), None));
+        assert!(!e.open(flow(2, &[&bundled]), now(62)));
+    }
+
+    #[test]
+    fn an_app_keeps_its_own_timed_rule_when_a_bare_copy_is_aliased_to_it() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        e.set_allowed(&bundled.key, None, Some(100), now(0));
+        e.set_allowed(&bare.key, Some(false), Some(10), now(0));
+        e.open(flow(1, &[&bundled]), now(1));
+        let entry = e
+            .snapshot(now(1))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (None, Some(now(100).unix_ms)));
+    }
+
+    #[test]
+    fn an_expiring_block_follows_a_bare_copy_to_its_app() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        e.set_allowed(&bare.key, Some(false), Some(60), now(0));
+        e.open(flow(1, &[&bundled]), now(1));
+        let entry = e
+            .snapshot(now(1))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (Some(false), Some(now(60).unix_ms)));
+        e.expire(now(60));
+        assert!(e.snapshot(now(60)).apps.iter().all(|a| a.rule.is_none()));
     }
 }
