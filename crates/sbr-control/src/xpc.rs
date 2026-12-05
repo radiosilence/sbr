@@ -1,7 +1,9 @@
 //! The extension's XPC service, as the app and `sbrctl` reach it: the Mach
 //! service and the extension's signing identifier come from the app's
-//! Info.plist, and the team from the caller's own signature (or else the
-//! app group's prefix, which on macOS is the team).
+//! Info.plist (`SBR_TUNNEL_BUNDLE_ID` overrides the extension's, for an
+//! unbundled development run of the app), and the team from the caller's
+//! own signature (or else the app group's prefix, which on macOS is the
+//! team).
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -24,10 +26,14 @@ pub fn client(bundle: &NSBundle) -> Result<Client, String> {
             .objectForInfoDictionaryKey(&NSString::from_str(key))
             .and_then(|s| s.downcast::<NSString>().ok())
             .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("the app's Info.plist has no {key}: not the Developer ID build"))
     };
     let group = info("SbrAppGroup")?;
-    let extension = info("SbrTunnelBundleIdentifier")?;
+    let extension = match std::env::var("SBR_TUNNEL_BUNDLE_ID") {
+        Ok(id) if !id.is_empty() => id,
+        _ => info("SbrTunnelBundleIdentifier")?,
+    };
     let team = sbr_filter::process::own_signing()
         .team
         .or_else(|| group.split('.').next().map(str::to_owned))

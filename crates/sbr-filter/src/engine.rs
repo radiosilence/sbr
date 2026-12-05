@@ -438,8 +438,11 @@ impl Engine {
     /// Notes that `signed`, a bare executable's key, is the app `key`, and
     /// moves what was kept under it to the app: its totals, the flows and
     /// apps that refer to it, and a block, which the app takes unless it has
-    /// a rule. An allow is not moved, since it would let the whole app and
-    /// what runs in it through. The first app to claim a key keeps it.
+    /// a rule or a rule set for a while of its own. An allow is not moved,
+    /// since it would let the whole app and what runs in it through. A rule
+    /// set for a while moves the same way twice over: the block it is now,
+    /// and the block it will lapse back to. The first app to claim a key
+    /// keeps it.
     fn alias(&mut self, signed: &str, key: &str, now: Now) {
         if signed == key || self.aliases.contains_key(signed) {
             return;
@@ -448,10 +451,22 @@ impl Engine {
         self.dirty = true;
         self.known.remove(signed);
         let expiry = self.expiring.remove(signed);
-        if self.rules.remove(signed) == Some(false) && !self.rules.contains_key(key) {
-            self.rules.insert(key.to_owned(), false);
+        let rule = self.rules.remove(signed);
+        if !self.rules.contains_key(key) && !self.expiring.contains_key(key) {
+            let block = |r: Option<bool>| (r == Some(false)).then_some(false);
+            let now_rule = block(rule);
+            set_rule(&mut self.rules, key, now_rule);
             if let Some(x) = expiry {
-                self.expiring.insert(key.to_owned(), Expiry { previous: None, ..x });
+                let later = block(x.previous);
+                if later != now_rule {
+                    self.expiring.insert(
+                        key.to_owned(),
+                        Expiry {
+                            at: x.at,
+                            previous: later,
+                        },
+                    );
+                }
             }
         }
         for apps in self.days.values_mut() {
@@ -1379,6 +1394,58 @@ mod tests {
         let mut later = now(90);
         later.mono_ms = 0;
         assert!(e.open(flow(2, &[&app]), later));
+    }
+
+    #[test]
+    fn a_timed_allow_over_a_block_on_a_bare_copy_lapses_back_to_the_block_on_its_app() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        e.set_trip(true, now(0));
+        e.set_allowed(&bare.key, Some(false), None, now(0));
+        e.set_allowed(&bare.key, Some(true), Some(60), now(1));
+        // Aliased mid-way: the allow stays behind, the block it lapses to
+        // goes with the app.
+        e.open(flow(1, &[&bundled]), now(30));
+        let entry = e
+            .snapshot(now(30))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (None, Some(now(61).unix_ms)));
+        assert!(e.expire(now(61)));
+        let entry = e
+            .snapshot(now(61))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (Some(false), None));
+        assert!(!e.open(flow(2, &[&bundled]), now(62)));
+    }
+
+    #[test]
+    fn an_app_keeps_its_own_timed_rule_when_a_bare_copy_is_aliased_to_it() {
+        let mut e = Engine::new(Saved::default(), now(0));
+        let bare = id("T/dev.herdr.core", AppKind::Tool);
+        let bundled = Identity {
+            signed: Some(bare.key.clone()),
+            ..id("T/Herdr Core.app", AppKind::App)
+        };
+        e.set_allowed(&bundled.key, None, Some(100), now(0));
+        e.set_allowed(&bare.key, Some(false), Some(10), now(0));
+        e.open(flow(1, &[&bundled]), now(1));
+        let entry = e
+            .snapshot(now(1))
+            .apps
+            .into_iter()
+            .find(|a| a.key == bundled.key)
+            .unwrap();
+        assert_eq!((entry.rule, entry.expires), (None, Some(now(100).unix_ms)));
     }
 
     #[test]

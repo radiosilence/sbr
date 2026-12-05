@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use koan_kit::app::*;
-use sbr_control::{Command, FilterChange, OutboundGroup, Outbounds, Outcome, Profile, Profiles, TunnelState, reply};
+use sbr_control::{
+    Command, FilterChange, OutboundGroup, Outbounds, Outcome, Profile, Profiles, Status as Overview, TunnelState, reply,
+};
 
 use crate::Models;
 use crate::ne::Status;
@@ -104,6 +106,7 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
             Ok(Outcome::Filter(FilterChange { on }))
         }
         Command::SetTunnel { on } => set_tunnel(on, models, cx).await,
+        Command::Tunnel {} => Ok(Outcome::Tunnel(tunnel_state(models, cx))),
         Command::Profiles {} => Ok(Outcome::Profiles(profiles(models, cx))),
         Command::SelectProfile { profile } => {
             let id = models.profiles.read_with(cx, |p, _| {
@@ -149,11 +152,20 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
             Ok(Outcome::Outbounds(selectable(&groups)))
         }
         command => {
-            let client = models
-                .firewall
-                .read_with(cx, |f, _| f.client())
-                .ok_or("this build has no app filter")?;
             let status = matches!(command, Command::Status { .. });
+            let (client, enabled) = models.firewall.read_with(cx, |f, _| (f.client(), f.enabled));
+            // The status needs no answer from an extension that has none to
+            // give: the tunnel's half is the app's own.
+            let without_filter = match (&client, enabled) {
+                (None, _) => Some(Overview::unreachable("this build has no app filter".into())),
+                (Some(_), Some(false)) => Some(Overview::filter_off()),
+                _ => None,
+            };
+            if status && let Some(mut s) = without_filter {
+                s.tunnel = Some(tunnel_state(models, cx));
+                return Ok(Outcome::Status(s));
+            }
+            let client = client.ok_or("this build has no app filter")?;
             let changes = !status && !matches!(command, Command::Logs { .. });
             let result = cx
                 .background_spawn(async move { sbr_control::run(&*client, command) })
@@ -190,8 +202,11 @@ fn tunnel_state(models: &Models, cx: &mut AsyncApp) -> TunnelState {
 }
 
 /// Connects or disconnects as the menu does, then waits for the tunnel to
-/// get there, or to fail.
+/// get there, or to fail. On the Mac a connect goes through the VPN
+/// configuration (`install::Vpn`), which reports its failures, and a system
+/// extension still to be allowed, as its own.
 async fn set_tunnel(on: bool, models: &Models, cx: &mut AsyncApp) -> Result<Outcome, String> {
+    models.vpn.update(cx, |v, cx| v.dismiss_error(cx));
     models.tunnel.update(cx, |t, cx| {
         t.error = None;
         t.set_on(on, cx);
@@ -199,8 +214,12 @@ async fn set_tunnel(on: bool, models: &Models, cx: &mut AsyncApp) -> Result<Outc
     let started = Instant::now();
     loop {
         let (status, error) = models.tunnel.read_with(cx, |t, _| (t.status, t.error.clone()));
-        if let Some(e) = error {
+        let (vpn_error, approval) = models.vpn.read_with(cx, |v, _| (v.error.clone(), v.needs_approval));
+        if let Some(e) = error.or(vpn_error) {
             return Err(e);
+        }
+        if on && approval {
+            return Err(crate::install::sysext::APPROVAL_NEEDED.into());
         }
         if (on && status == Status::On) || (!on && matches!(status, Status::Off | Status::Invalid)) {
             return Ok(Outcome::Tunnel(tunnel_state(models, cx)));

@@ -233,6 +233,9 @@ struct SetAppRuleIntent: AppIntent {
     @Parameter(title: "For")
     var duration: Measurement<UnitDuration>?
 
+    /// The longest a rule may be set for, in seconds: a year.
+    static let longest: Double = 366 * 86400
+
     static var parameterSummary: some ParameterSummary {
         Summary("\(\.$rule) \(\.$app) for \(\.$duration)")
     }
@@ -240,9 +243,11 @@ struct SetAppRuleIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<FilteredAppEntity> {
         var command: [String: Any] = ["op": "setRule", "app": app.id, "rule": rule.rawValue]
         if let duration {
-            let secs = Int(duration.converted(to: .seconds).value.rounded())
-            guard secs > 0 else { throw SbrControl.Failure(message: "the duration is too short") }
-            command["forSecs"] = secs
+            let secs = duration.converted(to: .seconds).value.rounded()
+            guard secs.isFinite, secs >= 1, secs <= Self.longest else {
+                throw SbrControl.Failure(message: "the duration must be between a second and a year")
+            }
+            command["forSecs"] = Int(secs)
         }
         let change: SbrControl.RuleChange = try await SbrControl.run(command)
         return .result(value: FilteredAppEntity(change.app))
@@ -329,7 +334,8 @@ struct ToggleTunnelIntent: AppIntent {
     static let description = IntentDescription("Connect sbr if it is off, otherwise disconnect it.")
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let status = try await SbrControl.status().tunnel?.status ?? "off"
+        let tunnel: SbrControl.Tunnel = try await SbrControl.run(["op": "tunnel"])
+        let status = tunnel.status
         let on = ["on", "connecting", "reconnecting"].contains(status)
         return .result(value: try await setTunnel(!on))
     }

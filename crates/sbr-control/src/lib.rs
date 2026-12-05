@@ -56,6 +56,8 @@ pub enum Command {
     SetFilter { on: bool },
     /// Connects or disconnects the tunnel.
     SetTunnel { on: bool },
+    /// The tunnel's state, without asking the app filter.
+    Tunnel {},
     /// The profiles, and which is active.
     Profiles {},
     /// Makes a profile, by id or name, the one the tunnel runs.
@@ -78,6 +80,7 @@ impl Command {
             self,
             Command::SetFilter { .. }
                 | Command::SetTunnel { .. }
+                | Command::Tunnel {}
                 | Command::Profiles {}
                 | Command::SelectProfile { .. }
                 | Command::Outbounds {}
@@ -406,24 +409,37 @@ fn firewall_note(on: bool) -> &'static str {
     }
 }
 
-fn status(filter: &impl Ask, matching: Option<&str>) -> Status {
-    let off = |filter, reason: Option<String>, note: &str| Status {
-        filter,
-        reason,
-        firewall: None,
-        services: None,
-        note: note.into(),
-        tunnel: None,
-        apps: Vec::new(),
-    };
-    let snapshot = match filter.ask(&FirewallRequest::Snapshot {}) {
-        Err(e) => return off(FilterState::Unreachable, Some(e), "the extension did not answer"),
-        Ok(r) if r.error.as_deref() == Some(FILTER_OFF) => {
-            return off(FilterState::Off, None, "the app filter is off: nothing is filtered");
+impl Status {
+    /// The filter could not be asked, and why.
+    pub fn unreachable(reason: String) -> Self {
+        Status::without_filter(FilterState::Unreachable, Some(reason), "the extension did not answer")
+    }
+
+    /// The app filter is off.
+    pub fn filter_off() -> Self {
+        Status::without_filter(FilterState::Off, None, "the app filter is off: nothing is filtered")
+    }
+
+    fn without_filter(filter: FilterState, reason: Option<String>, note: &str) -> Self {
+        Status {
+            filter,
+            reason,
+            firewall: None,
+            services: None,
+            note: note.into(),
+            tunnel: None,
+            apps: Vec::new(),
         }
+    }
+}
+
+fn status(filter: &impl Ask, matching: Option<&str>) -> Status {
+    let snapshot = match filter.ask(&FirewallRequest::Snapshot {}) {
+        Err(e) => return Status::unreachable(e),
+        Ok(r) if r.error.as_deref() == Some(FILTER_OFF) => return Status::filter_off(),
         Ok(r) => match snapshot(r) {
             Ok(s) => s,
-            Err(e) => return off(FilterState::Unreachable, Some(e), "the extension did not answer"),
+            Err(e) => return Status::unreachable(e),
         },
     };
     let wanted = matching.map(str::to_lowercase);
@@ -468,15 +484,15 @@ fn rule_change(snapshot: &FirewallSnapshot, key: &str) -> RuleChange {
         blocked: 0,
         last_seen: 0,
     });
-    let note = if !snapshot.trip {
-        Some("the app firewall is off, so the rule takes effect only once it is on".to_owned())
-    } else if app.essential {
-        Some("an essential app is never blocked".to_owned())
-    } else if !known {
-        Some("the filter has not seen this key this month; the rule applies once it does".to_owned())
-    } else {
-        None
-    };
+    let notes: Vec<&str> = [
+        (!snapshot.trip).then_some("the app firewall is off, so the rule takes effect only once it is on"),
+        app.essential.then_some("an essential app is never blocked"),
+        (!known).then_some("the filter has not seen this key this month; the rule applies once it does"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
     RuleChange {
         app,
         firewall: snapshot.trip,
@@ -728,6 +744,8 @@ mod tests {
             panic!()
         };
         assert!(!r.known);
+        let note = r.note.unwrap();
+        assert!(note.contains("off") && note.contains("not seen"), "{note}");
         assert!(
             run(
                 &f,
