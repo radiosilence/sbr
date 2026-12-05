@@ -163,7 +163,20 @@ start.
 
 The app and `sbrctl` (see "Automation on the Mac") read and change the filter
 over XPC on the extension's Mach service (`NEMachServiceName`,
-`<TEAM_ID>.cc.blit.sbr.tunnel`). Each side requires the other's code signature:
+`<TEAM_ID>.cc.blit.sbr.tunnel.<build>`). The name changes with each build:
+after an upgrade macOS keeps the old extension until the next restart, and
+launchd keeps its service name registered to it, so a new extension reusing
+the name could not listen until then. The app and `sbrctl` read the name from
+the extension embedded in the app
+(`Contents/Library/SystemExtensions/cc.blit.sbr.mac.tunnel.systemextension`),
+the Info.plist the extension reads it from. Until macOS has activated that
+copy, the extension running is an older one, so they then try
+`<TEAM_ID>.cc.blit.sbr.tunnel`, the name builds before the change used; an
+older extension that already had a name per build is out of reach until the
+new one is activated, which a restart completes. A listener launchd refuses
+is logged at error level in the `filter` category and offered again, waiting
+longer each time up to five minutes, so it comes up once the old extension
+lets go of the name. Each side requires the other's code signature:
 the extension accepts the team with the app's identifier (`cc.blit.sbr.mac`) or
 `sbrctl`'s (`cc.blit.sbr.mac.ctl`), and they accept only the extension's, since
 the filter runs as root and its answers name every app's traffic. The extension
@@ -226,7 +239,10 @@ runs. A rule may name a key the filter has not seen yet; the answer says so
 
 Exit status: 0 done, 1 failed (the JSON error goes to stderr), 3 turning the
 app firewall on needs `--yes`. `status` succeeds with `"filter": "off"` or
-`"unreachable"` when the extension cannot answer, which also covers a copy of
+`"unreachable"` when the extension cannot answer, with why in `reason`
+(the services it asked for, a signature the extension refused, or the app
+having no filter). That covers an extension that is not running, an
+extension from another build that this app cannot reach, and a copy of
 `sbrctl` taken out of the app and re-signed, or run from a build signed by
 another team.
 

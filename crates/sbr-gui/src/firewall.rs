@@ -48,7 +48,8 @@ pub struct Firewall {
     /// The menu's apps in the order they had when it opened, so a line
     /// does not change app under the pointer.
     menu_order: Option<Vec<String>>,
-    client: Option<Arc<xpc::Client>>,
+    /// The extension's XPC client, or why there is none.
+    client: Result<Arc<xpc::Client>, String>,
     demo: bool,
     watchers: BTreeSet<Watcher>,
     poll: Option<Task<()>>,
@@ -66,8 +67,8 @@ fn demo() -> bool {
 
 /// The extension's XPC service, which answers only sbr's app and `sbrctl`;
 /// the app in turn talks only to sbr's extension, signed by the same team.
-fn client() -> Option<xpc::Client> {
-    sbr_control::xpc::client(&NSBundle::mainBundle()).ok()
+fn client() -> Result<xpc::Client, String> {
+    sbr_control::xpc::client(&NSBundle::mainBundle())
 }
 
 impl Firewall {
@@ -80,13 +81,16 @@ impl Firewall {
             snapshot: None,
             unreachable: None,
             menu_order: None,
-            client: None,
+            client: Err("this build has no app filter".into()),
             demo,
             watchers: BTreeSet::new(),
             poll: None,
         };
         if supported() && !demo {
             firewall.client = client().map(Arc::new);
+            if let Err(e) = &firewall.client {
+                firewall.unreachable = Some(e.clone());
+            }
             firewall.reload(cx);
         }
         firewall
@@ -146,8 +150,8 @@ impl Firewall {
     }
 
     /// The extension's XPC client, for App Intents to run `sbr-control`'s
-    /// commands with; none in a build without the filter.
-    pub fn client(&self) -> Option<Arc<xpc::Client>> {
+    /// commands with, or why there is none.
+    pub fn client(&self) -> Result<Arc<xpc::Client>, String> {
         self.client.clone()
     }
 
@@ -256,8 +260,9 @@ impl Firewall {
                 ..FirewallResponse::default()
             }));
         }
-        let Some(client) = self.client.clone() else {
-            return Task::ready(Err("this build cannot reach the app filter".into()));
+        let client = match self.client.clone() {
+            Ok(c) => c,
+            Err(e) => return Task::ready(Err(e)),
         };
         let body = match serde_json::to_vec(&request) {
             Ok(b) => b,
