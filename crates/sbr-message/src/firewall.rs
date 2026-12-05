@@ -1,11 +1,11 @@
-//! The messages between the app and sbr's content filter, which runs in the
+//! The messages between the app (or `sbrctl`) and sbr's content filter, which runs in the
 //! macOS system extension beside the tunnel. They travel over XPC on the
 //! extension's Mach service, as JSON, since the filter has no
 //! `sendProviderMessage` of its own and runs whether or not the tunnel does.
 
 use serde::{Deserialize, Serialize};
 
-/// App → filter.
+/// App or `sbrctl` → filter.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum FirewallRequest {
@@ -14,11 +14,16 @@ pub enum FirewallRequest {
     /// One app's open flows, its child processes' included.
     Flows { app: String },
     /// An app's own rule: allowed (true) or not (false) while the app firewall is
-    /// on. None removes it, so the app follows the one it runs under.
+    /// on. None removes it, so the app follows the one it runs under. With
+    /// `for_secs`, the filter puts back the rule the app had before once
+    /// that many seconds have passed, even across restarts; without it, the
+    /// rule stands and any pending expiry is cancelled.
     SetAllowed {
         app: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_secs: Option<u64>,
     },
     /// The app firewall: block every app that is not allowed.
     SetTrip { on: bool },
@@ -27,6 +32,11 @@ pub enum FirewallRequest {
     SetServices { on: bool },
     /// Zero the session totals.
     ResetSession {},
+    /// The extension's recent log lines, oldest first: the tunnel's, the
+    /// core's and the filter's, as `MM-dd HH:mm:ss level message`. Answered
+    /// whether or not the filter or the tunnel runs, as long as the
+    /// extension does.
+    Logs {},
     /// Forget every rule and total and turn the app firewall off. The filter
     /// deletes what it keeps on disk and saves nothing more until it next
     /// starts: part of erasing everything.
@@ -41,12 +51,18 @@ pub enum FirewallRequest {
 /// interrupted erase left behind does not erase again at a later start.
 pub const ERASE_ON_START: &str = "erase";
 
+/// The error the extension answers a filter request with while the filter
+/// is off.
+pub const FILTER_OFF: &str = "the app filter is off";
+
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct FirewallResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<FirewallSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flows: Option<Vec<FlowEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -132,6 +148,10 @@ pub struct AppEntry {
     /// Its own rule; none follows `parent`'s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<bool>,
+    /// When its own rule lapses and the one before comes back, in Unix
+    /// milliseconds; none for a rule that stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
     /// Whether the app firewall lets it through.
     pub allowed: bool,
     /// The app whose rule decided `allowed`, when not its own.

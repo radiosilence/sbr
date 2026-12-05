@@ -104,6 +104,10 @@ impl Tunnel {
         }
         logs::forward_core_logs();
         logs::tunnel().info(&format!("starting sbr {}", sbr_apple::api::version()));
+        // The log lines are asked for over the filter's XPC service, which
+        // the tunnel starts too when the filter is off.
+        #[cfg(target_os = "macos")]
+        crate::filter::listen();
         if erase {
             self.erasing.store(true, Ordering::SeqCst);
             self.erase();

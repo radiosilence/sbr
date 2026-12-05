@@ -4,8 +4,8 @@
 //! up). One request, one reply, each a JSON body as the dictionary's `body`.
 //!
 //! Each side checks the other's code signature: the extension runs as root
-//! and changes what the Mac may reach, so it answers only sbr's app; the app
-//! talks only to sbr's extension.
+//! and changes what the Mac may reach, so it answers only sbr's app and
+//! `sbrctl`, signed by the same team; they talk only to sbr's extension.
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,9 +78,13 @@ fn set_body(message: Object, bytes: &[u8]) {
 }
 
 /// A code-signing requirement: signed by Apple's chain for `team`, with
-/// signing identifier `identifier`.
-pub fn requirement(team: &str, identifier: &str) -> String {
-    format!(r#"anchor apple generic and certificate leaf[subject.OU] = "{team}" and identifier "{identifier}""#)
+/// one of `identifiers` as its signing identifier.
+pub fn requirement(team: &str, identifiers: &[&str]) -> String {
+    let ids: Vec<String> = identifiers.iter().map(|i| format!(r#"identifier "{i}""#)).collect();
+    format!(
+        r#"anchor apple generic and certificate leaf[subject.OU] = "{team}" and ({})"#,
+        ids.join(" or ")
+    )
 }
 
 /// The listening service; it lives as long as the process.
@@ -240,3 +244,14 @@ impl Client {
 // a mutex.
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn requirements_pin_the_team_and_name_each_identifier() {
+        assert_eq!(
+            super::requirement("T", &["a", "b"]),
+            r#"anchor apple generic and certificate leaf[subject.OU] = "T" and (identifier "a" or identifier "b")"#
+        );
+    }
+}

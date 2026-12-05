@@ -129,6 +129,8 @@ PLIST
   sysext="$app/Contents/Library/SystemExtensions/$bundle.mac.tunnel.systemextension"
 
   codesign --verify --deep --strict --verbose=2 "$app"
+  codesign -d --verbose=2 "$app/Contents/Helpers/sbrctl" 2>&1 | grep -qx "Identifier=$bundle.mac.ctl" \
+    || { echo "sbrctl is missing or not signed as $bundle.mac.ctl, so the extension will refuse it" >&2; exit 1; }
   codesign -d --entitlements - --xml "$sysext" 2>/dev/null | grep -q packet-tunnel-provider-systemextension \
     || { echo "the system extension is not signed with packet-tunnel-provider-systemextension" >&2; exit 1; }
   [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundlePackageType' "$sysext/Contents/Info.plist" 2>/dev/null)" = SYSX ] \

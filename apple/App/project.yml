@@ -7,7 +7,9 @@
 #   SbrTunnel                  their packet tunnel, as an app extension
 #                              (iOS, tvOS, and Mac App Store style on macOS)
 #                              whose provider is Rust (crates/sbr-tunnel-ext)
-#   SbrMac                     macOS Developer ID flavour of the same app ...
+#   SbrMac                     macOS Developer ID flavour of the same app, with
+#                              its App Intents (MacIntents/) and the sbrctl
+#                              helper in Contents/Helpers ...
 #   SbrTunnelSystemExtension   ... shipping the tunnel as a system extension
 #   SbrWidgets                 iOS 18+ Control Center toggle and the tunnel's
 #                              Live Activity, embedded in Sbr
@@ -28,6 +30,9 @@ settings:
     # Keychain access group shared by an app and its tunnel; profiles live
     # there. Under the team prefix, which every provisioning profile allows.
     SBR_KEYCHAIN_GROUP: $(AppIdentifierPrefix)$(SBR_BUNDLE_ID)
+    # sbrctl's signing identifier, which the system extension's XPC service
+    # accepts beside the Mac app's.
+    SBR_CTL_IDENTIFIER: $(SBR_BUNDLE_ID).mac.ctl
     SWIFT_VERSION: "5.9"
     # The tunnel extensions link the Rust provider (SbrTunnel.xcframework),
     # and with it what Rust's std, rustls and the provider use. A static
@@ -264,6 +269,7 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: Gui
+      - path: MacIntents
       - path: App/Assets.xcassets
     dependencies:
       - framework: ../SbrGui.xcframework
@@ -294,6 +300,10 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: $(inherited) $(SBR_GUI_MAC_LDFLAGS)
         ENABLE_HARDENED_RUNTIME: YES
+        # The App Intents call sbr-gui's sbr_gui_control.
+        SWIFT_OBJC_BRIDGING_HEADER: MacIntents/SbrControl.h
+        # The script below signs sbrctl, which needs the keychain.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
       configs:
         # Developer ID distribution (apple/macos-release.sh) signs with the
         # API-provisioned profiles.
@@ -301,6 +311,31 @@ targets:
           CODE_SIGN_STYLE: Manual
           CODE_SIGN_IDENTITY: Developer ID Application
           PROVISIONING_PROFILE_SPECIFIER: sbr mac Developer ID
+    # sbrctl (crates/sbr-control), built by apple/build-xcframework.sh, is
+    # copied into Contents/Helpers and signed with the app's identity under
+    # its own identifier, before Xcode signs the app around it.
+    postBuildScripts:
+      - name: Embed sbrctl
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/../build/sbrctl
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/sbrctl
+        script: |
+          set -eu
+          src="$SRCROOT/../build/sbrctl"
+          [ -f "$src" ] || { echo "error: apple/build/sbrctl is missing: run apple/build-xcframework.sh"; exit 1; }
+          dest="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          mkdir -p "$dest"
+          cp -f "$src" "$dest/sbrctl"
+          [ "${CODE_SIGNING_ALLOWED:-YES}" = NO ] && exit 0
+          identity="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+          if [ "$identity" = "-" ]; then
+            codesign --force --sign - --identifier "$SBR_CTL_IDENTIFIER" "$dest/sbrctl"
+          else
+            codesign --force --sign "$identity" --identifier "$SBR_CTL_IDENTIFIER" \
+              --options runtime --timestamp "$dest/sbrctl"
+          fi
 
   SbrTunnelSystemExtension:
     type: system-extension
@@ -323,8 +358,9 @@ targets:
         NSSystemExtensionUsageDescription: Routes this Mac's traffic through your sbr profile, and measures and filters it by app.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        # The app the content filter's XPC service answers.
+        # The app and the helper the content filter's XPC service answers.
         SbrAppIdentifier: $(SBR_BUNDLE_ID).mac
+        SbrCtlIdentifier: $(SBR_CTL_IDENTIFIER)
         NetworkExtension:
           NEMachServiceName: $(SBR_APP_GROUP).tunnel
           # Both providers run in the extension's one process.

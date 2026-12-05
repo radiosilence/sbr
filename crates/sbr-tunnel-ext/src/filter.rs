@@ -1,6 +1,7 @@
 //! The content filter (macOS): what NetworkExtension asks of
 //! `SbrFilterProvider` (`lib.rs`), answered by the firewall engine in
-//! `sbr-filter`, and the XPC service the app reads and changes it through.
+//! `sbr-filter`, and the XPC service the app and `sbrctl` read and change it
+//! through.
 //!
 //! **Verdicts.** A new flow is attributed to its app (the process that
 //! opened it, or the app it acted for) and the apps above it, and the engine
@@ -45,7 +46,10 @@ const ALL_BYTES: usize = usize::MAX;
 /// How often an attached flow reports its counts: as often as
 /// NetworkExtension offers, so each app's speed is current.
 const FREQUENCY: NEFilterReportFrequency = NEFilterReportFrequency::High;
-const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// How often rules set for a while are checked for having lapsed.
+const TICK: Duration = Duration::from_secs(1);
+/// Ticks between saves: thirty seconds.
+const SAVE_EVERY: u32 = 30;
 /// Processes remembered before the cache starts again.
 const CACHED: usize = 4096;
 
@@ -200,14 +204,21 @@ impl Filter {
             if lock(&self.engine).trip() { "on" } else { "off" }
         ));
         *lock(&CURRENT) = Some(self.clone());
-        listen(&self.own);
+        if let Some(dir) = store::private_dir() {
+            logs::keep_file(dir);
+        }
+        listen();
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new()
-            .name("sbr-filter-save".into())
+            .name("sbr-filter-tick".into())
             .spawn(move || {
-                loop {
-                    std::thread::sleep(SAVE_EVERY);
+                for tick in 1u32.. {
+                    std::thread::sleep(TICK);
                     let Some(filter) = weak.upgrade() else { return };
+                    filter.expire();
+                    if tick % SAVE_EVERY != 0 {
+                        continue;
+                    }
                     filter.save();
                     let forgotten = lock(&filter.engine).prune();
                     if !forgotten.is_empty() {
@@ -235,6 +246,21 @@ impl Filter {
         }
         self.save();
         lock(&self.flows).clear();
+    }
+
+    /// Puts back the rules set for a while that have lapsed, drops what
+    /// that blocks, and saves at once, so a restart cannot bring them back.
+    fn expire(&self) {
+        let drops = {
+            let mut engine = lock(&self.engine);
+            if !engine.expire(self.now()) {
+                return;
+            }
+            engine.take_drops()
+        };
+        logs::filter().notice("a rule set for a while lapsed");
+        self.drop_flows(&drops);
+        self.save();
     }
 
     /// Writes what changed since the last save.
@@ -383,15 +409,11 @@ impl Filter {
         response
     }
 
-    /// Answers the app.
-    fn handle(&self, body: &[u8]) -> Vec<u8> {
-        let response = match serde_json::from_slice::<FirewallRequest>(body) {
-            Err(e) => FirewallResponse {
-                error: Some(e.to_string()),
-                ..FirewallResponse::default()
-            },
-            Ok(FirewallRequest::Erase {}) => self.erase(),
-            Ok(request) => {
+    /// Answers the app or `sbrctl`.
+    fn handle(&self, request: FirewallRequest) -> FirewallResponse {
+        match request {
+            FirewallRequest::Erase {} => self.erase(),
+            request => {
                 let changes = matches!(
                     request,
                     FirewallRequest::SetAllowed { .. } | FirewallRequest::SetTrip { .. }
@@ -403,8 +425,7 @@ impl Filter {
                 }
                 response
             }
-        };
-        serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec())
+        }
     }
 
     fn drop_flows(&self, ids: &[FlowId]) {
@@ -514,37 +535,43 @@ fn now(started: Instant) -> Now {
     }
 }
 
-/// Starts the XPC service the app talks to, once per process. It answers
-/// only sbr's app, signed by this extension's team.
-fn listen(own: &Own) {
+/// Starts the XPC service the app and `sbrctl` talk to, once per process,
+/// from whichever of the filter and the tunnel starts first: the log lines
+/// are answered whenever the extension runs, the filter's requests while
+/// the filter does. It answers only code signed by this extension's team
+/// with the app's or `sbrctl`'s signing identifier.
+pub fn listen() {
     static LISTENER: OnceLock<Option<xpc::Listener>> = OnceLock::new();
     LISTENER.get_or_init(|| {
         let bundle = NSBundle::mainBundle();
+        let info = |key: &str| {
+            bundle
+                .objectForInfoDictionaryKey(&NSString::from_str(key))
+                .and_then(|s| s.downcast::<NSString>().ok())
+                .map(|s| s.to_string())
+        };
         let service = bundle
             .objectForInfoDictionaryKey(&NSString::from_str("NetworkExtension"))
             .and_then(|d| d.downcast::<NSDictionary>().ok())
             .and_then(|d| d.objectForKey(&NSString::from_str("NEMachServiceName")))
             .and_then(|s| s.downcast::<NSString>().ok())
             .map(|s| s.to_string());
-        let app = bundle
-            .objectForInfoDictionaryKey(&NSString::from_str("SbrAppIdentifier"))
-            .and_then(|s| s.downcast::<NSString>().ok())
-            .map(|s| s.to_string());
-        let (Some(service), Some(app), Some(team)) = (service, app, own.team.clone()) else {
-            logs::filter().notice("not listening for the app: no Mach service, app identifier or team");
+        let peers: Vec<String> = ["SbrAppIdentifier", "SbrCtlIdentifier"]
+            .into_iter()
+            .filter_map(info)
+            .collect();
+        let (Some(service), Some(team)) = (service, process::own_signing().team) else {
+            logs::filter().notice("not listening for the app: no Mach service or team");
             return None;
         };
-        let handler = |body: &[u8]| match lock(&CURRENT).clone() {
-            Some(filter) => filter.handle(body),
-            None => serde_json::to_vec(&FirewallResponse {
-                error: Some("the app filter is off".into()),
-                ..FirewallResponse::default()
-            })
-            .unwrap_or_default(),
-        };
-        match xpc::listen(&service, &xpc::requirement(&team, &app), handler) {
+        if peers.is_empty() {
+            logs::filter().notice("not listening for the app: no app identifier");
+            return None;
+        }
+        let ids: Vec<&str> = peers.iter().map(String::as_str).collect();
+        match xpc::listen(&service, &xpc::requirement(&team, &ids), answer) {
             Ok(l) => {
-                logs::filter().notice(&format!("listening on {service} for {app}"));
+                logs::filter().notice(&format!("listening on {service} for {}", peers.join(", ")));
                 Some(l)
             }
             Err(e) => {
@@ -553,6 +580,27 @@ fn listen(own: &Own) {
             }
         }
     });
+}
+
+fn answer(body: &[u8]) -> Vec<u8> {
+    let response = match serde_json::from_slice::<FirewallRequest>(body) {
+        Err(e) => FirewallResponse {
+            error: Some(e.to_string()),
+            ..FirewallResponse::default()
+        },
+        Ok(FirewallRequest::Logs {}) => FirewallResponse {
+            logs: Some(logs::snapshot()),
+            ..FirewallResponse::default()
+        },
+        Ok(request) => match lock(&CURRENT).clone() {
+            Some(filter) => filter.handle(request),
+            None => FirewallResponse {
+                error: Some(sbr_filter::proto::FILTER_OFF.into()),
+                ..FirewallResponse::default()
+            },
+        },
+    };
+    serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec())
 }
 
 fn token(data: Option<Retained<NSData>>) -> Option<AuditToken> {

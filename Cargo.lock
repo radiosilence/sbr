@@ -6232,6 +6232,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sbr-control"
+version = "0.7.3"
+dependencies = [
+ "clap",
+ "objc2-foundation 0.3.2",
+ "sbr-filter",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sbr-core"
 version = "0.7.3"
 dependencies = [
@@ -6362,6 +6373,7 @@ dependencies = [
  "objc2-system-extensions",
  "percent-encoding",
  "sbr-apple",
+ "sbr-control",
  "sbr-filter",
  "sbr-message",
  "serde",
