@@ -370,8 +370,9 @@ async fn freeze_mid_transfer_is_detected_and_switched() {
     assert!(v["retry_in"].as_u64().unwrap() > 100, "{v}");
     assert_eq!(api(ctl, "/proxies/auto").await["now"], "b");
 
-    // The frozen connection is closed, so the app retries on the new path.
-    let got = tokio::time::timeout(Duration::from_secs(3), reader)
+    // The frozen connection is closed once it has stayed stalled through
+    // the grace a WAN stall would need, so the app retries on the new path.
+    let got = tokio::time::timeout(sbr_engine::health::FREEZE_GRACE + Duration::from_secs(3), reader)
         .await
         .expect("frozen connection closed")
         .unwrap();

@@ -57,6 +57,11 @@ use crate::track::Conn;
 /// Remote silence that makes a live connection suspect. Shorter than most
 /// people wait for a page, longer than any server pauses inside a response.
 pub const STALL: Duration = Duration::from_secs(8);
+/// How long a connection that had been receiving stays open on a demoted
+/// leaf while it is stalled. A WAN stall on poor Wi-Fi ends within this and
+/// the transfer resumes; a censor's freeze does not, and the connection is
+/// then closed so the app retries on the member that replaced it.
+pub const FREEZE_GRACE: Duration = Duration::from_secs(30);
 /// Downstream bytes on one flow that prove it is not frozen: well past the
 /// 16–20 KB and 25-packet thresholds, with the tunnel's own handshake on top.
 pub const PROOF_BYTES: u64 = 64 * 1024;
@@ -139,9 +144,6 @@ pub enum Verdict {
     Inconclusive,
     /// The group's delay probe through the leaf failed.
     Unreachable,
-    /// The probe failed while the network as a whole was down: nothing to
-    /// conclude about the leaf, either way.
-    Outage,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -295,14 +297,6 @@ impl Record {
         true
     }
 
-    /// A failure on the leaf came while the network as a whole was down
-    /// (`Tracker::outage`): it says nothing about the leaf. Failures counted
-    /// while the network was going down are dropped too, so they cannot
-    /// complete a burst once it is back.
-    pub fn outage(&mut self) {
-        self.events.clear();
-    }
-
     /// A probe was abandoned before it finished.
     pub fn abort_probe(&mut self) {
         self.probing = false;
@@ -340,10 +334,6 @@ impl Record {
                 };
                 self.degrade(now, reason);
                 Change::Degraded
-            }
-            Verdict::Outage => {
-                self.events.clear();
-                Change::None
             }
             Verdict::Unreachable
                 if self.degraded.is_none()
@@ -827,50 +817,6 @@ mod tests {
         assert!(r.begin_probe());
         r.probe_done(t, Verdict::Pass);
         assert!(r.report(t + S, Signal::MidRecord, "1", None).probe);
-    }
-
-    #[test]
-    fn failures_during_an_outage_do_not_count_afterwards() {
-        let t = Instant::now();
-        let mut r = Record::default();
-        r.report(t, Signal::NoResponse, "1", Some(1));
-        r.report(t + S, Signal::Connect, "2", None);
-        // The third failure finds every server quiet: the local network.
-        r.outage();
-        assert!(r.degraded().is_none());
-        // Back up, one more failure is one, not the third of a burst.
-        assert!(!r.report(t + 30 * S, Signal::NoResponse, "3", Some(3)).degraded);
-        assert!(r.degraded().is_none());
-    }
-
-    #[test]
-    fn probe_failing_during_an_outage_changes_nothing() {
-        let t = Instant::now();
-        let mut r = Record::default();
-        assert!(r.begin_probe());
-        assert_eq!(r.probe_done(t, Verdict::Outage), Change::None);
-        assert!(r.degraded().is_none(), "a frozen probe would have degraded it");
-        assert!(r.begin_probe(), "the probe slot is free again");
-
-        // A burst of closes awaiting confirmation is not confirmed by it.
-        let mut r = Record::default();
-        for d in ["1", "2", "3"] {
-            r.report(t, Signal::Closed, d, None);
-        }
-        assert_eq!(r.probe_done(t + S, Verdict::Outage), Change::None);
-        assert!(r.degraded().is_none());
-        assert!(r.suspects().is_empty());
-
-        // A demoted member past its back-off is neither readmitted nor
-        // demoted again: it stays due for the next probe.
-        let mut r = Record::default();
-        for d in ["1", "2", "3"] {
-            r.report(t, Signal::Reset, d, None);
-        }
-        let until = r.degraded().unwrap().until;
-        assert_eq!(r.probe_done(until + S, Verdict::Outage), Change::None);
-        assert_eq!(r.degraded().unwrap().until, until, "no new strike");
-        assert!(r.due(until + S));
     }
 
     #[test]

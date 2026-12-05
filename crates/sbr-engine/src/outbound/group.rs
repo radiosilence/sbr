@@ -40,7 +40,7 @@ use tracing::{debug, info, warn};
 use super::Upstream;
 use crate::cache::CacheFile;
 use crate::fetch::{HttpClient, Target, Url, elapsed_ms};
-use crate::health::{self, Change, Degraded, Finish, Health, Record, Signal, Verdict};
+use crate::health::{self, Change, Degraded, FREEZE_GRACE, Finish, Health, Record, Signal, Verdict};
 use crate::track::{Conn, Tracker};
 
 /// sing-box defaults.
@@ -291,22 +291,8 @@ impl GroupEnv {
         self.health.degraded(tag)
     }
 
-    /// Whether the network as a whole is down, judged from connections on
-    /// other servers than `leaf`'s (`Tracker::outage`).
-    fn outage(&self, leaf: &str) -> bool {
-        let server = |tag: &str| self.servers.get().and_then(|m| m.get(tag)).map(|(_, d)| &d.host);
-        let mine = server(leaf);
-        self.tracker
-            .outage(|tag| tag == leaf || (mine.is_some() && server(tag) == mine))
-    }
-
     /// A passive signal from a connection carried by `leaf`.
     pub(crate) fn report(self: &Arc<Self>, leaf: &str, signal: Signal, dest: &Destination, conn: Option<u64>) {
-        if self.outage(leaf) {
-            self.health.with(leaf, Record::outage);
-            debug!(outbound = leaf, signal = signal.as_str(), %dest, "suspect connection during a network outage; not counted");
-            return;
-        }
         let carrying = signal == Signal::Closed && self.tracker.carrying(leaf, conn);
         let (out, suspects) = self.health.with(leaf, |r| {
             let now = Instant::now();
@@ -396,10 +382,6 @@ impl GroupEnv {
     }
 
     fn probed(self: &Arc<Self>, tag: &str, v: Verdict) {
-        let v = match v {
-            Verdict::Frozen | Verdict::Reset | Verdict::Unreachable if self.outage(tag) => Verdict::Outage,
-            v => v,
-        };
         match self.health.with(tag, |r| r.probe_done(Instant::now(), v)) {
             Change::Degraded => self.on_degraded(tag),
             Change::Readmitted => {
@@ -421,6 +403,22 @@ impl GroupEnv {
             "outbound degraded"
         );
         self.recheck_containing(tag);
+        // Connections that were carrying data get the grace a WAN stall
+        // needs to pass; those still stalled after it are frozen.
+        let env = self.clone();
+        let leaf = tag.to_owned();
+        let mut stop = self.shutdown.subscribe();
+        self.spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(FREEZE_GRACE) => {
+                    let closed = env.tracker.close_frozen(&leaf, FREEZE_GRACE);
+                    if closed > 0 {
+                        info!(outbound = %leaf, closed, "closed connections still frozen after the grace period");
+                    }
+                }
+                _ = stop.wait_for(|s| *s) => {}
+            }
+        });
         // One deadline per demotion, not a polling timer.
         let env = self.clone();
         let tag = tag.to_owned();
