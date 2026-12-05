@@ -362,7 +362,12 @@ targets:
         SbrAppIdentifier: $(SBR_BUNDLE_ID).mac
         SbrCtlIdentifier: $(SBR_CTL_IDENTIFIER)
         NetworkExtension:
-          NEMachServiceName: $(SBR_APP_GROUP).tunnel
+          # Unique per build: after an upgrade the old extension waits for a
+          # restart to be removed, and launchd keeps its service name
+          # registered to it until then, so a new extension reusing the name
+          # cannot listen. Under the app group, so the sandboxed app may look
+          # it up. The app and sbrctl read it from this Info.plist.
+          NEMachServiceName: $(SBR_APP_GROUP).tunnel.$(CURRENT_PROJECT_VERSION)
           # Both providers run in the extension's one process.
           NEProviderClasses:
             com.apple.networkextension.packet-tunnel: SbrTunnelProvider

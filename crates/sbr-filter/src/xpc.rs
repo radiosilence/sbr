@@ -38,10 +38,12 @@ unsafe extern "C" {
     fn xpc_dictionary_set_data(dictionary: Object, key: *const c_char, bytes: *const c_void, length: usize);
     fn xpc_dictionary_get_data(dictionary: Object, key: *const c_char, length: *mut usize) -> *const c_void;
     fn xpc_get_type(object: Object) -> *const c_void;
+    fn xpc_copy_description(object: Object) -> *mut c_char;
     fn xpc_retain(object: Object) -> Object;
     fn xpc_release(object: Object);
     static _xpc_type_connection: u8;
     static _xpc_type_dictionary: u8;
+    static _xpc_type_error: u8;
     static _xpc_error_connection_invalid: u8;
 }
 
@@ -53,6 +55,24 @@ fn is_connection(o: Object) -> bool {
 fn is_dictionary(o: Object) -> bool {
     // SAFETY: as above.
     unsafe { xpc_get_type(o) == (&raw const _xpc_type_dictionary).cast() }
+}
+
+fn is_error(o: Object) -> bool {
+    // SAFETY: as above.
+    unsafe { xpc_get_type(o) == (&raw const _xpc_type_error).cast() }
+}
+
+/// What XPC says an object is, for logging an error event.
+fn describe(o: Object) -> String {
+    // SAFETY: a valid XPC object; the copy is ours to free.
+    let text = unsafe { xpc_copy_description(o) };
+    if text.is_null() {
+        return "unknown error".into();
+    }
+    // SAFETY: a NUL-terminated string from XPC, freed once read.
+    let s = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned();
+    unsafe { libc::free(text.cast()) };
+    s
 }
 
 fn is_invalid(o: Object) -> bool {
@@ -91,11 +111,15 @@ pub fn requirement(team: &str, identifiers: &[&str]) -> String {
 pub struct Listener(#[allow(dead_code)] usize);
 
 /// Answers each request on `service` from a peer meeting `peer_requirement`
-/// with `handle(body)`. Peers that do not meet it are cut off.
+/// with `handle(body)`. Peers that do not meet it are cut off. The service
+/// is checked in with launchd after this returns; `failed` hears if that,
+/// or anything later, ends the listener, such as launchd refusing a name
+/// another job still holds.
 pub fn listen(
     service: &str,
     peer_requirement: &str,
     handle: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    failed: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<Listener, String> {
     let name = CString::new(service).map_err(|e| e.to_string())?;
     let required = CString::new(peer_requirement).map_err(|e| e.to_string())?;
@@ -106,6 +130,10 @@ pub fn listen(
     }
     let handle: Arc<Handler> = Arc::new(handle);
     let on_peer = RcBlock::new(move |peer: Object| {
+        if is_error(peer) {
+            failed(describe(peer));
+            return;
+        }
         if !is_connection(peer) {
             return;
         }
@@ -214,6 +242,7 @@ impl Client {
             .as_ref()
             .map(|(_, i)| i.clone());
         let done = Mutex::new(Some(done));
+        let service = self.service.to_string_lossy().into_owned();
         let on_reply = RcBlock::new(move |reply: Object| {
             let result = if is_dictionary(reply) {
                 Ok(self::body(reply))
@@ -223,7 +252,11 @@ impl Client {
                 {
                     i.store(true, Ordering::SeqCst);
                 }
-                Err("the firewall is not running".to_owned())
+                Err(format!(
+                    "the extension's service {} is unavailable: the extension is not running, or another \
+                     holds the service",
+                    service
+                ))
             };
             if let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 done(result);

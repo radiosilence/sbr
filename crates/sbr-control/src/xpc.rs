@@ -1,15 +1,17 @@
-//! The extension's XPC service, as the app and `sbrctl` reach it: the Mach
-//! service and the extension's signing identifier come from the app's
-//! Info.plist (`SBR_TUNNEL_BUNDLE_ID` overrides the extension's, for an
-//! unbundled development run of the app), and the team from the caller's
-//! own signature (or else the app group's prefix, which on macOS is the
-//! team).
+//! The extension's XPC service, as the app and `sbrctl` reach it: the
+//! extension's signing identifier comes from the app's Info.plist
+//! (`SBR_TUNNEL_BUNDLE_ID` overrides it, for an unbundled development run of
+//! the app), the Mach service from the Info.plist of the extension embedded
+//! in the app, which is where the extension reads the name it listens on,
+//! and the team from the caller's own signature (or else the app group's
+//! prefix, which on macOS is the team). The name changes with each build,
+//! so it is read rather than built.
 
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::{NSBundle, NSDictionary, NSString};
 use sbr_filter::proto::{FirewallRequest, FirewallResponse};
 use sbr_filter::xpc::{Client, requirement};
 
@@ -38,7 +40,26 @@ pub fn client(bundle: &NSBundle) -> Result<Client, String> {
         .team
         .or_else(|| group.split('.').next().map(str::to_owned))
         .ok_or("cannot tell sbr's team")?;
-    Client::new(&format!("{group}.tunnel"), &requirement(&team, &[&extension]))
+    let service = mach_service(bundle, &extension)?;
+    Client::new(&service, &requirement(&team, &[&extension]))
+}
+
+/// The extension's `NetworkExtension.NEMachServiceName`, from its copy in
+/// the app: `Contents/Library/SystemExtensions/<id>.systemextension`.
+fn mach_service(app: &NSBundle, extension: &str) -> Result<String, String> {
+    let path = std::path::PathBuf::from(app.bundlePath().to_string())
+        .join("Contents/Library/SystemExtensions")
+        .join(format!("{extension}.systemextension"));
+    let bundle = NSBundle::bundleWithPath(&NSString::from_str(&path.to_string_lossy()))
+        .ok_or_else(|| format!("the app has no system extension at {}", path.display()))?;
+    bundle
+        .objectForInfoDictionaryKey(&NSString::from_str("NetworkExtension"))
+        .and_then(|d| d.downcast::<NSDictionary>().ok())
+        .and_then(|d| d.objectForKey(&NSString::from_str("NEMachServiceName")))
+        .and_then(|s| s.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("the system extension at {} names no Mach service", path.display()))
 }
 
 /// The client for the app bundle at `app`, for `sbrctl`.

@@ -569,9 +569,19 @@ pub fn listen() {
             return None;
         }
         let ids: Vec<&str> = peers.iter().map(String::as_str).collect();
-        match xpc::listen(&service, &xpc::requirement(&team, &ids), answer) {
+        let name = service.clone();
+        let failed = move |e: String| {
+            logs::filter().log(
+                logs::Level::Error,
+                &format!("the service {name} failed, so the app and sbrctl cannot reach the extension: {e}"),
+                "",
+            );
+        };
+        match xpc::listen(&service, &xpc::requirement(&team, &ids), answer, failed) {
             Ok(l) => {
-                logs::filter().notice(&format!("listening on {service} for {}", peers.join(", ")));
+                // Not yet listening: launchd answers the check-in later, and
+                // a refusal comes to `failed`.
+                logs::filter().notice(&format!("offering {service} to {}", peers.join(", ")));
                 Some(l)
             }
             Err(e) => {
