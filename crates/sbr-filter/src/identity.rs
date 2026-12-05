@@ -45,9 +45,9 @@ pub struct Identity {
     /// command-line launcher, counts as the app. Helpers have none, since
     /// several apps may ship the same one.
     pub signed: Option<String>,
-    /// A macOS service that uses little data and that the Mac is the worse
-    /// without: allowed with the app firewall on until it is given a rule.
-    pub quiet: bool,
+    /// For a macOS service in the catalogue, its signing identifier: what
+    /// it is for, and the group it is allowed with.
+    pub service: Option<String>,
 }
 
 /// The key of sbr's own tunnel connections.
@@ -63,25 +63,6 @@ const ESSENTIAL: &[&str] = &[
     "com.apple.timed",
     "com.apple.trustd",
     "com.apple.nesessionmanager",
-];
-
-/// macOS services that use little data and that the app firewall allows unless
-/// told otherwise: push notifications, iMessage and FaceTime, calendar and
-/// contact sync, Apple Account sign-in, location, the captive portal check
-/// for hotel and café Wi-Fi, and AirDrop, Handoff and iPhone pairing, which
-/// mostly stay on the local network. Updates, iCloud Drive and Photos, and
-/// downloaded assets are left out: they are where the data goes.
-const QUIET: &[&str] = &[
-    "com.apple.apsd",
-    "com.apple.identityservicesd",
-    "com.apple.imagent",
-    "com.apple.dataaccess.dataaccessd",
-    "com.apple.akd",
-    "com.apple.locationd",
-    "com.apple.captiveagent",
-    "com.apple.sharingd",
-    "com.apple.rapportd",
-    "com.apple.CoreDevice.remotepairingd",
 ];
 
 /// Who is asking: the filter's own process and its team.
@@ -100,14 +81,19 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
             kind: AppKind::Tunnel,
             essential: true,
             signed: None,
-            quiet: false,
+            service: None,
         };
     }
     let s = &p.signing;
     let ours =
         s.team.is_some() && s.team == own.team && s.identifier.as_deref().is_some_and(|i| i.starts_with("cc.blit.sbr"));
     let essential = ours || (s.platform && s.identifier.as_deref().is_some_and(|i| ESSENTIAL.contains(&i)));
-    let quiet = s.platform && s.identifier.as_deref().is_some_and(|i| QUIET.contains(&i));
+    let service = s
+        .identifier
+        .as_deref()
+        .filter(|_| s.platform && !essential)
+        .and_then(crate::services::service)
+        .map(|s| s.identifier.to_owned());
     let base = p.path.as_deref().and_then(basename).unwrap_or(&p.name);
 
     if let Some(bundle) = p.path.as_deref().and_then(outermost_bundle) {
@@ -130,7 +116,7 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
                 .filter(|exe| !exe.contains('/'))
                 .and(s.team.as_ref().zip(s.identifier.as_ref()))
                 .map(|(t, i)| format!("{t}/{i}")),
-            quiet,
+            service,
         };
     }
 
@@ -159,7 +145,7 @@ pub fn identify(p: &Facts, own: &Own) -> Identity {
         kind,
         essential,
         signed: None,
-        quiet,
+        service,
     }
 }
 
@@ -396,16 +382,23 @@ mod tests {
     }
 
     #[test]
-    fn only_listed_macos_services_are_quiet() {
+    fn only_the_systems_own_services_are_catalogued() {
         let own = Own::default();
         let apsd = identify(&facts("/S/apsd", Some("com.apple.apsd"), None, true), &own);
-        let assets = identify(
-            &facts("/S/mobileassetd", Some("com.apple.mobileassetd"), None, true),
+        let auth = identify(
+            &facts(
+                "/System/Library/CoreServices/NetAuthAgent.app/Contents/MacOS/NetAuthAgent",
+                Some("com.apple.NetAuthAgent"),
+                None,
+                true,
+            ),
             &own,
         );
+        let unknown = identify(&facts("/S/whatd", Some("com.apple.whatd"), None, true), &own);
         let fake = identify(&facts("/u/apsd", Some("com.apple.apsd"), Some("T"), false), &own);
-        assert!(apsd.quiet);
-        assert!(!assets.quiet);
-        assert!(!fake.quiet, "only the system's own copy");
+        assert_eq!(apsd.service.as_deref(), Some("com.apple.apsd"));
+        assert_eq!(auth.service.as_deref(), Some("com.apple.NetAuthAgent"), "bundles too");
+        assert_eq!(unknown.service, None);
+        assert_eq!(fake.service, None, "only the system's own copy");
     }
 }

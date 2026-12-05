@@ -322,6 +322,10 @@ impl Firewall {
         self.change(FirewallRequest::SetTrip { on }, cx);
     }
 
+    pub fn set_services(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change(FirewallRequest::SetServices { on }, cx);
+    }
+
     pub fn reset_session(&mut self, cx: &mut Context<Self>) {
         self.change(FirewallRequest::ResetSession {}, cx);
     }

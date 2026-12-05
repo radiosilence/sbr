@@ -124,12 +124,22 @@ With the **App Firewall** off every app is allowed and only counted. With it on,
 allowed apps reach the network: the rest have new connections refused and open
 ones dropped. Name resolution, the network configuration daemons and sbr itself
 are always allowed, so the app firewall cannot cut the Mac off from the network or the
-tunnel off from its servers. A short list of macOS services that use little
-data and that the Mac is the worse without (push notifications, iMessage and
-FaceTime, calendar and contact sync, Apple Account sign-in, location, the
-captive portal check, and the local AirDrop, Handoff and iPhone pairing
-services) is allowed until given a rule, which can block it. Software updates,
-iCloud and downloaded assets are not on it: they are where the data goes.
+tunnel off from its servers.
+
+A Mac runs dozens of background services that use the network, under names
+such as `amsondevicestoraged` that say little about what they do. The filter
+lists each one that is the system's own code (by its signing identifier) under
+a group named for what it does: notifications and iMessage, accounts and sync,
+location, nearby devices, file sharing, Wi-Fi checks, Siri, analytics, the App
+Store, software updates, iCloud, background downloads, media, and the rest.
+`sbr-filter/src/services.rs` holds the catalogue and a line on each service.
+A group is ticked or not as a whole, and a service follows its group unless it
+has a rule of its own. A group without a rule follows **allow macOS services**,
+which is on by default, except the groups that move the most data (analytics,
+the App Store, updates, iCloud, background downloads and media), which stay
+blocked until ticked: on a metered connection they are where the data goes,
+and none is needed to keep the Mac working. A macOS command-line tool run from
+a terminal follows the terminal, not a group.
 
 Totals come from the filter's statistics reports, per app and day, kept in the
 extension's container (`filter/firewall.json`, which the tunnel's own erase on

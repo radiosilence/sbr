@@ -8,6 +8,7 @@ pub mod engine;
 pub mod identity;
 #[cfg(target_os = "macos")]
 pub mod process;
+pub mod services;
 pub mod store;
 #[cfg(target_os = "macos")]
 pub mod xpc;

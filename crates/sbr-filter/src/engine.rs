@@ -7,8 +7,10 @@
 //! measured. With it on, a flow is allowed when its process's app is, and an
 //! app with no rule of its own follows the nearest app it runs under that
 //! has one: allowing a terminal allows what runs in it, until one of those
-//! gets a rule of its own. An app nothing decides is blocked. Essential
-//! apps are never blocked.
+//! gets a rule of its own. A macOS service nothing runs under follows its
+//! group (`services`), and a group with no rule is allowed when macOS
+//! services are, unless it moves a lot of data. An app nothing decides is
+//! blocked. Essential apps are never blocked.
 //!
 //! **Totals.** Statistics reports carry each flow's bytes so far; the
 //! difference since the last report is added to the flow's app, to the
@@ -23,6 +25,7 @@ use crate::identity::{Identity, TUNNEL};
 use crate::proto::{
     AppEntry, AppKind, Diagnostics, FirewallRequest, FirewallResponse, FirewallSnapshot, FlowEntry, Rate, Totals, Usage,
 };
+use crate::services::{self, Group};
 use crate::store::{Meta, Saved};
 
 /// The time, as the engine needs it.
@@ -114,6 +117,7 @@ struct FlowState {
 
 pub struct Engine {
     trip: bool,
+    services: bool,
     rules: BTreeMap<String, bool>,
     known: BTreeMap<String, Meta>,
     days: BTreeMap<u32, BTreeMap<String, [u64; 4]>>,
@@ -131,6 +135,7 @@ impl Engine {
     pub fn new(saved: Saved, now: Now) -> Self {
         Engine {
             trip: saved.trip,
+            services: saved.services,
             rules: saved.rules,
             known: saved.known,
             days: saved.days,
@@ -167,7 +172,7 @@ impl Engine {
                     kind: meta.kind,
                     essential: meta.essential || id.essential,
                     signed: None,
-                    quiet: meta.quiet || id.quiet,
+                    service: meta.service.clone(),
                 };
             }
         }
@@ -359,13 +364,35 @@ impl Engine {
     }
 
     /// The rule `key`, running under `chain`, follows without one of its
-    /// own: the nearest app's that has one. With none, only a quiet macOS
-    /// service is allowed.
+    /// own: the nearest app's that has one, or else its group's. With
+    /// neither, it is not allowed.
     fn inherit(&self, key: &str, chain: &[String]) -> (bool, Option<String>) {
-        chain
-            .iter()
-            .find_map(|a| Some((*self.rules.get(a)?, Some(a.clone()))))
-            .unwrap_or_else(|| (self.known.get(key).is_some_and(|m| m.quiet), None))
+        if let Some(found) = chain.iter().find_map(|a| Some((*self.rules.get(a)?, Some(a.clone())))) {
+            return found;
+        }
+        let by_default = |g: &Group| self.services && !g.heavy;
+        match self.group_of(key) {
+            Some(g) if g.key == key => (by_default(g), None),
+            Some(g) => (
+                self.rules.get(g.key).copied().unwrap_or_else(|| by_default(g)),
+                Some(g.key.to_owned()),
+            ),
+            None => (false, None),
+        }
+    }
+
+    /// The group of macOS services `key` is, or belongs to: a catalogued
+    /// service's own, and `OTHER` for any other macOS service that runs
+    /// under nothing listed.
+    fn group_of(&self, key: &str) -> Option<&'static Group> {
+        if let Some(g) = services::group(key) {
+            return Some(g);
+        }
+        let meta = self.known.get(key).filter(|m| !m.essential)?;
+        match &meta.service {
+            Some(id) => services::service(id).map(|s| s.group),
+            None => (meta.kind == AppKind::System && meta.parent.is_none()).then_some(&services::OTHER),
+        }
     }
 
     fn remember(&mut self, id: &Identity) {
@@ -375,19 +402,19 @@ impl Engine {
             kind: id.kind,
             essential: id.essential,
             parent: None,
-            quiet: id.quiet,
+            service: id.service.clone(),
         });
         if meta.name != id.name
             || meta.path != id.path
             || meta.kind != id.kind
             || meta.essential != id.essential
-            || meta.quiet != id.quiet
+            || meta.service != id.service
         {
             meta.name = id.name.clone();
             meta.path = id.path.clone();
             meta.kind = id.kind;
             meta.essential = id.essential;
-            meta.quiet = id.quiet;
+            meta.service = id.service.clone();
             self.dirty = true;
         }
     }
@@ -478,6 +505,12 @@ impl Engine {
         self.enforce(now)
     }
 
+    pub fn set_services(&mut self, on: bool, now: Now) -> Vec<FlowId> {
+        self.services = on;
+        self.dirty = true;
+        self.enforce(now)
+    }
+
     /// The open flows the rules no longer allow, marked as being dropped.
     fn enforce(&mut self, now: Now) -> Vec<FlowId> {
         if !self.trip {
@@ -524,6 +557,7 @@ impl Engine {
             }
             FirewallRequest::SetAllowed { app, allowed } => drops = self.set_allowed(&app, allowed, now),
             FirewallRequest::SetTrip { on } => drops = self.set_trip(on, now),
+            FirewallRequest::SetServices { on } => drops = self.set_services(on, now),
             FirewallRequest::ResetSession {} => self.reset_session(now),
             FirewallRequest::Erase {} => *self = Engine::new(Saved::default(), now),
         }
@@ -546,6 +580,12 @@ impl Engine {
             .filter_map(|k| self.known.get(*k)?.parent.as_ref())
             .collect();
         keys.extend(parents);
+        // macOS services are listed under their groups.
+        let group_keys: BTreeSet<String> = keys
+            .iter()
+            .filter_map(|k| Some(self.group_of(k)?.key.to_owned()))
+            .collect();
+        keys.extend(group_keys.iter());
 
         let second = now.second();
         let mut metered = Totals::default();
@@ -604,18 +644,39 @@ impl Engine {
                     (rate, history)
                 },
             );
-            let parent = meta.and_then(|m| m.parent.clone());
+            let group = self.group_of(key);
+            let own_group = group.filter(|g| g.key == key.as_str());
+            let parent = meta
+                .and_then(|m| m.parent.clone())
+                .or_else(|| group.filter(|g| g.key != key.as_str()).map(|g| g.key.to_owned()));
+            let about = match own_group {
+                Some(g) => Some(g.about.to_owned()),
+                None => meta
+                    .and_then(|m| services::service(m.service.as_deref()?))
+                    .map(|s| s.about.to_owned()),
+            };
             apps.push(AppEntry {
                 key: key.clone(),
-                name: meta.map_or_else(|| key.clone(), |m| m.name.clone()),
+                name: own_group.map_or_else(
+                    || meta.map_or_else(|| key.clone(), |m| m.name.clone()),
+                    |g| g.name.to_owned(),
+                ),
+                about,
+                group: own_group.is_some(),
                 path: meta.and_then(|m| m.path.clone()),
-                kind: meta.map_or(AppKind::Tool, |m| m.kind),
+                kind: meta.map_or(
+                    if own_group.is_some() {
+                        AppKind::System
+                    } else {
+                        AppKind::Tool
+                    },
+                    |m| m.kind,
+                ),
                 parent,
                 rule: self.rules.get(key).copied(),
                 allowed: essential || allowed,
                 decided_by,
                 inherited: self.inherit(key, &chain).0,
-                quiet: meta.is_some_and(|m| m.quiet),
                 essential,
                 rate,
                 history,
@@ -640,6 +701,7 @@ impl Engine {
         });
         FirewallSnapshot {
             trip: self.trip,
+            services: self.services,
             apps,
             metered,
             session_start: self.session_start,
@@ -702,6 +764,7 @@ impl Engine {
         self.known.retain(|k, _| used.contains(k));
         Some(Saved {
             trip: self.trip,
+            services: self.services,
             rules: self.rules.clone(),
             known: self.known.clone(),
             days: self.days.clone(),
@@ -741,7 +804,7 @@ mod tests {
             kind,
             essential: false,
             signed: None,
-            quiet: false,
+            service: None,
         }
     }
 
@@ -762,7 +825,7 @@ mod tests {
     #[test]
     fn trip_mode_blocks_what_is_not_allowed() {
         let mut e = Engine::new(Saved::default(), now(0));
-        let curl = id("apple/com.apple.curl", AppKind::System);
+        let curl = id("path:/opt/homebrew/bin/curl", AppKind::Tool);
         assert!(
             e.open(flow(1, &[&curl]), now(0)),
             "the app firewall off allows everything"
@@ -782,7 +845,7 @@ mod tests {
     #[test]
     fn the_least_recently_active_flows_are_forgotten_past_the_limit() {
         let mut e = Engine::new(Saved::default(), now(0));
-        let curl = id("apple/com.apple.curl", AppKind::System);
+        let curl = id("path:/opt/homebrew/bin/curl", AppKind::Tool);
         for n in 0..=MAX_FLOWS as u128 {
             assert!(e.open(flow(n, &[&curl]), now(0)));
         }
@@ -959,19 +1022,49 @@ mod tests {
     }
 
     #[test]
-    fn quiet_macos_services_are_allowed_until_given_a_rule() {
+    fn macos_services_follow_their_group() {
         let mut e = Engine::new(Saved::default(), now(0));
-        let apsd = Identity {
-            quiet: true,
-            ..id("apple/com.apple.apsd", AppKind::System)
+        let service = |key: &str, service: Option<&str>| Identity {
+            service: service.map(Into::into),
+            ..id(key, AppKind::System)
         };
+        let apsd = service("apple/com.apple.apsd", Some("com.apple.apsd"));
+        let updates = service("apple/com.apple.softwareupdated", Some("com.apple.softwareupdated"));
+        let unknown = service("apple/com.apple.whatd", None);
+        let terminal = id("T/Terminal.app", AppKind::App);
+        let nslookup = service("apple/com.apple.nslookup", None);
         e.set_trip(true, now(0));
-        assert!(e.open(flow(1, &[&apsd]), now(0)));
+        assert!(e.open(flow(1, &[&apsd]), now(0)), "a light group is allowed");
+        assert!(!e.open(flow(2, &[&updates]), now(0)), "a heavy one is not");
+        assert!(e.open(flow(3, &[&unknown]), now(0)), "nor is the rest");
+        assert!(
+            !e.open(flow(4, &[&nslookup, &terminal]), now(0)),
+            "a tool follows its app, not a group"
+        );
+
         let snap = e.snapshot(now(1));
-        let a = &snap.apps[0];
-        assert!(a.quiet && a.allowed && a.inherited && a.decided_by.is_none());
-        e.set_allowed(&apsd.key, Some(false), now(1));
-        assert!(!e.open(flow(2, &[&apsd]), now(1)), "a rule overrides it");
+        let entry = |k: &str| snap.apps.iter().find(|a| a.key == k).unwrap();
+        assert_eq!(entry(&apsd.key).parent.as_deref(), Some(services::MESSAGES.key));
+        assert_eq!(entry(&apsd.key).decided_by.as_deref(), Some(services::MESSAGES.key));
+        assert!(entry(&apsd.key).about.is_some());
+        assert_eq!(entry(&unknown.key).parent.as_deref(), Some(services::OTHER.key));
+        let group = entry(services::UPDATES.key);
+        assert!(group.group && !group.allowed && group.name == services::UPDATES.name);
+        assert_eq!(entry(&nslookup.key).parent.as_deref(), Some(terminal.key.as_str()));
+
+        e.set_allowed(services::UPDATES.key, Some(true), now(1));
+        assert!(
+            e.open(flow(5, &[&updates]), now(1)),
+            "a ticked group lets its services through"
+        );
+        e.set_allowed(&updates.key, Some(false), now(1));
+        assert!(!e.open(flow(6, &[&updates]), now(1)), "a service's own rule wins");
+
+        let drops = e.set_services(false, now(2));
+        assert_eq!(drops.len(), 2, "apsd's and the unknown service's flows drop");
+        assert!(!e.open(flow(7, &[&apsd]), now(2)));
+        assert!(!e.open(flow(8, &[&updates]), now(2)));
+        assert!(!e.save().unwrap().services);
     }
 
     #[test]
