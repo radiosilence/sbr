@@ -70,6 +70,9 @@ struct SbrStatusEntity: TransientAppEntity {
     @Property(title: "macOS Services Allowed") var services: Bool
     @Property(title: "Note") var note: String
     @Property(title: "Apps Blocked") var blocked: [String]
+    @Property(title: "Extension Shipped") var extensionShipped: String?
+    @Property(title: "Extension Active") var extensionActive: String?
+    @Property(title: "Extension Pending") var extensionPending: String?
 
     var displayRepresentation: DisplayRepresentation {
         DisplayRepresentation(title: "Tunnel \(tunnel), app filter \(filter)", subtitle: "\(note)")
@@ -85,6 +88,9 @@ struct SbrStatusEntity: TransientAppEntity {
         services = s.services ?? false
         note = s.note
         blocked = (s.firewall ?? false) ? s.apps.filter { !$0.allowed && !$0.essential }.map(\.key) : []
+        extensionShipped = s.systemExtension?.embedded
+        extensionActive = s.systemExtension?.active
+        extensionPending = s.systemExtension?.pending
     }
 }
 
@@ -326,6 +332,21 @@ struct DisconnectIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
         .result(value: try await setTunnel(false))
+    }
+}
+
+struct UpdateExtensionIntent: AppIntent {
+    static let title: LocalizedStringResource = "Update Extension"
+    static let description = IntentDescription(
+        "Ask macOS to run the network extension this copy of sbr ships, replacing an older one. A connected tunnel reconnects once it is replaced. Returns the extension's state: the version shipped, the one active, and whether approval or a restart is still needed."
+    )
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let e: SbrControl.SystemExtension = try await SbrControl.run(["op": "updateExtension"])
+        var parts = ["shipped \(e.embedded ?? "unknown")", "active \(e.active ?? "none")"]
+        if let pending = e.pending { parts.append("pending \(pending)") }
+        if let error = e.error { parts.append(error) }
+        return .result(value: parts.joined(separator: ", "))
     }
 }
 

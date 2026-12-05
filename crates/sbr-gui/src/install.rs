@@ -154,6 +154,30 @@ struct Active {
     stored: Option<StoredProfile>,
 }
 
+/// Connects again after the extension under a connected tunnel was
+/// replaced, which ends the tunnel. Waits up to ten seconds for it to go
+/// down, and leaves it alone if it stays on or on demand brings it back.
+#[cfg(target_os = "macos")]
+async fn reconnect(vpn: &WeakEntity<Vpn>, tunnel: &Entity<Tunnel>, cx: &mut AsyncApp) {
+    let mut steady = 0;
+    for _ in 0..40 {
+        match tunnel.read_with(cx, |t, _| t.status) {
+            Status::Off | Status::Invalid => {
+                let _ = vpn.update(cx, |vpn, cx| vpn.set_on(true, cx));
+                return;
+            }
+            Status::On => {
+                steady += 1;
+                if steady >= 8 {
+                    return;
+                }
+            }
+            Status::Connecting | Status::Reasserting | Status::Disconnecting => steady = 0,
+        }
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+    }
+}
+
 /// What the configuration lost, for whoever keeps something from it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VpnEvent {
@@ -233,9 +257,61 @@ impl Vpn {
                 }
             })
             .detach();
+            vpn.update_extension(false, cx).detach();
         }
         vpn.apply(cx);
         vpn
+    }
+
+    /// Asks macOS for the extension this app ships when it runs another,
+    /// as after an upgrade: macOS keeps the old one until the containing app
+    /// asks. At launch (`force` false) it asks only when an older version is
+    /// enabled and none waits for approval, so a first launch, or one after
+    /// the user has yet to allow it, prompts no more than a connect would.
+    /// The Update Extension intent asks regardless. A tunnel that was on
+    /// when the old extension was replaced is connected again.
+    #[cfg(target_os = "macos")]
+    pub fn update_extension(&mut self, force: bool, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let Some(id) = crate::ne::tunnel_bundle_id() else {
+            return Task::ready(Err("this build names no tunnel extension".into()));
+        };
+        let tunnel = self.tunnel.clone();
+        cx.spawn(async move |this, cx| {
+            let found = sysext::installed(&id).await;
+            if !force {
+                let found = found?;
+                let embedded = sysext::embedded_version();
+                let active = found.iter().find(|p| p.enabled && !p.uninstalling);
+                let waiting = found.iter().any(|p| p.awaiting_approval);
+                if waiting || active.is_none_or(|a| Some(&a.version) == embedded.as_ref()) {
+                    return Ok(());
+                }
+            }
+            // The tunnel's state loads from its configuration at launch.
+            let started = Instant::now();
+            let was_on = loop {
+                let status = tunnel.read_with(cx, |t, _| t.status);
+                if status != Status::Invalid || started.elapsed() > Duration::from_secs(5) {
+                    break status.is_on();
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            };
+            let activated = sysext::activate(&id).await;
+            this.update(cx, |vpn, cx| {
+                vpn.needs_approval = sysext::awaiting_approval();
+                match &activated {
+                    Err(e) => vpn.fail(e.clone(), cx),
+                    Ok(()) => cx.notify(),
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            activated?;
+            let _ = sysext::installed(&id).await;
+            if was_on {
+                reconnect(&this, &tunnel, cx).await;
+            }
+            Ok(())
+        })
     }
 
     /// The user allowed the extension, or it is waiting for them to; with

@@ -3,6 +3,11 @@
 //! configuration can use it: SystemExtensionActivator.swift. Activating an
 //! extension already active is cheap, so it runs before every install.
 //!
+//! macOS keeps running the extension it has until an app asks for another,
+//! and only the containing app may ask. At launch the app compares the
+//! version macOS has enabled with the one it ships, and asks for its own
+//! when they differ (`install::Vpn::update_extension`).
+//!
 //! The build says so at run time with `SbrSystemExtension` in its
 //! Info.plist, since one library serves both macOS apps.
 //!
@@ -15,7 +20,7 @@ use futures::channel::{mpsc, oneshot};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
-use objc2_foundation::{NSBundle, NSError, NSNumber, NSString, NSURL};
+use objc2_foundation::{NSArray, NSBundle, NSError, NSNumber, NSString, NSURL};
 use objc2_system_extensions::{
     OSSystemExtensionErrorCode, OSSystemExtensionErrorDomain, OSSystemExtensionManager, OSSystemExtensionProperties,
     OSSystemExtensionReplacementAction, OSSystemExtensionRequest, OSSystemExtensionRequestDelegate,
@@ -65,6 +70,28 @@ struct State {
     /// Told whenever `awaiting_approval` changes, with the error if the
     /// request then failed: nobody waits on a request once it asked.
     watchers: Vec<mpsc::UnboundedSender<Option<String>>>,
+    /// Properties requests under way, each with who waits on it.
+    probes: Vec<Probe>,
+    /// The version macOS had enabled when last asked.
+    active: Option<String>,
+    /// How the last activation ended.
+    last: Option<Result<(), String>>,
+}
+
+type Probe = (
+    Retained<Prober>,
+    Retained<OSSystemExtensionRequest>,
+    oneshot::Sender<Result<Vec<Installed>, String>>,
+);
+
+/// An extension macOS knows, as a properties request answers.
+#[derive(Clone, Debug)]
+pub struct Installed {
+    /// `CFBundleVersion`.
+    pub version: String,
+    pub enabled: bool,
+    pub awaiting_approval: bool,
+    pub uninstalling: bool,
 }
 
 thread_local! {
@@ -85,6 +112,61 @@ pub fn watch() -> mpsc::UnboundedReceiver<Option<String>> {
 
 fn tell_watchers(state: &mut State, error: Option<String>) {
     state.watchers.retain(|w| w.unbounded_send(error.clone()).is_ok());
+}
+
+/// The `CFBundleVersion` of the extension this app ships.
+pub fn embedded_version() -> Option<String> {
+    sbr_control::xpc::embedded_version(&NSBundle::mainBundle())
+}
+
+/// The versions of `identifier` macOS knows: the one enabled, and any
+/// waiting for approval or a restart to be removed.
+pub async fn installed(identifier: &str) -> Result<Vec<Installed>, String> {
+    let mtm = MainThreadMarker::new().ok_or("system extensions are asked about from the main thread")?;
+    let (tx, rx) = oneshot::channel();
+    let prober: Retained<Prober> = unsafe { msg_send![Prober::alloc(mtm), init] };
+    let request = unsafe {
+        OSSystemExtensionRequest::propertiesRequestForExtension_queue(
+            &NSString::from_str(identifier),
+            dispatch2::DispatchQueue::main(),
+        )
+    };
+    unsafe { request.setDelegate(Some(ProtocolObject::from_ref(&*prober))) };
+    STATE.with(|s| s.borrow_mut().probes.push((prober, request.clone(), tx)));
+    unsafe { OSSystemExtensionManager::sharedManager().submitRequest(&request) };
+    let found = rx
+        .await
+        .unwrap_or_else(|_| Err("the system extension request was dropped".into()))?;
+    let active = found
+        .iter()
+        .find(|p| p.enabled && !p.uninstalling)
+        .map(|p| p.version.clone());
+    STATE.with(|s| s.borrow_mut().active = active);
+    Ok(found)
+}
+
+/// The extension as automation reports it: the version shipped, the one
+/// macOS had enabled when last asked, and an activation not finished.
+pub fn state() -> sbr_control::ExtensionState {
+    STATE.with(|s| {
+        let s = s.borrow();
+        let failed = s.last.as_ref().and_then(|r| r.clone().err());
+        let pending = if s.pending.is_some() {
+            Some("approval")
+        } else if s.current.is_some() {
+            Some("activating")
+        } else if failed.as_deref() == Some(REBOOT_NEEDED) {
+            Some("restart")
+        } else {
+            None
+        };
+        sbr_control::ExtensionState {
+            embedded: embedded_version(),
+            active: s.active.clone(),
+            pending: pending.map(str::to_owned),
+            error: failed.filter(|e| e != REBOOT_NEEDED && e != APPROVAL_NEEDED),
+        }
+    })
 }
 
 /// Activates the extension `identifier`, replacing an older version. Fails
@@ -185,9 +267,76 @@ impl Activator {
                 s.pending = None;
                 tell_watchers(&mut s, result.clone().err());
             }
+            s.last = Some(result.clone());
             for waiter in s.waiting.drain(..) {
                 let _ = waiter.send(result.clone());
             }
         });
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and the class keeps
+    // no state of its own.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SbrSystemExtensionProber"]
+    struct Prober;
+
+    unsafe impl NSObjectProtocol for Prober {}
+
+    unsafe impl OSSystemExtensionRequestDelegate for Prober {
+        #[unsafe(method(request:actionForReplacingExtension:withExtension:))]
+        fn replacing(
+            &self,
+            _: &OSSystemExtensionRequest,
+            _: &OSSystemExtensionProperties,
+            _: &OSSystemExtensionProperties,
+        ) -> OSSystemExtensionReplacementAction {
+            OSSystemExtensionReplacementAction::Cancel
+        }
+
+        #[unsafe(method(requestNeedsUserApproval:))]
+        fn needs_approval(&self, _: &OSSystemExtensionRequest) {}
+
+        #[unsafe(method(request:foundProperties:))]
+        fn found(&self, _: &OSSystemExtensionRequest, properties: &NSArray<OSSystemExtensionProperties>) {
+            let found = properties
+                .iter()
+                .map(|p| unsafe {
+                    Installed {
+                        version: p.bundleVersion().to_string(),
+                        enabled: p.isEnabled(),
+                        awaiting_approval: p.isAwaitingUserApproval(),
+                        uninstalling: p.isUninstalling(),
+                    }
+                })
+                .collect();
+            self.finish(Ok(found));
+        }
+
+        #[unsafe(method(request:didFinishWithResult:))]
+        fn finished(&self, _: &OSSystemExtensionRequest, _: OSSystemExtensionRequestResult) {
+            self.finish(Ok(Vec::new()));
+        }
+
+        #[unsafe(method(request:didFailWithError:))]
+        fn failed(&self, _: &OSSystemExtensionRequest, error: &NSError) {
+            self.finish(Err(error.localizedDescription().to_string()));
+        }
+    }
+);
+
+impl Prober {
+    /// Answers whoever waits on this request, once.
+    fn finish(&self, result: Result<Vec<Installed>, String>) {
+        let probe = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let i = s.probes.iter().position(|(p, _, _)| std::ptr::eq(&**p, self))?;
+            Some(s.probes.remove(i))
+        });
+        if let Some((_, _, tx)) = probe {
+            let _ = tx.send(result);
+        }
     }
 }

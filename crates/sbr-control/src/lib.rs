@@ -58,6 +58,9 @@ pub enum Command {
     SetTunnel { on: bool },
     /// The tunnel's state, without asking the app filter.
     Tunnel {},
+    /// Asks macOS to activate the system extension the app ships, replacing
+    /// an older one.
+    UpdateExtension {},
     /// The profiles, and which is active.
     Profiles {},
     /// Makes a profile, by id or name, the one the tunnel runs.
@@ -81,6 +84,7 @@ impl Command {
             Command::SetFilter { .. }
                 | Command::SetTunnel { .. }
                 | Command::Tunnel {}
+                | Command::UpdateExtension {}
                 | Command::Profiles {}
                 | Command::SelectProfile { .. }
                 | Command::Outbounds {}
@@ -143,6 +147,7 @@ pub enum Outcome {
     Logs(Logs),
     Filter(FilterChange),
     Tunnel(TunnelState),
+    Extension(ExtensionState),
     Profiles(Profiles),
     Outbounds(Outbounds),
 }
@@ -175,7 +180,32 @@ pub struct Status {
     /// Filled in by the app; the helper cannot see the tunnel.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_extension: Option<ExtensionState>,
     pub apps: Vec<App>,
+}
+
+/// The system extension hosting the tunnel and the filter: the version the
+/// app ships, and what the app knows of the one macOS runs. Versions are
+/// `CFBundleVersion`, the build number.
+#[derive(Serialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionState {
+    /// The extension inside the app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<String>,
+    /// The extension macOS has enabled. Only the app can ask macOS, so
+    /// `sbrctl` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    /// An activation not finished: `activating`, `approval` (the user has
+    /// to allow it in System Settings) or `restart` (macOS finishes it at
+    /// the next restart).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+    /// Why the last activation failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// An app the filter knows, and what decides whether it may connect.
@@ -428,6 +458,7 @@ impl Status {
             services: None,
             note: note.into(),
             tunnel: None,
+            system_extension: None,
             apps: Vec::new(),
         }
     }
@@ -450,6 +481,7 @@ fn status(filter: &impl Ask, matching: Option<&str>) -> Status {
         services: Some(snapshot.services),
         note: firewall_note(snapshot.trip).into(),
         tunnel: None,
+        system_extension: None,
         apps: snapshot
             .apps
             .iter()
