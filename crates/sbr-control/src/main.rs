@@ -137,16 +137,23 @@ fn main() -> ExitCode {
 /// `sbr.app/Contents/Helpers/sbrctl`, through a symbolic link or not.
 #[cfg(target_os = "macos")]
 fn execute(command: Command) -> Result<Outcome, String> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|e| e.to_string())?;
-    let app = exe
-        .ancestors()
-        .nth(3)
-        .filter(|a| a.extension().is_some_and(|e| e == "app"))
-        .ok_or("sbrctl runs from inside sbr.app (Contents/Helpers/sbrctl)")?;
-    let client = sbr_control::xpc::client_at(app)?;
-    sbr_control::run(&client, command)
+    let client = || {
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| e.to_string())?;
+        let app = exe
+            .ancestors()
+            .nth(3)
+            .filter(|a| a.extension().is_some_and(|e| e == "app"))
+            .ok_or("sbrctl runs from inside sbr.app (Contents/Helpers/sbrctl)")?;
+        sbr_control::xpc::client_at(app)
+    };
+    match client() {
+        Ok(client) => sbr_control::run(&client, command),
+        // As when the extension does not answer: the status says why.
+        Err(e) if matches!(command, Command::Status { .. }) => Ok(Outcome::Status(sbr_control::Status::unreachable(e))),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -8,7 +8,7 @@
 //! `sbrctl`, signed by the same team; they talk only to sbr's extension.
 
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use block2::{Block, RcBlock};
@@ -43,8 +43,9 @@ unsafe extern "C" {
     fn xpc_release(object: Object);
     static _xpc_type_connection: u8;
     static _xpc_type_dictionary: u8;
-    static _xpc_type_error: u8;
     static _xpc_error_connection_invalid: u8;
+    static _xpc_error_connection_interrupted: u8;
+    static _xpc_error_peer_code_signing_requirement: u8;
 }
 
 fn is_connection(o: Object) -> bool {
@@ -55,11 +56,6 @@ fn is_connection(o: Object) -> bool {
 fn is_dictionary(o: Object) -> bool {
     // SAFETY: as above.
     unsafe { xpc_get_type(o) == (&raw const _xpc_type_dictionary).cast() }
-}
-
-fn is_error(o: Object) -> bool {
-    // SAFETY: as above.
-    unsafe { xpc_get_type(o) == (&raw const _xpc_type_error).cast() }
 }
 
 /// What XPC says an object is, for logging an error event.
@@ -112,9 +108,9 @@ pub struct Listener(#[allow(dead_code)] usize);
 
 /// Answers each request on `service` from a peer meeting `peer_requirement`
 /// with `handle(body)`. Peers that do not meet it are cut off. The service
-/// is checked in with launchd after this returns; `failed` hears if that,
-/// or anything later, ends the listener, such as launchd refusing a name
-/// another job still holds.
+/// is checked in with launchd after this returns; `failed` hears if the
+/// listener becomes invalid, as when launchd refuses a name another job
+/// still holds. Other errors (termination imminent) do not end it.
 pub fn listen(
     service: &str,
     peer_requirement: &str,
@@ -130,7 +126,7 @@ pub fn listen(
     }
     let handle: Arc<Handler> = Arc::new(handle);
     let on_peer = RcBlock::new(move |peer: Object| {
-        if is_error(peer) {
+        if is_invalid(peer) {
             failed(describe(peer));
             return;
         }
@@ -183,27 +179,87 @@ pub fn listen(
 }
 
 /// A connection to the service, made on first use and again after the
-/// service went away.
+/// service went away. It may be given several names for the service, tried
+/// in turn: the extension's name changes with each build, and the one the
+/// app ships may not be the one running yet. The last name that answered is
+/// tried first.
 pub struct Client {
-    service: CString,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    services: Vec<CString>,
     requirement: CString,
-    connection: Mutex<Option<(usize, Arc<AtomicBool>)>>,
+    /// Which of `services` to try first.
+    active: AtomicUsize,
+    connection: Mutex<Option<(usize, usize, Arc<AtomicBool>)>>,
+}
+
+type Done = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+
+/// Why a request had no reply.
+enum Failure {
+    /// No such service, or it went away: worth trying the next name.
+    Missing,
+    /// The extension quit or restarted while answering.
+    Interrupted,
+    /// The service's code signature is not the one required.
+    Signature,
+    Other(String),
+}
+
+fn failure(reply: Object) -> Failure {
+    let is = |error: *const u8| std::ptr::eq(reply.cast_const(), error.cast());
+    // Addresses of XPC's error constants, compared, not read.
+    if is(&raw const _xpc_error_connection_invalid) {
+        Failure::Missing
+    } else if is(&raw const _xpc_error_connection_interrupted) {
+        Failure::Interrupted
+    } else if is(&raw const _xpc_error_peer_code_signing_requirement) {
+        Failure::Signature
+    } else {
+        Failure::Other(describe(reply))
+    }
 }
 
 impl Client {
-    pub fn new(service: &str, requirement: &str) -> Result<Client, String> {
+    pub fn new(services: &[&str], requirement: &str) -> Result<Client, String> {
+        if services.is_empty() {
+            return Err("no service to reach".into());
+        }
+        let services = services
+            .iter()
+            .map(|s| CString::new(*s).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
         Ok(Client {
-            service: CString::new(service).map_err(|e| e.to_string())?,
-            requirement: CString::new(requirement).map_err(|e| e.to_string())?,
-            connection: Mutex::new(None),
+            inner: Arc::new(Inner {
+                services,
+                requirement: CString::new(requirement).map_err(|e| e.to_string())?,
+                active: AtomicUsize::new(0),
+                connection: Mutex::new(None),
+            }),
         })
     }
 
-    fn connection(&self) -> usize {
+    /// Sends `body`; `done` gets the reply's, or why there is none.
+    pub fn request(&self, body: &[u8], done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
+        let first = self.inner.active.load(Ordering::SeqCst);
+        Inner::send(self.inner.clone(), body.to_vec(), Box::new(done), first, 0);
+    }
+}
+
+impl Inner {
+    fn name(&self, index: usize) -> String {
+        self.services[index].to_string_lossy().into_owned()
+    }
+
+    /// The connection to `services[index]`, made again if it went away or
+    /// another name was in use.
+    fn connection(&self, index: usize) -> (usize, Arc<AtomicBool>) {
         let mut slot = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((c, invalid)) = slot.as_ref() {
-            if !invalid.load(Ordering::SeqCst) {
-                return *c;
+        if let Some((c, at, invalid)) = slot.as_ref() {
+            if *at == index && !invalid.load(Ordering::SeqCst) {
+                return (*c, invalid.clone());
             }
             // SAFETY: the connection made below, cancelled and released once.
             unsafe {
@@ -213,7 +269,7 @@ impl Client {
         }
         // SAFETY: a valid name. No flags, as Apple's SimpleFirewall sample
         // reaches its system extension's service.
-        let c = unsafe { xpc_connection_create_mach_service(self.service.as_ptr(), std::ptr::null_mut(), 0) };
+        let c = unsafe { xpc_connection_create_mach_service(self.services[index].as_ptr(), std::ptr::null_mut(), 0) };
         // SAFETY: a new connection, not yet resumed.
         unsafe { xpc_connection_set_peer_code_signing_requirement(c, self.requirement.as_ptr()) };
         let invalid = Arc::new(AtomicBool::new(false));
@@ -228,45 +284,58 @@ impl Client {
             xpc_connection_set_event_handler(c, &on_event);
             xpc_connection_resume(c);
         }
-        *slot = Some((c as usize, invalid));
-        c as usize
+        *slot = Some((c as usize, index, invalid.clone()));
+        (c as usize, invalid)
     }
 
-    /// Sends `body`; `done` gets the reply's, or why there is none.
-    pub fn request(&self, body: &[u8], done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
-        let c = self.connection();
-        let invalid = self
-            .connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(_, i)| i.clone());
+    /// Sends `body` to `services[index]`, the `tried`th name tried; a name
+    /// with no service passes it to the next until each has been tried.
+    fn send(this: Arc<Inner>, body: Vec<u8>, done: Done, index: usize, tried: usize) {
+        let (c, invalid) = this.connection(index);
         let done = Mutex::new(Some(done));
-        let service = self.service.to_string_lossy().into_owned();
+        let message_body = body.clone();
+        let inner = this.clone();
         let on_reply = RcBlock::new(move |reply: Object| {
-            let result = if is_dictionary(reply) {
-                Ok(self::body(reply))
-            } else {
-                if is_invalid(reply)
-                    && let Some(i) = &invalid
-                {
-                    i.store(true, Ordering::SeqCst);
-                }
-                Err(format!(
-                    "the extension's service {} is unavailable: the extension is not running, or another \
-                     holds the service",
-                    service
-                ))
+            let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
             };
-            if let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                done(result);
+            if is_dictionary(reply) {
+                inner.active.store(index, Ordering::SeqCst);
+                return done(Ok(self::body(reply)));
             }
+            let service = inner.name(index);
+            let error = match failure(reply) {
+                Failure::Missing => {
+                    invalid.store(true, Ordering::SeqCst);
+                    let n = inner.services.len();
+                    if tried + 1 < n {
+                        let next = (index + 1) % n;
+                        return Inner::send(inner.clone(), body.clone(), done, next, tried + 1);
+                    }
+                    let names: Vec<String> = (0..n).map(|i| inner.name(i)).collect();
+                    format!(
+                        "no sbr extension answers on {}: the extension is not running, it refused this \
+                         program's signature, or the filter in use belongs to another build of sbr, which \
+                         this app cannot reach until macOS finishes activating this one or the Mac restarts",
+                        names.join(" or ")
+                    )
+                }
+                Failure::Interrupted => {
+                    format!("the extension on {service} quit or restarted before it answered; try again")
+                }
+                Failure::Signature => format!(
+                    "the process on {service} is not sbr's extension signed by this app's team, or this app \
+                     is signed differently from its extension"
+                ),
+                Failure::Other(e) => format!("the extension on {service} did not answer: {e}"),
+            };
+            done(Err(error));
         });
         // SAFETY: an empty dictionary, filled, sent and released; XPC copies
         // the reply handler.
         unsafe {
             let message = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
-            set_body(message, body);
+            set_body(message, &message_body);
             xpc_connection_send_message_with_reply(c as Object, message, std::ptr::null_mut(), &on_reply);
             xpc_release(message);
         }
@@ -277,6 +346,8 @@ impl Client {
 // a mutex.
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
+unsafe impl Send for Inner {}
+unsafe impl Sync for Inner {}
 
 #[cfg(test)]
 mod tests {

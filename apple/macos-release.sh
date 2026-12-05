@@ -139,7 +139,7 @@ PLIST
   ext_build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$sysext/Contents/Info.plist")
   [ "$app_build" = "$build" ] && [ "$ext_build" = "$build" ] \
     || { echo "build numbers differ: wanted $build, app $app_build, system extension $ext_build" >&2; exit 1; }
-  service=$(/usr/libexec/PlistBuddy -c 'Print NetworkExtension:NEMachServiceName' "$sysext/Contents/Info.plist")
+  service=$(/usr/libexec/PlistBuddy -c 'Print NetworkExtension:NEMachServiceName' "$sysext/Contents/Info.plist" 2>/dev/null || true)
   [ "$service" = "$team.$bundle.tunnel.$build" ] \
     || { echo "the extension's Mach service is $service, not $team.$bundle.tunnel.$build: it must change with each build" >&2; exit 1; }
 

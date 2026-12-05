@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::Message as _;
@@ -541,55 +541,66 @@ fn now(started: Instant) -> Now {
 /// the filter does. It answers only code signed by this extension's team
 /// with the app's or `sbrctl`'s signing identifier.
 pub fn listen() {
-    static LISTENER: OnceLock<Option<xpc::Listener>> = OnceLock::new();
-    LISTENER.get_or_init(|| {
-        let bundle = NSBundle::mainBundle();
-        let info = |key: &str| {
-            bundle
-                .objectForInfoDictionaryKey(&NSString::from_str(key))
-                .and_then(|s| s.downcast::<NSString>().ok())
-                .map(|s| s.to_string())
-        };
-        let service = bundle
-            .objectForInfoDictionaryKey(&NSString::from_str("NetworkExtension"))
-            .and_then(|d| d.downcast::<NSDictionary>().ok())
-            .and_then(|d| d.objectForKey(&NSString::from_str("NEMachServiceName")))
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::SeqCst) {
+        offer(0);
+    }
+}
+
+/// Checks the service in with launchd, the `attempt`th time. A refusal,
+/// as while an older extension waiting to be removed still holds the name,
+/// is tried again later, waiting longer each time up to five minutes.
+fn offer(attempt: u32) {
+    let bundle = NSBundle::mainBundle();
+    let info = |key: &str| {
+        bundle
+            .objectForInfoDictionaryKey(&NSString::from_str(key))
             .and_then(|s| s.downcast::<NSString>().ok())
-            .map(|s| s.to_string());
-        let peers: Vec<String> = ["SbrAppIdentifier", "SbrCtlIdentifier"]
-            .into_iter()
-            .filter_map(info)
-            .collect();
-        let (Some(service), Some(team)) = (service, process::own_signing().team) else {
-            logs::filter().notice("not listening for the app: no Mach service or team");
-            return None;
-        };
-        if peers.is_empty() {
-            logs::filter().notice("not listening for the app: no app identifier");
-            return None;
-        }
-        let ids: Vec<&str> = peers.iter().map(String::as_str).collect();
-        let name = service.clone();
-        let failed = move |e: String| {
-            logs::filter().log(
-                logs::Level::Error,
-                &format!("the service {name} failed, so the app and sbrctl cannot reach the extension: {e}"),
-                "",
-            );
-        };
-        match xpc::listen(&service, &xpc::requirement(&team, &ids), answer, failed) {
-            Ok(l) => {
-                // Not yet listening: launchd answers the check-in later, and
-                // a refusal comes to `failed`.
-                logs::filter().notice(&format!("offering {service} to {}", peers.join(", ")));
-                Some(l)
-            }
-            Err(e) => {
-                logs::filter().notice(&format!("cannot listen on {service}: {e}"));
-                None
-            }
-        }
-    });
+            .map(|s| s.to_string())
+    };
+    let service = bundle
+        .objectForInfoDictionaryKey(&NSString::from_str("NetworkExtension"))
+        .and_then(|d| d.downcast::<NSDictionary>().ok())
+        .and_then(|d| d.objectForKey(&NSString::from_str("NEMachServiceName")))
+        .and_then(|s| s.downcast::<NSString>().ok())
+        .map(|s| s.to_string());
+    let peers: Vec<String> = ["SbrAppIdentifier", "SbrCtlIdentifier"]
+        .into_iter()
+        .filter_map(info)
+        .collect();
+    let (Some(service), Some(team)) = (service, process::own_signing().team) else {
+        logs::filter().notice("not listening for the app: no Mach service or team");
+        return;
+    };
+    if peers.is_empty() {
+        logs::filter().notice("not listening for the app: no app identifier");
+        return;
+    }
+    let ids: Vec<&str> = peers.iter().map(String::as_str).collect();
+    let name = service.clone();
+    let failed = move |e: String| {
+        let wait = Duration::from_secs((5u64 << attempt.min(6)).min(300));
+        logs::filter().log(
+            logs::Level::Error,
+            &format!(
+                "the service {name} failed, so the app and sbrctl cannot reach the extension; trying again in \
+                 {}s: {e}",
+                wait.as_secs()
+            ),
+            "",
+        );
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            offer(attempt + 1);
+        });
+    };
+    match xpc::listen(&service, &xpc::requirement(&team, &ids), answer, failed) {
+        // Not yet listening: launchd answers the check-in later, and a
+        // refusal comes to `failed`.
+        Ok(_) => logs::filter().notice(&format!("offering {service} to {}", peers.join(", "))),
+        Err(e) => logs::filter().notice(&format!("cannot listen on {service}: {e}")),
+    }
 }
 
 fn answer(body: &[u8]) -> Vec<u8> {

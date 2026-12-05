@@ -157,15 +157,15 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
             // The status needs no answer from an extension that has none to
             // give: the tunnel's half is the app's own.
             let without_filter = match (&client, enabled) {
-                (None, _) => Some(Overview::unreachable("this build has no app filter".into())),
-                (Some(_), Some(false)) => Some(Overview::filter_off()),
+                (Err(e), _) => Some(Overview::unreachable(e.clone())),
+                (Ok(_), Some(false)) => Some(Overview::filter_off()),
                 _ => None,
             };
             if status && let Some(mut s) = without_filter {
                 s.tunnel = Some(tunnel_state(models, cx));
                 return Ok(Outcome::Status(s));
             }
-            let client = client.ok_or("this build has no app filter")?;
+            let client = client?;
             let changes = !status && !matches!(command, Command::Logs { .. });
             let result = cx
                 .background_spawn(async move { sbr_control::run(&*client, command) })

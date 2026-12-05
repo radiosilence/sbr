@@ -1,11 +1,19 @@
-//! The extension's XPC service, as the app and `sbrctl` reach it: the
-//! extension's signing identifier comes from the app's Info.plist
-//! (`SBR_TUNNEL_BUNDLE_ID` overrides it, for an unbundled development run of
-//! the app), the Mach service from the Info.plist of the extension embedded
-//! in the app, which is where the extension reads the name it listens on,
-//! and the team from the caller's own signature (or else the app group's
-//! prefix, which on macOS is the team). The name changes with each build,
-//! so it is read rather than built.
+//! The extension's XPC service, as the app and `sbrctl` reach it.
+//!
+//! The Mach service is named in the Info.plist of the extension embedded in
+//! the app (found by the app's `SbrTunnelBundleIdentifier`), which is where
+//! the extension reads the name it listens on. The name changes with each
+//! build, so it is read rather than built. Until macOS has activated the
+//! app's copy, the extension running is an older one: the client then
+//! tries `<app group>.tunnel`, the name every build before the change
+//! used. An older extension from a build that already used a name per
+//! build cannot be reached until the new one is activated.
+//!
+//! The extension's signing identifier is the app's `SbrTunnelBundleIdentifier`
+//! too, and the team comes from the caller's own signature (or else the app
+//! group's prefix, which on macOS is the team). For an unbundled development
+//! run of the app, `SBR_TUNNEL_BUNDLE_ID` overrides the identifier and
+//! `SBR_MACH_SERVICE` the service.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -31,17 +39,28 @@ pub fn client(bundle: &NSBundle) -> Result<Client, String> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("the app's Info.plist has no {key}: not the Developer ID build"))
     };
+    let env = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
     let group = info("SbrAppGroup")?;
-    let extension = match std::env::var("SBR_TUNNEL_BUNDLE_ID") {
-        Ok(id) if !id.is_empty() => id,
-        _ => info("SbrTunnelBundleIdentifier")?,
+    let embedded = info("SbrTunnelBundleIdentifier");
+    let extension = match env("SBR_TUNNEL_BUNDLE_ID") {
+        Some(id) => id,
+        None => embedded.clone()?,
     };
     let team = sbr_filter::process::own_signing()
         .team
         .or_else(|| group.split('.').next().map(str::to_owned))
         .ok_or("cannot tell sbr's team")?;
-    let service = mach_service(bundle, &extension)?;
-    Client::new(&service, &requirement(&team, &[&extension]))
+    let service = match env("SBR_MACH_SERVICE") {
+        Some(s) => s,
+        None => mach_service(bundle, &embedded?)?,
+    };
+    let legacy = format!("{group}.tunnel");
+    let services: Vec<&str> = if service == legacy {
+        vec![&service]
+    } else {
+        vec![&service, &legacy]
+    };
+    Client::new(&services, &requirement(&team, &[&extension]))
 }
 
 /// The extension's `NetworkExtension.NEMachServiceName`, from its copy in
