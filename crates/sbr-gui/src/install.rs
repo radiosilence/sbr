@@ -154,25 +154,21 @@ struct Active {
     stored: Option<StoredProfile>,
 }
 
+/// How long macOS gets to say which extension it runs.
+#[cfg(target_os = "macos")]
+const PROPERTIES_LIMIT: Duration = Duration::from_secs(3);
+
 /// Connects again after the extension under a connected tunnel was
-/// replaced, which ends the tunnel. Waits up to ten seconds for it to go
-/// down, and leaves it alone if it stays on or on demand brings it back.
+/// replaced, which ends the tunnel. The status may still read on for a
+/// while after the replacement, so it watches the whole fifteen seconds and
+/// connects the first time the tunnel is seen off; on demand reconnecting
+/// first, or a tunnel that never went down, leaves nothing to do.
 #[cfg(target_os = "macos")]
 async fn reconnect(vpn: &WeakEntity<Vpn>, tunnel: &Entity<Tunnel>, cx: &mut AsyncApp) {
-    let mut steady = 0;
-    for _ in 0..40 {
-        match tunnel.read_with(cx, |t, _| t.status) {
-            Status::Off | Status::Invalid => {
-                let _ = vpn.update(cx, |vpn, cx| vpn.set_on(true, cx));
-                return;
-            }
-            Status::On => {
-                steady += 1;
-                if steady >= 8 {
-                    return;
-                }
-            }
-            Status::Connecting | Status::Reasserting | Status::Disconnecting => steady = 0,
+    for _ in 0..60 {
+        if matches!(tunnel.read_with(cx, |t, _| t.status), Status::Off | Status::Invalid) {
+            let _ = vpn.update(cx, |vpn, cx| vpn.set_on(true, cx));
+            return;
         }
         cx.background_executor().timer(Duration::from_millis(250)).await;
     }
@@ -263,11 +259,12 @@ impl Vpn {
         vpn
     }
 
-    /// Asks macOS for the extension this app ships when it runs another,
-    /// as after an upgrade: macOS keeps the old one until the containing app
-    /// asks. At launch (`force` false) it asks only when an older version is
-    /// enabled and none waits for approval, so a first launch, or one after
-    /// the user has yet to allow it, prompts no more than a connect would.
+    /// Asks macOS for the extension this app ships when it runs an older
+    /// one, as after an upgrade: macOS keeps the old one until the containing
+    /// app asks. At launch (`force` false) it asks only when the shipped
+    /// build is newer than the one enabled and none waits for approval, so a
+    /// first launch, one after the user has yet to allow it, or an older copy
+    /// of the app asks nothing; two copies cannot keep replacing each other.
     /// The Update Extension intent asks regardless. A tunnel that was on
     /// when the old extension was replaced is connected again.
     #[cfg(target_os = "macos")]
@@ -277,13 +274,16 @@ impl Vpn {
         };
         let tunnel = self.tunnel.clone();
         cx.spawn(async move |this, cx| {
-            let found = sysext::installed(&id).await;
+            let limit = cx.background_executor().timer(PROPERTIES_LIMIT);
+            let found = sysext::installed(&id, limit).await;
             if !force {
                 let found = found?;
-                let embedded = sysext::embedded_version();
                 let active = found.iter().find(|p| p.enabled && !p.uninstalling);
                 let waiting = found.iter().any(|p| p.awaiting_approval);
-                if waiting || active.is_none_or(|a| Some(&a.version) == embedded.as_ref()) {
+                let newer = sysext::embedded_version()
+                    .zip(active)
+                    .is_some_and(|(e, a)| sysext::newer(&e, &a.version));
+                if waiting || !newer {
                     return Ok(());
                 }
             }
@@ -306,7 +306,8 @@ impl Vpn {
             })
             .map_err(|e| e.to_string())?;
             activated?;
-            let _ = sysext::installed(&id).await;
+            let limit = cx.background_executor().timer(PROPERTIES_LIMIT);
+            let _ = sysext::installed(&id, limit).await;
             if was_on {
                 reconnect(&this, &tunnel, cx).await;
             }

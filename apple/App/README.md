@@ -93,13 +93,15 @@ menu links to the settings pane, rather than waiting.
 macOS keeps running the system extension it has until the containing app asks
 for another, and nothing else may ask, so replacing the app (as `brew upgrade`
 does) leaves the old extension running. At launch the app therefore asks macOS
-which version it has enabled and, when that differs from the one it ships,
-activates its own. It does so only when an older version is enabled and none
-waits for approval, so a first launch prompts no sooner than a connect would,
-and a launch with the same version asks nothing. Replacing the extension ends
-a connected tunnel, so the app connects it again once the new extension is
-active, unless on demand has already brought it back. Approval still needed, or
-a restart macOS wants first, is reported as a connect failure is.
+which version it has enabled and, when the one it ships is a newer build
+(build numbers are timestamps), activates its own. It asks nothing when its
+build is the same or older, or when no extension is enabled yet or one waits
+for approval: a first launch prompts no sooner than a connect would, and two
+copies of the app cannot keep replacing each other's extension. Replacing the
+extension ends a connected tunnel, so for fifteen seconds afterwards the app
+connects it again the first time it is seen off, unless on demand has already
+brought it back. Approval still needed, or a restart macOS wants first, is
+reported as a connect failure is.
 
 In the Developer ID build the menu also switches the [app filter](#app-filter)
 and the app firewall, and lists the apps that used the network most today, each ticked

@@ -224,9 +224,8 @@ async fn extension_state(cx: &mut AsyncApp) -> Option<sbr_control::ExtensionStat
         return None;
     }
     if let Some(id) = crate::ne::tunnel_bundle_id() {
-        let ask = std::pin::pin!(crate::install::sysext::installed(&id));
-        let timer = cx.background_executor().timer(Duration::from_secs(3));
-        let _ = futures::future::select(ask, timer).await;
+        let limit = cx.background_executor().timer(Duration::from_secs(3));
+        let _ = crate::install::sysext::installed(&id, limit).await;
     }
     Some(crate::install::sysext::state())
 }

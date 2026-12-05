@@ -74,18 +74,14 @@ pub fn embedded(app: &NSBundle, extension: &str) -> Result<Retained<NSBundle>, S
         .ok_or_else(|| format!("the app has no system extension at {}", path.display()))
 }
 
-/// The `CFBundleVersion` of the extension the app at `app` ships, named by
-/// its `SbrTunnelBundleIdentifier`.
-pub fn embedded_version(app: &NSBundle) -> Option<String> {
-    let info = |b: &NSBundle, key: &str| {
-        b.objectForInfoDictionaryKey(&NSString::from_str(key))
-            .and_then(|s| s.downcast::<NSString>().ok())
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let id = info(app, "SbrTunnelBundleIdentifier")?;
-    let extension = embedded(app, &id).ok()?;
-    info(&extension, "CFBundleVersion")
+/// The `CFBundleVersion` of the extension `id` the app at `app` ships.
+pub fn embedded_version(app: &NSBundle, id: &str) -> Option<String> {
+    embedded(app, id)
+        .ok()?
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleVersion"))
+        .and_then(|s| s.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// The extension's `NetworkExtension.NEMachServiceName`, from its copy in

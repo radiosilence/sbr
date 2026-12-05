@@ -156,10 +156,23 @@ fn execute(command: Command) -> Result<Outcome, String> {
         Err(e) => Err(e),
     };
     // Only the app may ask macOS which extension is active.
+    // Only the app may ask macOS which extension is active; left out when
+    // the shipped one is unknown too.
+    let embedded = app.as_deref().ok().and_then(|app| {
+        let id = std::env::var("SBR_TUNNEL_BUNDLE_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                app.objectForInfoDictionaryKey(&objc2_foundation::NSString::from_str("SbrTunnelBundleIdentifier"))
+                    .and_then(|s| s.downcast::<objc2_foundation::NSString>().ok())
+                    .map(|s| s.to_string())
+            })?;
+        sbr_control::xpc::embedded_version(app, &id)
+    });
     outcome.map(|o| match o {
         Outcome::Status(mut s) => {
-            s.system_extension = Some(sbr_control::ExtensionState {
-                embedded: app.as_deref().ok().and_then(sbr_control::xpc::embedded_version),
+            s.system_extension = embedded.map(|e| sbr_control::ExtensionState {
+                embedded: Some(e),
                 ..Default::default()
             });
             Outcome::Status(s)

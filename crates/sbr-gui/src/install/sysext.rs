@@ -15,8 +15,10 @@
 //! state is the main thread's own.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc, oneshot};
+use futures::future::{self, Either};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
@@ -70,19 +72,25 @@ struct State {
     /// Told whenever `awaiting_approval` changes, with the error if the
     /// request then failed: nobody waits on a request once it asked.
     watchers: Vec<mpsc::UnboundedSender<Option<String>>>,
-    /// Properties requests under way, each with who waits on it.
-    probes: Vec<Probe>,
+    /// The properties request under way, with who waits on it.
+    probe: Option<Probe>,
     /// The version macOS had enabled when last asked.
     active: Option<String>,
     /// How the last activation ended.
     last: Option<Result<(), String>>,
 }
 
-type Probe = (
-    Retained<Prober>,
-    Retained<OSSystemExtensionRequest>,
-    oneshot::Sender<Result<Vec<Installed>, String>>,
-);
+struct Probe {
+    prober: Retained<Prober>,
+    /// Kept alive: a request holds its delegate weakly.
+    _request: Retained<OSSystemExtensionRequest>,
+    since: Instant,
+    waiters: Vec<oneshot::Sender<Result<Vec<Installed>, String>>>,
+}
+
+/// How long a properties request may go unanswered before the next caller
+/// submits a fresh one.
+const STALE: Duration = Duration::from_secs(10);
 
 /// An extension macOS knows, as a properties request answers.
 #[derive(Clone, Debug)]
@@ -114,35 +122,61 @@ fn tell_watchers(state: &mut State, error: Option<String>) {
     state.watchers.retain(|w| w.unbounded_send(error.clone()).is_ok());
 }
 
-/// The `CFBundleVersion` of the extension this app ships.
+/// The `CFBundleVersion` of the extension this app ships, named as
+/// `ne::tunnel_bundle_id` names it; none in an unbundled run.
 pub fn embedded_version() -> Option<String> {
-    sbr_control::xpc::embedded_version(&NSBundle::mainBundle())
+    let id = crate::ne::tunnel_bundle_id()?;
+    sbr_control::xpc::embedded_version(&NSBundle::mainBundle(), &id)
+}
+
+/// Whether build `embedded` is newer than build `active`. Build numbers are
+/// timestamps, compared as numbers; anything else is not newer.
+pub fn newer(embedded: &str, active: &str) -> bool {
+    match (embedded.parse::<u64>(), active.parse::<u64>()) {
+        (Ok(e), Ok(a)) => e > a,
+        _ => false,
+    }
 }
 
 /// The versions of `identifier` macOS knows: the one enabled, and any
-/// waiting for approval or a restart to be removed.
-pub async fn installed(identifier: &str) -> Result<Vec<Installed>, String> {
+/// waiting for approval or a restart to be removed. Callers asking while a
+/// request is under way share it, so repeated status reads do not pile up
+/// requests; one unanswered for `STALE` is replaced. Gives up when `limit`
+/// ends first, as when sysextd does not answer.
+pub async fn installed(identifier: &str, limit: impl Future<Output = ()>) -> Result<Vec<Installed>, String> {
     let mtm = MainThreadMarker::new().ok_or("system extensions are asked about from the main thread")?;
     let (tx, rx) = oneshot::channel();
-    let prober: Retained<Prober> = unsafe { msg_send![Prober::alloc(mtm), init] };
-    let request = unsafe {
-        OSSystemExtensionRequest::propertiesRequestForExtension_queue(
-            &NSString::from_str(identifier),
-            dispatch2::DispatchQueue::main(),
-        )
-    };
-    unsafe { request.setDelegate(Some(ProtocolObject::from_ref(&*prober))) };
-    STATE.with(|s| s.borrow_mut().probes.push((prober, request.clone(), tx)));
-    unsafe { OSSystemExtensionManager::sharedManager().submitRequest(&request) };
-    let found = rx
-        .await
-        .unwrap_or_else(|_| Err("the system extension request was dropped".into()))?;
-    let active = found
-        .iter()
-        .find(|p| p.enabled && !p.uninstalling)
-        .map(|p| p.version.clone());
-    STATE.with(|s| s.borrow_mut().active = active);
-    Ok(found)
+    let submit = STATE.with(|s| match &mut s.borrow_mut().probe {
+        Some(p) if p.since.elapsed() < STALE => {
+            p.waiters.push(tx);
+            None
+        }
+        _ => Some(tx),
+    });
+    if let Some(tx) = submit {
+        let prober: Retained<Prober> = unsafe { msg_send![Prober::alloc(mtm), init] };
+        let request = unsafe {
+            OSSystemExtensionRequest::propertiesRequestForExtension_queue(
+                &NSString::from_str(identifier),
+                dispatch2::DispatchQueue::main(),
+            )
+        };
+        unsafe { request.setDelegate(Some(ProtocolObject::from_ref(&*prober))) };
+        STATE.with(|s| {
+            s.borrow_mut().probe = Some(Probe {
+                prober,
+                _request: request.clone(),
+                since: Instant::now(),
+                waiters: vec![tx],
+            })
+        });
+        unsafe { OSSystemExtensionManager::sharedManager().submitRequest(&request) };
+    }
+    match future::select(rx, std::pin::pin!(limit)).await {
+        Either::Left((Ok(found), _)) => found,
+        Either::Left((Err(_), _)) => Err("the system extension request was dropped".into()),
+        Either::Right(_) => Err("macOS did not say which system extension it runs".into()),
+    }
 }
 
 /// The extension as automation reports it: the version shipped, the one
@@ -193,7 +227,11 @@ pub async fn activate(identifier: &str) -> Result<(), String> {
         unsafe {
             request.setDelegate(Some(ProtocolObject::from_ref(&*activator)));
         }
-        STATE.with(|s| s.borrow_mut().current = Some((activator, request.clone())));
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.current = Some((activator, request.clone()));
+            s.last = None;
+        });
         unsafe { OSSystemExtensionManager::sharedManager().submitRequest(&request) };
     }
     rx.await
@@ -226,6 +264,7 @@ define_class!(
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
                 s.pending = Some(self.retain());
+                s.last = None;
                 for waiter in s.waiting.drain(..) {
                     let _ = waiter.send(Err(APPROVAL_NEEDED.to_owned()));
                 }
@@ -328,15 +367,38 @@ define_class!(
 );
 
 impl Prober {
-    /// Answers whoever waits on this request, once.
+    /// Notes the version enabled and answers whoever waits on this request,
+    /// once.
     fn finish(&self, result: Result<Vec<Installed>, String>) {
-        let probe = STATE.with(|s| {
+        let waiters = STATE.with(|s| {
             let mut s = s.borrow_mut();
-            let i = s.probes.iter().position(|(p, _, _)| std::ptr::eq(&**p, self))?;
-            Some(s.probes.remove(i))
+            if !s.probe.as_ref().is_some_and(|p| std::ptr::eq(&*p.prober, self)) {
+                return Vec::new();
+            }
+            if let Ok(found) = &result {
+                s.active = found
+                    .iter()
+                    .find(|p| p.enabled && !p.uninstalling)
+                    .map(|p| p.version.clone());
+            }
+            s.probe.take().map(|p| p.waiters).unwrap_or_default()
         });
-        if let Some((_, _, tx)) = probe {
-            let _ = tx.send(result);
+        for tx in waiters {
+            let _ = tx.send(result.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn only_a_later_build_is_newer() {
+        assert!(newer("202612051200", "202612011200"));
+        assert!(!newer("202612011200", "202612051200"));
+        assert!(!newer("202612051200", "202612051200"));
+        assert!(newer("10", "9"));
+        assert!(!newer("1", "unknown"));
     }
 }
