@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2
+
+### Internal
+
+- **Cargo dependencies updated.** `cargo update` moves 27 crate(s) to their newest releases: `android_system_properties`, `anstream`, `anstyle`, `anstyle-parse`, `anstyle-query`, `anstyle-wincon`, `async-task`, `blake3`, `byteorder`, `cc`, `colorchoice`, `find-msvc-tools`, `futures-lite`, `http`, `image-webp`, `pin-project-lite`, `polling`, `rcgen`, `rustc-hash`, `rustls`, `sha2`, `which`, `windows-link`, `windows-sys`, `zbus`, `zbus_macros`, `zbus_utils`.
+
 ## 0.7.1
 
 ### Changed
