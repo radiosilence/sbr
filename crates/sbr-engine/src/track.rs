@@ -481,15 +481,17 @@ mod tests {
 
         // At demotion only the connection that never received anything goes:
         // a stalled transfer may yet resume.
+        let stalled_closed = tokio::spawn(stalled_closed.wait());
         assert_eq!(t.close_broken("leaf"), 1);
         empty_closed.wait().await;
-        assert!(tokio::time::timeout(ms(20), stalled_closed.wait()).await.is_err());
+        tokio::time::sleep(ms(20)).await;
+        assert!(!stalled_closed.is_finished());
 
         // Still stalled once the grace has passed: frozen. One still
         // receiving, and one on another leaf, stay.
         tokio::time::sleep(ms(30)).await;
         assert_eq!(t.close_frozen("leaf", ms(20)), 1);
-        stalled_closed.wait().await;
+        stalled_closed.await.unwrap();
         assert!(tokio::time::timeout(ms(20), busy_closed.wait()).await.is_err());
         assert!(tokio::time::timeout(ms(20), other_closed.wait()).await.is_err());
         drop((empty, stalled, busy));
