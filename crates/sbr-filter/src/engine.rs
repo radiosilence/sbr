@@ -581,9 +581,10 @@ impl Engine {
             .collect();
         keys.extend(parents);
         // macOS services are listed under their groups.
-        let groups: BTreeMap<&String, &'static Group> =
-            keys.iter().filter_map(|k| Some((*k, self.group_of(k)?))).collect();
-        let group_keys: BTreeSet<String> = groups.values().map(|g| g.key.to_owned()).collect();
+        let group_keys: BTreeSet<String> = keys
+            .iter()
+            .filter_map(|k| Some(self.group_of(k)?.key.to_owned()))
+            .collect();
         keys.extend(group_keys.iter());
 
         let second = now.second();
@@ -643,7 +644,7 @@ impl Engine {
                     (rate, history)
                 },
             );
-            let group = groups.get(key).copied();
+            let group = self.group_of(key);
             let own_group = group.filter(|g| g.key == key.as_str());
             let parent = meta
                 .and_then(|m| m.parent.clone())
@@ -824,7 +825,7 @@ mod tests {
     #[test]
     fn trip_mode_blocks_what_is_not_allowed() {
         let mut e = Engine::new(Saved::default(), now(0));
-        let curl = id("apple/com.apple.curl", AppKind::System);
+        let curl = id("path:/opt/homebrew/bin/curl", AppKind::Tool);
         assert!(
             e.open(flow(1, &[&curl]), now(0)),
             "the app firewall off allows everything"
@@ -844,7 +845,7 @@ mod tests {
     #[test]
     fn the_least_recently_active_flows_are_forgotten_past_the_limit() {
         let mut e = Engine::new(Saved::default(), now(0));
-        let curl = id("apple/com.apple.curl", AppKind::System);
+        let curl = id("path:/opt/homebrew/bin/curl", AppKind::Tool);
         for n in 0..=MAX_FLOWS as u128 {
             assert!(e.open(flow(n, &[&curl]), now(0)));
         }
@@ -1062,7 +1063,8 @@ mod tests {
         let drops = e.set_services(false, now(2));
         assert_eq!(drops.len(), 2, "apsd's and the unknown service's flows drop");
         assert!(!e.open(flow(7, &[&apsd]), now(2)));
-        assert!(e.open(flow(8, &[&updates]), now(2)) == false && e.save().unwrap().services == false);
+        assert!(!e.open(flow(8, &[&updates]), now(2)));
+        assert!(!e.save().unwrap().services);
     }
 
     #[test]
