@@ -291,8 +291,22 @@ impl GroupEnv {
         self.health.degraded(tag)
     }
 
+    /// Whether the network as a whole is down, judged from connections on
+    /// other servers than `leaf`'s (`Tracker::outage`).
+    fn outage(&self, leaf: &str) -> bool {
+        let server = |tag: &str| self.servers.get().and_then(|m| m.get(tag)).map(|(_, d)| &d.host);
+        let mine = server(leaf);
+        self.tracker
+            .outage(|tag| tag == leaf || (mine.is_some() && server(tag) == mine))
+    }
+
     /// A passive signal from a connection carried by `leaf`.
     pub(crate) fn report(self: &Arc<Self>, leaf: &str, signal: Signal, dest: &Destination, conn: Option<u64>) {
+        if self.outage(leaf) {
+            self.health.with(leaf, Record::outage);
+            debug!(outbound = leaf, signal = signal.as_str(), %dest, "suspect connection during a network outage; not counted");
+            return;
+        }
         let carrying = signal == Signal::Closed && self.tracker.carrying(leaf, conn);
         let (out, suspects) = self.health.with(leaf, |r| {
             let now = Instant::now();
@@ -382,6 +396,10 @@ impl GroupEnv {
     }
 
     fn probed(self: &Arc<Self>, tag: &str, v: Verdict) {
+        let v = match v {
+            Verdict::Frozen | Verdict::Reset | Verdict::Unreachable if self.outage(tag) => Verdict::Outage,
+            v => v,
+        };
         match self.health.with(tag, |r| r.probe_done(Instant::now(), v)) {
             Change::Degraded => self.on_degraded(tag),
             Change::Readmitted => {

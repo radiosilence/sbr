@@ -233,20 +233,43 @@ impl Tracker {
         hit.len()
     }
 
-    /// Close connections carried by `leaf` that are stalled or have received
-    /// nothing: on a degraded path they are dead, and closing them makes the
-    /// app retry now (on the next member) instead of after its own timeout.
+    /// Close connections carried by `leaf` that have received nothing: on a
+    /// degraded path they never got going, and closing them makes the app
+    /// retry now (on the next member) instead of after its own timeout. A
+    /// connection that has received data is left to its own transport's
+    /// timeouts, even if it is quiet now: a WAN stall looks the same as a
+    /// frozen path from here, and the transfer may yet resume.
     pub fn close_broken(&self, leaf: &str) -> usize {
         let hit: Vec<_> = self
             .connections()
             .into_iter()
-            .filter(|c| {
-                c.chain.first().is_some_and(|t| &**t == leaf)
-                    && (c.activity.stalled() || c.down.load(Ordering::Relaxed) == 0)
-            })
+            .filter(|c| c.chain.first().is_some_and(|t| &**t == leaf) && c.down.load(Ordering::Relaxed) == 0)
             .collect();
         hit.iter().for_each(|c| c.close());
         hit.len()
+    }
+
+    /// The network as a whole has gone quiet, judged from the connections
+    /// not carried by `same` (the leaf in question and leaves on its
+    /// server): none of them has received anything for
+    /// [`STALL`](crate::health::STALL), and one that had been receiving
+    /// stalled within [`WINDOW`](crate::health::WINDOW). A failure on the
+    /// leaf is then the local network's, not the leaf's.
+    pub fn outage(&self, same: impl Fn(&str) -> bool) -> bool {
+        use crate::health::{STALL, WINDOW};
+        let mut stalled = false;
+        for s in &self.shards {
+            for c in s.lock().unwrap().values() {
+                if c.chain.first().is_some_and(|t| same(t)) {
+                    continue;
+                }
+                if c.activity.receiving(STALL) {
+                    return false;
+                }
+                stalled |= c.down.load(Ordering::Relaxed) > 0 && c.activity.stalled() && c.idle_for() < WINDOW;
+            }
+        }
+        stalled
     }
 
     /// Another connection on `leaf` than `except` has moved [`PROOF_BYTES`]
@@ -448,6 +471,58 @@ mod tests {
             "a connection does not vouch for itself"
         );
         assert!(!t.carrying("other", None));
+    }
+
+    #[tokio::test]
+    async fn close_broken_spares_connections_that_received_data() {
+        let t = Tracker::default();
+        let ms = std::time::Duration::from_millis;
+        let (empty, empty_closed) = t.register(meta(), vec!["leaf".into()], None);
+        let (quiet, quiet_closed) = t.register(meta(), vec!["leaf".into()], None);
+        let (_other, other_closed) = t.register(meta(), vec!["other".into()], None);
+        quiet.conn.add_down(1 << 20);
+        quiet.conn.activity.set_stalled(true);
+
+        assert_eq!(t.close_broken("leaf"), 1);
+        empty_closed.wait().await;
+        assert!(
+            tokio::time::timeout(ms(20), quiet_closed.wait()).await.is_err(),
+            "a stalled transfer may yet resume"
+        );
+        assert!(tokio::time::timeout(ms(20), other_closed.wait()).await.is_err());
+        drop((empty, quiet));
+    }
+
+    #[test]
+    fn outage_needs_a_stall_elsewhere_and_nothing_receiving() {
+        let t = Tracker::default();
+        let same = |tag: &str| tag == "leaf" || tag == "leaf-sibling";
+        let (_own, _c0) = t.register(meta(), vec!["leaf".into()], None);
+        assert!(!t.outage(same), "no evidence from other servers");
+
+        // A stall on a leaf of the same server says nothing about the network.
+        let (sibling, _c1) = t.register(meta(), vec!["leaf-sibling".into()], None);
+        sibling.conn.add_down(100);
+        sibling.conn.activity.set_stalled(true);
+        assert!(!t.outage(same));
+
+        // Nor does a stall on a connection that never received anything.
+        let (dead, _c2) = t.register(meta(), vec!["other".into()], None);
+        dead.conn.activity.set_stalled(true);
+        assert!(!t.outage(same));
+
+        // A transfer on another server stalled too: the network.
+        let (transfer, _c3) = t.register(meta(), vec!["other".into()], None);
+        transfer.conn.add_down(1 << 20);
+        transfer.conn.activity.set_stalled(true);
+        assert!(t.outage(same));
+
+        // Anything elsewhere still receiving, direct traffic included: the
+        // network works.
+        let (direct, _c4) = t.register(meta(), vec![], None);
+        direct.conn.add_down(10);
+        direct.conn.activity.on_down();
+        assert!(!t.outage(same));
     }
 
     #[tokio::test]
