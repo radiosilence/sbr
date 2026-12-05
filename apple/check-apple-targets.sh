@@ -36,7 +36,8 @@ for t in "${TARGETS[@]}"; do
     u=${t//-/_}
     env_args=("CC_$u=$stub/cc" "AR_$u=$stub/ar" "SDKROOT=$stub")
   fi
-  if env "${env_args[@]}" cargo check --quiet --target "$t" "${ARGS[@]}" 2>"${TMPDIR:-/tmp}/sbr-check-$t.log"; then
+  # Expanded this way so an empty array passes `set -u` in macOS's bash 3.2.
+  if env ${env_args[@]+"${env_args[@]}"} cargo check --quiet --target "$t" "${ARGS[@]}" 2>"${TMPDIR:-/tmp}/sbr-check-$t.log"; then
     echo "ok    $t"
   else
     echo "FAIL  $t (see ${TMPDIR:-/tmp}/sbr-check-$t.log)"

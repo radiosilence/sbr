@@ -154,10 +154,13 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
                 .read_with(cx, |f, _| f.client())
                 .ok_or("this build has no app filter")?;
             let status = matches!(command, Command::Status { .. });
+            let changes = !status && !matches!(command, Command::Logs { .. });
             let result = cx
                 .background_spawn(async move { sbr_control::run(&*client, command) })
                 .await;
-            models.firewall.update(cx, |f, cx| f.refresh(cx));
+            if changes {
+                models.firewall.update(cx, |f, cx| f.refresh(cx));
+            }
             match result {
                 Ok(Outcome::Status(mut s)) if status => {
                     s.tunnel = Some(tunnel_state(models, cx));
@@ -199,7 +202,7 @@ async fn set_tunnel(on: bool, models: &Models, cx: &mut AsyncApp) -> Result<Outc
         if let Some(e) = error {
             return Err(e);
         }
-        if (on && status == Status::On) || (!on && status == Status::Off) {
+        if (on && status == Status::On) || (!on && matches!(status, Status::Off | Status::Invalid)) {
             return Ok(Outcome::Tunnel(tunnel_state(models, cx)));
         }
         if started.elapsed() > SETTLING {
