@@ -9,10 +9,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::AppKind;
 
-#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Saved {
     #[serde(default)]
     pub trip: bool,
+    /// Whether the app firewall lets macOS's own services through without a
+    /// rule, the groups that move a lot of data aside.
+    #[serde(default = "yes")]
+    pub services: bool,
     /// Allowed (true) or not, by app key.
     #[serde(default)]
     pub rules: BTreeMap<String, bool>,
@@ -27,6 +31,23 @@ pub struct Saved {
     pub aliases: BTreeMap<String, String>,
 }
 
+impl Default for Saved {
+    fn default() -> Self {
+        Saved {
+            trip: false,
+            services: true,
+            rules: BTreeMap::new(),
+            known: BTreeMap::new(),
+            days: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// What an app is called, and the app it last ran under.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Meta {
@@ -39,8 +60,9 @@ pub struct Meta {
     pub essential: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    #[serde(default)]
-    pub quiet: bool,
+    /// For a catalogued macOS service, its signing identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 /// The saved state, or a fresh one if there is none or it does not parse.

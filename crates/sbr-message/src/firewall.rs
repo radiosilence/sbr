@@ -22,6 +22,9 @@ pub enum FirewallRequest {
     },
     /// The app firewall: block every app that is not allowed.
     SetTrip { on: bool },
+    /// Whether the app firewall lets macOS's own services through without a
+    /// rule, those that move a lot of data aside.
+    SetServices { on: bool },
     /// Zero the session totals.
     ResetSession {},
     /// Forget every rule and total and turn the app firewall off. The filter
@@ -52,6 +55,9 @@ pub struct FirewallResponse {
 #[serde(rename_all = "camelCase")]
 pub struct FirewallSnapshot {
     pub trip: bool,
+    /// Whether macOS's own services are allowed without a rule.
+    #[serde(default)]
+    pub services: bool,
     pub apps: Vec<AppEntry>,
     /// What crossed the network, rather than what apps sent: traffic that
     /// went through sbr's tunnel is counted once, as the tunnel's.
@@ -119,7 +125,8 @@ pub struct AppEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub kind: AppKind,
-    /// The app it last ran under, when that app is listed too.
+    /// The app it last ran under, when that app is listed too, or the group
+    /// of macOS services it belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// Its own rule; none follows `parent`'s.
@@ -134,9 +141,13 @@ pub struct AppEntry {
     /// nearest app above it with a rule says, or not at all.
     #[serde(default)]
     pub inherited: bool,
-    /// A macOS service that uses little data, allowed without a rule.
+    /// What a macOS service or group of them is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// A group of macOS services: the services in it list it as `parent`,
+    /// and follow its rule.
     #[serde(default)]
-    pub quiet: bool,
+    pub group: bool,
     /// Never blocked: what keeps the Mac on the network, and sbr itself.
     pub essential: bool,
     pub rate: Rate,

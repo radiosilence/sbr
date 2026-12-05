@@ -249,7 +249,7 @@ mod filter {
             kind: a.kind,
             essential: a.essential,
             signed: None,
-            quiet: false,
+            service: None,
         }
     }
 

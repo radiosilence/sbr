@@ -1,6 +1,7 @@
 //! The apps page (macOS): the app filter's switch and the app firewall, what
 //! crossed the network this session, today and this month, and every app
-//! the filter has seen, each tool and helper under the app it runs in. A
+//! the filter has seen, each tool and helper under the app it runs in, and
+//! macOS's own services under the group they belong to. A
 //! row's box says whether the app may use the network while the app firewall is
 //! on; an app with no rule of its own follows the app above it. At the foot,
 //! what the filter has been able to see, which tells a filter that sees
@@ -177,18 +178,22 @@ pub fn listed<'a>(apps: &'a [AppEntry], period: Period, filter: &str) -> Vec<(us
 /// What a row says under the app's name.
 fn detail(a: &AppEntry, names: &HashMap<&str, &str>, trip: bool) -> String {
     let mut parts = Vec::new();
+    if let Some(about) = &a.about {
+        parts.push(about.clone());
+    }
     if a.essential {
         parts.push("always allowed".to_owned());
     } else if a.rule.is_none() {
         match a.decided_by.as_deref() {
             Some(k) => parts.push(format!("follows {}", names.get(k).copied().unwrap_or(k))),
-            None if trip && a.quiet => parts.push("allowed: uses little data".to_owned()),
+            None if trip && a.group && a.allowed => parts.push("allowed with macOS services".to_owned()),
+            None if trip && a.group => parts.push("blocked until ticked".to_owned()),
             None if trip => parts.push("blocked: no rule".to_owned()),
             None => {}
         }
     }
     match a.kind {
-        AppKind::System if !a.essential => parts.push("macOS".to_owned()),
+        AppKind::System if !a.essential && !a.group && a.about.is_none() => parts.push("macOS".to_owned()),
         AppKind::Tunnel => parts.push("sbr's connections to its servers".to_owned()),
         _ => {}
     }
@@ -277,6 +282,22 @@ impl Render for AppsPage {
                     } else {
                         "every app reaches the network. tick the apps to allow before turning the app firewall on."
                     }),
+                    TypeRole::Meta,
+                    Tone::Muted,
+                    &look,
+                ));
+            let firewall = self.firewall.clone();
+            switches = switches
+                .child(
+                    Toggle::new("macos-services", "allow macos services", s.services)
+                        .on_change(move |on, _, cx| firewall.update(cx, |f, cx| f.set_services(*on, cx))),
+                )
+                .child(text(
+                    label(
+                        "lets macos's own background services through without ticking each one. updates, \
+                         the app store, icloud, background downloads, media and analytics move the most \
+                         data and stay blocked until their group below is ticked.",
+                    ),
                     TypeRole::Meta,
                     Tone::Muted,
                     &look,
