@@ -233,16 +233,32 @@ impl Tracker {
         hit.len()
     }
 
-    /// Close connections carried by `leaf` that are stalled or have received
-    /// nothing: on a degraded path they are dead, and closing them makes the
-    /// app retry now (on the next member) instead of after its own timeout.
+    /// Close connections carried by `leaf` that have received nothing: on a
+    /// degraded path they never got going, and closing them makes the app
+    /// retry now (on the next member) instead of after its own timeout. One
+    /// that has received data is left for [`Self::close_frozen`].
     pub fn close_broken(&self, leaf: &str) -> usize {
+        let hit: Vec<_> = self
+            .connections()
+            .into_iter()
+            .filter(|c| c.chain.first().is_some_and(|t| &**t == leaf) && c.down.load(Ordering::Relaxed) == 0)
+            .collect();
+        hit.iter().for_each(|c| c.close());
+        hit.len()
+    }
+
+    /// Close connections carried by `leaf` that received data, then stalled
+    /// and have received nothing for `quiet`. A stall that long on a demoted
+    /// leaf is a freeze rather than a WAN hiccup, which would have ended.
+    pub fn close_frozen(&self, leaf: &str, quiet: std::time::Duration) -> usize {
         let hit: Vec<_> = self
             .connections()
             .into_iter()
             .filter(|c| {
                 c.chain.first().is_some_and(|t| &**t == leaf)
-                    && (c.activity.stalled() || c.down.load(Ordering::Relaxed) == 0)
+                    && c.down.load(Ordering::Relaxed) > 0
+                    && c.activity.stalled()
+                    && !c.activity.receiving(quiet)
             })
             .collect();
         hit.iter().for_each(|c| c.close());
@@ -448,6 +464,37 @@ mod tests {
             "a connection does not vouch for itself"
         );
         assert!(!t.carrying("other", None));
+    }
+
+    #[tokio::test]
+    async fn degraded_leaf_closes_what_never_started_and_later_what_stays_frozen() {
+        let t = Tracker::default();
+        let ms = std::time::Duration::from_millis;
+        let (empty, empty_closed) = t.register(meta(), vec!["leaf".into()], None);
+        let (stalled, stalled_closed) = t.register(meta(), vec!["leaf".into()], None);
+        let (busy, busy_closed) = t.register(meta(), vec!["leaf".into()], None);
+        let (_other, other_closed) = t.register(meta(), vec!["other".into()], None);
+        stalled.conn.add_down(1 << 20);
+        stalled.conn.activity.set_stalled(true);
+        busy.conn.add_down(1 << 20);
+        busy.conn.activity.on_down();
+
+        // At demotion only the connection that never received anything goes:
+        // a stalled transfer may yet resume.
+        let stalled_closed = tokio::spawn(stalled_closed.wait());
+        assert_eq!(t.close_broken("leaf"), 1);
+        empty_closed.wait().await;
+        tokio::time::sleep(ms(20)).await;
+        assert!(!stalled_closed.is_finished());
+
+        // Still stalled once the grace has passed: frozen. One still
+        // receiving, and one on another leaf, stay.
+        tokio::time::sleep(ms(30)).await;
+        assert_eq!(t.close_frozen("leaf", ms(20)), 1);
+        stalled_closed.await.unwrap();
+        assert!(tokio::time::timeout(ms(20), busy_closed.wait()).await.is_err());
+        assert!(tokio::time::timeout(ms(20), other_closed.wait()).await.is_err());
+        drop((empty, stalled, busy));
     }
 
     #[tokio::test]

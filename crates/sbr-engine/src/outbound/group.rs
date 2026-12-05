@@ -40,7 +40,7 @@ use tracing::{debug, info, warn};
 use super::Upstream;
 use crate::cache::CacheFile;
 use crate::fetch::{HttpClient, Target, Url, elapsed_ms};
-use crate::health::{self, Change, Degraded, Finish, Health, Record, Signal, Verdict};
+use crate::health::{self, Change, Degraded, FREEZE_GRACE, Finish, Health, Record, Signal, Verdict};
 use crate::track::{Conn, Tracker};
 
 /// sing-box defaults.
@@ -403,6 +403,22 @@ impl GroupEnv {
             "outbound degraded"
         );
         self.recheck_containing(tag);
+        // Connections that were carrying data get the grace a WAN stall
+        // needs to pass; those still stalled after it are frozen.
+        let env = self.clone();
+        let leaf = tag.to_owned();
+        let mut stop = self.shutdown.subscribe();
+        self.spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(FREEZE_GRACE) => {
+                    let closed = env.tracker.close_frozen(&leaf, FREEZE_GRACE);
+                    if closed > 0 {
+                        info!(outbound = %leaf, closed, "closed connections still frozen after the grace period");
+                    }
+                }
+                _ = stop.wait_for(|s| *s) => {}
+            }
+        });
         // One deadline per demotion, not a polling timer.
         let env = self.clone();
         let tag = tag.to_owned();

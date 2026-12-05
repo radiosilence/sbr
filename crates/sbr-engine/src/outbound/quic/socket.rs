@@ -98,14 +98,17 @@ impl Connected {
 }
 
 /// An ICMP error queued on a connected socket surfaces on its next call.
-/// QUIC ignores ICMP, and quinn treats a receive error as fatal.
+/// QUIC ignores ICMP, and quinn treats a receive error as fatal. With
+/// `IP_DONTFRAG` set, a path MTU probe larger than a link on the way comes
+/// back as "fragmentation needed", which surfaces as `EMSGSIZE`: the probe
+/// is lost, as path MTU discovery expects, and the connection carries on.
 #[cfg(target_vendor = "apple")]
 fn transient(e: &io::Error) -> bool {
     use io::ErrorKind::*;
     matches!(
         e.kind(),
         ConnectionRefused | ConnectionReset | HostUnreachable | NetworkUnreachable
-    )
+    ) || e.raw_os_error() == Some(libc::EMSGSIZE)
 }
 
 #[cfg(target_vendor = "apple")]

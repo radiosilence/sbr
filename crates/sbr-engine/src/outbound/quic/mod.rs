@@ -36,8 +36,15 @@ use super::Upstream;
 
 pub(crate) use tls::client_config;
 
-/// sing-box's default for both protocols when `idle_timeout` is unset.
+/// sing-box's default for both protocols when `idle_timeout` is unset: how
+/// long a pooled connection with no streams is kept.
 pub(crate) const DEFAULT_IDLE: Duration = Duration::from_secs(30);
+/// QUIC's own idle timeout when `idle_timeout` is unset: how long a
+/// connection survives hearing nothing from the server. Longer than
+/// [`DEFAULT_IDLE`] so a WAN stall of half a minute does not end connections
+/// that are in use. The peers use the lower of their two values, so a server
+/// left at 30 s still ends them at 30 s.
+pub(crate) const TRANSPORT_IDLE: Duration = Duration::from_secs(60);
 /// hysteria's handshake timeout, used for the whole dial + auth.
 pub(crate) const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(15);
 
@@ -74,7 +81,7 @@ pub(crate) fn transport(q: &QuicOptions, d: Tuning, cc: Arc<dyn ControllerFactor
         .receive_window(var(conn))
         .send_window(conn)
         .max_idle_timeout(Some(
-            IdleTimeout::try_from(q.idle_timeout.unwrap_or(DEFAULT_IDLE)).unwrap_or(IdleTimeout::from(VarInt::MAX)),
+            IdleTimeout::try_from(q.idle_timeout.unwrap_or(TRANSPORT_IDLE)).unwrap_or(IdleTimeout::from(VarInt::MAX)),
         ))
         .keep_alive_interval(q.keep_alive_period.or(d.keep_alive))
         .max_concurrent_uni_streams(d.incoming_uni.into())
@@ -116,8 +123,9 @@ pub(crate) struct Dialer {
 }
 
 /// How long a migrated connection may go without hearing from the server on
-/// its new path before it is given up.
-const MIGRATE_TIMEOUT: Duration = Duration::from_secs(4);
+/// its new path before it is given up. Generous: just after a wake or an
+/// interface change the new path is often slow to carry its first packets.
+const MIGRATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Dialer {
     pub(crate) fn new(

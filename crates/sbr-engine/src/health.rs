@@ -57,6 +57,11 @@ use crate::track::Conn;
 /// Remote silence that makes a live connection suspect. Shorter than most
 /// people wait for a page, longer than any server pauses inside a response.
 pub const STALL: Duration = Duration::from_secs(8);
+/// How long a connection that had been receiving stays open on a demoted
+/// leaf while it is stalled. A WAN stall on poor Wi-Fi ends within this and
+/// the transfer resumes; a censor's freeze does not, and the connection is
+/// then closed so the app retries on the member that replaced it.
+pub const FREEZE_GRACE: Duration = Duration::from_secs(30);
 /// Downstream bytes on one flow that prove it is not frozen: well past the
 /// 16–20 KB and 25-packet thresholds, with the tunnel's own handshake on top.
 pub const PROOF_BYTES: u64 = 64 * 1024;
@@ -496,6 +501,11 @@ impl Activity {
     /// [`watch`] has reported this connection and it has not recovered.
     pub fn stalled(&self) -> bool {
         self.stalled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stalled(&self, v: bool) {
+        self.stalled.store(v, Ordering::Relaxed);
     }
 }
 
