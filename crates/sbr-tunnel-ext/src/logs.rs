@@ -55,22 +55,32 @@ unsafe extern "C" {
 
 /// An `os_log_t` for one category of the extension's subsystem (its bundle
 /// identifier, as Swift's `Logger` used).
-pub struct Logger(*mut c_void);
+pub struct Logger {
+    log: *mut c_void,
+    /// Whether its public messages at the default level and above are also
+    /// kept with the recent lines, tagged with the category, so they can be
+    /// read back over XPC rather than only from the unified log.
+    kept: Option<&'static str>,
+}
 
 // SAFETY: os_log handles are immutable and usable from any thread.
 unsafe impl Send for Logger {}
 unsafe impl Sync for Logger {}
 
 impl Logger {
-    fn new(category: &str) -> Self {
+    fn new(category: &'static str, kept: bool) -> Self {
         let subsystem = NSBundle::mainBundle()
             .bundleIdentifier()
             .map_or_else(|| "sbr".to_owned(), |s| s.to_string());
         let subsystem = CString::new(subsystem).unwrap_or_default();
-        let category = CString::new(category).unwrap_or_default();
+        let name = CString::new(category).unwrap_or_default();
         // SAFETY: valid C strings; the handle is never released, as Swift's
         // static loggers are not.
-        Logger(unsafe { os_log_create(subsystem.as_ptr(), category.as_ptr()) })
+        let log = unsafe { os_log_create(subsystem.as_ptr(), name.as_ptr()) };
+        Logger {
+            log,
+            kept: kept.then_some(category),
+        }
     }
 
     /// Log `public_part` as is and `private_part` redacted (unless a profile
@@ -82,6 +92,9 @@ impl Logger {
             // Swift's `Logger.warning` and `.error` are both the error type.
             Level::Warn | Level::Error => OS_LOG_TYPE_ERROR,
         };
+        if level >= Level::Warn {
+            self.keep(level, public_part);
+        }
         self.raw(kind, public_part, private_part);
     }
 
@@ -89,7 +102,7 @@ impl Logger {
         let c = |s: &str| CString::new(s.replace('\0', " ")).unwrap_or_default();
         let (p, q) = (c(public_part), c(private_part));
         // SAFETY: a handle from os_log_create and two C strings.
-        unsafe { sbr_tunnel_os_log(self.0, kind, p.as_ptr(), q.as_ptr()) };
+        unsafe { sbr_tunnel_os_log(self.log, kind, p.as_ptr(), q.as_ptr()) };
     }
 
     pub fn info(&self, s: &str) {
@@ -102,27 +115,34 @@ impl Logger {
 
     /// At the default level, which the unified log keeps on disk.
     pub fn notice(&self, s: &str) {
+        self.keep(Level::Info, s);
         self.raw(OS_LOG_TYPE_DEFAULT, s, "");
+    }
+
+    fn keep(&self, level: Level, s: &str) {
+        if let Some(category) = self.kept {
+            append(level, &format!("{category}: {s}"));
+        }
     }
 }
 
 /// The provider's own messages.
 pub fn tunnel() -> &'static Logger {
     static L: OnceLock<Logger> = OnceLock::new();
-    L.get_or_init(|| Logger::new("tunnel"))
+    L.get_or_init(|| Logger::new("tunnel", false))
 }
 
 /// The content filter's messages.
 #[cfg(target_os = "macos")]
 pub fn filter() -> &'static Logger {
     static L: OnceLock<Logger> = OnceLock::new();
-    L.get_or_init(|| Logger::new("filter"))
+    L.get_or_init(|| Logger::new("filter", true))
 }
 
 /// The core's messages, forwarded from `sbr-apple`'s log callback.
 fn core() -> &'static Logger {
     static L: OnceLock<Logger> = OnceLock::new();
-    L.get_or_init(|| Logger::new("core"))
+    L.get_or_init(|| Logger::new("core", false))
 }
 
 /// Send the core's logs to the recent lines and to the unified log, where
@@ -209,6 +229,14 @@ pub fn open_file(dir: &Path) {
     };
     let len = file.metadata().map_or(0, |m| m.len());
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sink { file, len });
+}
+
+/// Open the session log in `dir` unless it is open already: the filter's
+/// start, which may come before or without the tunnel's.
+pub fn keep_file(dir: &Path) {
+    if SINK.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        open_file(dir);
+    }
 }
 
 /// Stop writing the session log, before its directory is erased.

@@ -1,0 +1,20 @@
+[package]
+name = "sbr-control"
+description = "What the Mac app's App Intents and the sbrctl helper can do: one set of commands, answered from the extension's XPC service and the app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "sbrctl"
+path = "src/main.rs"
+
+[dependencies]
+sbr-filter = { path = "../sbr-filter" }
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSString"] }

@@ -161,14 +161,77 @@ key holds the time of the request and is ignored two minutes later, so a
 configuration an interrupted erase left behind does not erase again at the next
 start.
 
-The app reads and changes the filter over XPC on the extension's Mach service
-(`NEMachServiceName`, `<TEAM_ID>.cc.blit.sbr.tunnel`). Each side requires the
-other's code signature (the team, and the app's or the extension's identifier),
-since the filter runs as root and its answers name every app's traffic. The
-apps tab ends with what the filter has seen: connections, reports with byte
-counts and drops carried out, which tell a filter macOS is not feeding from a
-quiet Mac. `log stream --predicate 'subsystem == "cc.blit.sbr.mac.tunnel" AND
-category == "filter"'` shows its decisions.
+The app and `sbrctl` (see "Automation on the Mac") read and change the filter
+over XPC on the extension's Mach service (`NEMachServiceName`,
+`<TEAM_ID>.cc.blit.sbr.tunnel`). Each side requires the other's code signature:
+the extension accepts the team with the app's identifier (`cc.blit.sbr.mac`) or
+`sbrctl`'s (`cc.blit.sbr.mac.ctl`), and they accept only the extension's, since
+the filter runs as root and its answers name every app's traffic. The extension
+starts the service from whichever of the filter and the tunnel starts first, and
+answers the log lines whenever it runs. The apps tab ends with what the filter
+has seen: connections, reports with byte counts and drops carried out, which
+tell a filter macOS is not feeding from a quiet Mac. `log stream --predicate
+'subsystem == "cc.blit.sbr.mac.tunnel" AND category == "filter"'` shows its
+decisions.
+
+A rule can be set for a while, from `sbrctl` or the **Set App Rule** intent:
+the extension remembers the rule it replaced and puts it back when the time is
+up, checking once a second and before every decision. The expiry is wall-clock
+time saved with the rules, so a block set by a script lapses on time even if
+the script crashes, the app quits or the extension restarts; one that lapsed
+while the extension was not running is lifted when it starts. Setting the rule
+again without a time cancels the expiry.
+
+## Automation on the Mac
+
+Everything the menu and the apps tab do can be done without them, for
+Shortcuts, Spotlight, Apple Intelligence and scripts. Two front ends share one
+set of commands (`crates/sbr-control`), so they answer alike:
+
+- **App Intents** in the Developer ID app (`MacIntents/`), which call into the
+  app through `sbr_gui_control` and return values rather than only succeeding:
+  Get sbr Status, Get App Firewall Apps, Set App Rule (with an optional
+  duration), Set App Filter, Set App Firewall, Allow macOS Services, Get sbr
+  Logs, Connect, Disconnect, Toggle Tunnel, Get Profiles, Select Profile, Get
+  Outbounds and Select Outbound. Apps and profiles are entities, so Shortcuts
+  offers them by name.
+- **`sbrctl`**, a command-line helper inside the app at
+  `sbr.app/Contents/Helpers/sbrctl`, signed by sbr's team as
+  `cc.blit.sbr.mac.ctl`. It exists because nothing on the command line can run
+  an App Intent (`shortcuts run` runs only shortcuts a user made), and a
+  script or an agent must work with nobody at the keyboard. It talks to the
+  extension directly, so it needs neither the app nor the tunnel running, and
+  prints JSON. It covers the app firewall and the logs; connecting, profiles,
+  outbounds and turning the app filter itself on or off need the app's
+  NetworkExtension configurations and are intents only.
+
+```sh
+sbrctl=/Applications/sbr.app/Contents/Helpers/sbrctl
+$sbrctl status --app leech            # keys, rules, what decides each app
+$sbrctl block 'path:/opt/homebrew/bin/leech' --for 10m
+$sbrctl clear 'path:/opt/homebrew/bin/leech'
+$sbrctl firewall on                   # refused (exit 3): lists what it would block
+$sbrctl firewall on --yes
+$sbrctl logs -n 100 --level warn
+```
+
+**The app firewall is an allowlist.** With it on, every app without an allow
+rule, its own or one it follows from the app it runs under, is blocked. A
+block therefore only matters while it is on, and turning it on cuts off every
+app not allowed: `sbrctl firewall on` refuses without `--yes` and lists those
+apps, and the **Set App Firewall** intent returns them. A block on a tool also
+blocks what it starts that has no rule of its own, such as the `ssh` a tool
+runs. A rule may name a key the filter has not seen yet; the answer says so
+(`known: false`), since a mistyped key matches nothing.
+
+Exit status: 0 done, 1 failed (the JSON error goes to stderr), 3 turning the
+app firewall on needs `--yes`. `status` succeeds with `"filter": "off"` or
+`"unreachable"` when the extension cannot answer, which also covers a copy of
+`sbrctl` taken out of the app and re-signed, or run from a build signed by
+another team.
+
+Turning the app filter on the first time asks to allow sbr to filter network
+content, which needs someone at the Mac.
 
 ## Profiles
 
@@ -279,10 +342,12 @@ only to apps with location access, so there networks are typed in.
 
 ## Shortcuts and Control Center
 
-App Intents: **Connect**, **Disconnect**, **Toggle Tunnel** and **Select
-Outbound** (a selector group and one of its members, offered from the running
-tunnel). The Control Center toggle uses the same code (`Shared/`), which needs
-only the saved VPN configuration and so also runs in the widget extension.
+App Intents on iOS and tvOS: **Connect**, **Disconnect**, **Toggle Tunnel**
+and **Select Outbound** (a selector group and one of its members, offered from
+the running tunnel). The Control Center toggle uses the same code (`Shared/`),
+which needs only the saved VPN configuration and so also runs in the widget
+extension. The Developer ID Mac app has its own, wider set: see "Automation on
+the Mac".
 
 ## Live Activity
 
@@ -333,3 +398,13 @@ log stream --predicate 'subsystem BEGINSWITH "cc.blit.sbr"' --level debug
 
 Core messages are `private`, because they contain destinations; a logging
 profile that enables private data shows them.
+
+That makes the unified log a poor source for a script: destinations read
+`<private>`, info and debug lines are not kept on disk, and the full lines the
+logs page shows live in the extension's memory and in a session log in its
+container, which on the Mac is the root-owned system extension's. The app
+reads those over the tunnel's provider messages, so only while the tunnel is
+up. On the Mac the extension also answers them over its XPC service whether or
+not the tunnel runs, with the filter's notices among them (`filter: …`): the
+**Get sbr Logs** intent and `sbrctl logs` read them, filtered by level and
+count, from the last 1000 lines.

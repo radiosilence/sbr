@@ -15,6 +15,8 @@ pub mod apps_view;
 pub mod connections;
 #[cfg(target_vendor = "apple")]
 pub mod connections_view;
+#[cfg(target_os = "macos")]
+pub mod control;
 #[cfg(target_vendor = "apple")]
 pub mod demo;
 #[cfg(target_vendor = "apple")]
@@ -243,6 +245,7 @@ pub fn run() {
             cx.set_quit_mode(QuitMode::Explicit);
             dock::show(false);
             menubar::install(&models, cx);
+            control::install(&models, cx);
             koan_kit::menu_bar::MenuBar::new("sbr")
                 .version(env!("CARGO_PKG_VERSION"))
                 .settings()
