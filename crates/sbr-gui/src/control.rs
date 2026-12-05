@@ -107,6 +107,19 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
         }
         Command::SetTunnel { on } => set_tunnel(on, models, cx).await,
         Command::Tunnel {} => Ok(Outcome::Tunnel(tunnel_state(models, cx))),
+        Command::UpdateExtension {} => {
+            if !crate::install::system_extension() {
+                return Err("this build has no system extension".into());
+            }
+            let update = models.vpn.update(cx, |v, cx| v.update_extension(true, cx));
+            // Approval and a restart still to come are states, not failures.
+            let result = update.await;
+            let state = crate::install::sysext::state();
+            match result {
+                Err(e) if state.pending.is_none() => Err(e),
+                _ => Ok(Outcome::Extension(state)),
+            }
+        }
         Command::Profiles {} => Ok(Outcome::Profiles(profiles(models, cx))),
         Command::SelectProfile { profile } => {
             let id = models.profiles.read_with(cx, |p, _| {
@@ -163,6 +176,7 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
             };
             if status && let Some(mut s) = without_filter {
                 s.tunnel = Some(tunnel_state(models, cx));
+                s.system_extension = extension_state(cx).await;
                 return Ok(Outcome::Status(s));
             }
             let client = client?;
@@ -176,6 +190,7 @@ async fn handle(command: Command, models: &Models, cx: &mut AsyncApp) -> Result<
             match result {
                 Ok(Outcome::Status(mut s)) if status => {
                     s.tunnel = Some(tunnel_state(models, cx));
+                    s.system_extension = extension_state(cx).await;
                     Ok(Outcome::Status(s))
                 }
                 other => other,
@@ -199,6 +214,20 @@ fn tunnel_state(models: &Models, cx: &mut AsyncApp) -> TunnelState {
         .into(),
         profile,
     }
+}
+
+/// The system extension's versions, asking macOS for the one enabled; none
+/// in a build without one. Runs on the main thread, as the app's tasks do;
+/// macOS gets three seconds to answer, after which the last answer stands.
+async fn extension_state(cx: &mut AsyncApp) -> Option<sbr_control::ExtensionState> {
+    if !crate::install::system_extension() {
+        return None;
+    }
+    if let Some(id) = crate::ne::tunnel_bundle_id() {
+        let limit = cx.background_executor().timer(Duration::from_secs(3));
+        let _ = crate::install::sysext::installed(&id, limit).await;
+    }
+    Some(crate::install::sysext::state())
 }
 
 /// Connects or disconnects as the menu does, then waits for the tunnel to

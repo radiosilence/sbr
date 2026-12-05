@@ -154,6 +154,26 @@ struct Active {
     stored: Option<StoredProfile>,
 }
 
+/// How long macOS gets to say which extension it runs.
+#[cfg(target_os = "macos")]
+const PROPERTIES_LIMIT: Duration = Duration::from_secs(3);
+
+/// Connects again after the extension under a connected tunnel was
+/// replaced, which ends the tunnel. The status may still read on for a
+/// while after the replacement, so it watches the whole fifteen seconds and
+/// connects the first time the tunnel is seen off; on demand reconnecting
+/// first, or a tunnel that never went down, leaves nothing to do.
+#[cfg(target_os = "macos")]
+async fn reconnect(vpn: &WeakEntity<Vpn>, tunnel: &Entity<Tunnel>, cx: &mut AsyncApp) {
+    for _ in 0..60 {
+        if matches!(tunnel.read_with(cx, |t, _| t.status), Status::Off | Status::Invalid) {
+            let _ = vpn.update(cx, |vpn, cx| vpn.set_on(true, cx));
+            return;
+        }
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+    }
+}
+
 /// What the configuration lost, for whoever keeps something from it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VpnEvent {
@@ -233,9 +253,66 @@ impl Vpn {
                 }
             })
             .detach();
+            vpn.update_extension(false, cx).detach();
         }
         vpn.apply(cx);
         vpn
+    }
+
+    /// Asks macOS for the extension this app ships when it runs an older
+    /// one, as after an upgrade: macOS keeps the old one until the containing
+    /// app asks. At launch (`force` false) it asks only when the shipped
+    /// build is newer than the one enabled and none waits for approval, so a
+    /// first launch, one after the user has yet to allow it, or an older copy
+    /// of the app asks nothing; two copies cannot keep replacing each other.
+    /// The Update Extension intent asks regardless. A tunnel that was on
+    /// when the old extension was replaced is connected again.
+    #[cfg(target_os = "macos")]
+    pub fn update_extension(&mut self, force: bool, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let Some(id) = crate::ne::tunnel_bundle_id() else {
+            return Task::ready(Err("this build names no tunnel extension".into()));
+        };
+        let tunnel = self.tunnel.clone();
+        cx.spawn(async move |this, cx| {
+            let limit = cx.background_executor().timer(PROPERTIES_LIMIT);
+            let found = sysext::installed(&id, limit).await;
+            if !force {
+                let found = found?;
+                let active = found.iter().find(|p| p.enabled && !p.uninstalling);
+                let waiting = found.iter().any(|p| p.awaiting_approval);
+                let newer = sysext::embedded_version()
+                    .zip(active)
+                    .is_some_and(|(e, a)| sysext::newer(&e, &a.version));
+                if waiting || !newer {
+                    return Ok(());
+                }
+            }
+            // The tunnel's state loads from its configuration at launch.
+            let started = Instant::now();
+            let was_on = loop {
+                let status = tunnel.read_with(cx, |t, _| t.status);
+                if status != Status::Invalid || started.elapsed() > Duration::from_secs(5) {
+                    break status.is_on();
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            };
+            let activated = sysext::activate(&id).await;
+            this.update(cx, |vpn, cx| {
+                vpn.needs_approval = sysext::awaiting_approval();
+                match &activated {
+                    Err(e) => vpn.fail(e.clone(), cx),
+                    Ok(()) => cx.notify(),
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            activated?;
+            let limit = cx.background_executor().timer(PROPERTIES_LIMIT);
+            let _ = sysext::installed(&id, limit).await;
+            if was_on {
+                reconnect(&this, &tunnel, cx).await;
+            }
+            Ok(())
+        })
     }
 
     /// The user allowed the extension, or it is waiting for them to; with

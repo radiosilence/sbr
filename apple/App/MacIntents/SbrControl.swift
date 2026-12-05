@@ -64,6 +64,16 @@ enum SbrControl {
         let profile: String?
     }
 
+    /// The system extension's build numbers: the one the app ships, the one
+    /// macOS has enabled, and an activation not finished (`activating`,
+    /// `approval` or `restart`).
+    struct SystemExtension: Decodable {
+        let embedded: String?
+        let active: String?
+        let pending: String?
+        let error: String?
+    }
+
     struct Status: Decodable {
         /// `on`, `off` or `unreachable`.
         let filter: String
@@ -72,6 +82,7 @@ enum SbrControl {
         let services: Bool?
         let note: String
         let tunnel: Tunnel?
+        let systemExtension: SystemExtension?
         let apps: [App]
     }
 

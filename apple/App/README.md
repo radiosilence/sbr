@@ -90,6 +90,19 @@ extension cannot be activated from anywhere else.
 While the system extension waits for approval, connecting reports it and the
 menu links to the settings pane, rather than waiting.
 
+macOS keeps running the system extension it has until the containing app asks
+for another, and nothing else may ask, so replacing the app (as `brew upgrade`
+does) leaves the old extension running. At launch the app therefore asks macOS
+which version it has enabled and, when the one it ships is a newer build
+(build numbers are timestamps), activates its own. It asks nothing when its
+build is the same or older, or when no extension is enabled yet or one waits
+for approval: a first launch prompts no sooner than a connect would, and two
+copies of the app cannot keep replacing each other's extension. Replacing the
+extension ends a connected tunnel, so for fifteen seconds afterwards the app
+connects it again the first time it is seen off, unless on demand has already
+brought it back. Approval still needed, or a restart macOS wants first, is
+reported as a connect failure is.
+
 In the Developer ID build the menu also switches the [app filter](#app-filter)
 and the app firewall, and lists the apps that used the network most today, each ticked
 while it is allowed; choosing one allows or blocks it. The list keeps the order
@@ -206,8 +219,9 @@ set of commands (`crates/sbr-control`), so they answer alike:
   Get sbr Status, Get App Firewall Apps, Set App Rule (with an optional
   duration), Set App Filter, Set App Firewall, Allow macOS Services, Get sbr
   Logs, Connect, Disconnect, Toggle Tunnel, Get Profiles, Select Profile, Get
-  Outbounds and Select Outbound. Apps and profiles are entities, so Shortcuts
-  offers them by name.
+  Outbounds, Select Outbound and Update Extension, which activates the
+  extension the app ships whatever macOS runs. Apps and profiles are entities,
+  so Shortcuts offers them by name.
 - **`sbrctl`**, a command-line helper inside the app at
   `sbr.app/Contents/Helpers/sbrctl`, signed by sbr's team as
   `cc.blit.sbr.mac.ctl`. It exists because nothing on the command line can run
@@ -245,6 +259,13 @@ having no filter). That covers an extension that is not running, an
 extension from another build that this app cannot reach, and a copy of
 `sbrctl` taken out of the app and re-signed, or run from a build signed by
 another team.
+
+`status` (and Get sbr Status) reports the system extension under
+`systemExtension`: `embedded`, the build number the app ships, and from the
+app also `active`, the one macOS has enabled, and `pending` while an
+activation waits (`activating`, `approval` or `restart`). Only the app may ask
+macOS about its extension, so `sbrctl` gives `embedded` alone; when it differs
+from what is running, the Update Extension intent asks for the new one.
 
 Turning the app filter on the first time asks to allow sbr to filter network
 content, which needs someone at the Mac.

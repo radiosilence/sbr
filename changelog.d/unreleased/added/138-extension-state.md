@@ -1,0 +1,1 @@
+- **Extension state for automation.** `sbrctl status` and Get sbr Status report the system extension's shipped build, and from the app also the active one and any activation waiting for approval or a restart. The **Update Extension** intent asks macOS for the extension the app ships.

@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use objc2::rc::Retained;
 use objc2_foundation::{NSBundle, NSDictionary, NSString};
 use sbr_filter::proto::{FirewallRequest, FirewallResponse};
 use sbr_filter::xpc::{Client, requirement};
@@ -63,14 +64,31 @@ pub fn client(bundle: &NSBundle) -> Result<Client, String> {
     Client::new(&services, &requirement(&team, &[&extension]))
 }
 
-/// The extension's `NetworkExtension.NEMachServiceName`, from its copy in
-/// the app: `Contents/Library/SystemExtensions/<id>.systemextension`.
-fn mach_service(app: &NSBundle, extension: &str) -> Result<String, String> {
+/// The extension `extension` as the app at `app` ships it:
+/// `Contents/Library/SystemExtensions/<id>.systemextension`.
+pub fn embedded(app: &NSBundle, extension: &str) -> Result<Retained<NSBundle>, String> {
     let path = std::path::PathBuf::from(app.bundlePath().to_string())
         .join("Contents/Library/SystemExtensions")
         .join(format!("{extension}.systemextension"));
-    let bundle = NSBundle::bundleWithPath(&NSString::from_str(&path.to_string_lossy()))
-        .ok_or_else(|| format!("the app has no system extension at {}", path.display()))?;
+    NSBundle::bundleWithPath(&NSString::from_str(&path.to_string_lossy()))
+        .ok_or_else(|| format!("the app has no system extension at {}", path.display()))
+}
+
+/// The `CFBundleVersion` of the extension `id` the app at `app` ships.
+pub fn embedded_version(app: &NSBundle, id: &str) -> Option<String> {
+    embedded(app, id)
+        .ok()?
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleVersion"))
+        .and_then(|s| s.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The extension's `NetworkExtension.NEMachServiceName`, from its copy in
+/// the app.
+fn mach_service(app: &NSBundle, extension: &str) -> Result<String, String> {
+    let bundle = embedded(app, extension)?;
+    let path = bundle.bundlePath().to_string();
     bundle
         .objectForInfoDictionaryKey(&NSString::from_str("NetworkExtension"))
         .and_then(|d| d.downcast::<NSDictionary>().ok())
@@ -78,14 +96,19 @@ fn mach_service(app: &NSBundle, extension: &str) -> Result<String, String> {
         .and_then(|s| s.downcast::<NSString>().ok())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("the system extension at {} names no Mach service", path.display()))
+        .ok_or_else(|| format!("the system extension at {path} names no Mach service"))
 }
 
 /// The client for the app bundle at `app`, for `sbrctl`.
 pub fn client_at(app: &Path) -> Result<Client, String> {
-    let bundle = NSBundle::bundleWithPath(&NSString::from_str(&app.to_string_lossy()))
-        .ok_or_else(|| format!("no app bundle at {}", app.display()))?;
+    let bundle = bundle_at(app)?;
     client(&bundle)
+}
+
+/// The app bundle at `app`.
+pub fn bundle_at(app: &Path) -> Result<Retained<NSBundle>, String> {
+    NSBundle::bundleWithPath(&NSString::from_str(&app.to_string_lossy()))
+        .ok_or_else(|| format!("no app bundle at {}", app.display()))
 }
 
 impl Ask for Client {
