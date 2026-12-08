@@ -350,7 +350,7 @@ fn parse_typed_server(o: &mut Obj, tag: String, ty: &str, diag: &mut Diag) -> Re
                             Some("GET") | Some("get") => true,
                             Some(m) => return Err(Error::at(&o.sub("method"), format!("unknown method {m:?}"))),
                         };
-                        let headers = crate::parse_headers(o, "headers")?;
+                        let headers = crate::tls::headers(o, "headers")?;
                         DnsServerKind::Https {
                             server,
                             tls,
