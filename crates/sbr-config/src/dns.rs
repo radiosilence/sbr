@@ -425,11 +425,6 @@ fn dns_tls(o: &mut Obj, diag: &mut Diag) -> Result<TlsOutbound> {
         ("fragment", tls.fragment),
         ("record_fragment", tls.record_fragment),
         ("fragment_split", tls.fragment_split.is_some()),
-        ("certificate_sha256", !tls.certificate_sha256.is_empty()),
-        (
-            "certificate_public_key_sha256",
-            !tls.certificate_public_key_sha256.is_empty(),
-        ),
         (
             "client_certificate",
             tls.client_certificate.is_some() || tls.client_certificate_path.is_some(),

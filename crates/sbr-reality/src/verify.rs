@@ -185,3 +185,45 @@ fn subject_public_key_info(cert: &[u8]) -> Option<&[u8]> {
     let (tag, whole, _) = tlv(tbs)?;
     (tag == 0x30).then_some(whole)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(v: &Arc<dyn ServerCertVerifier>, der: &CertificateDer<'_>) -> bool {
+        let name = ServerName::try_from("localhost").unwrap();
+        v.verify_server_cert(der, &[], &name, &[], UnixTime::now()).is_ok()
+    }
+
+    #[test]
+    fn insecure_pins_and_roots() {
+        let p = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let der = cert.der().clone();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(sha256(b));
+        let leaf = vec![b64(&der)];
+        let spki = vec![b64(subject_public_key_info(&der).unwrap())];
+        let other = vec![b64(b"another certificate")];
+
+        assert!(check(&server_verifier(&p, true, &[], &[], None).unwrap(), &der));
+        assert!(check(&server_verifier(&p, false, &leaf, &[], None).unwrap(), &der));
+        assert!(check(&server_verifier(&p, false, &[], &spki, None).unwrap(), &der));
+        assert!(!check(&server_verifier(&p, false, &other, &[], None).unwrap(), &der));
+        // A pin overrides `insecure`: an unpinned certificate is refused.
+        assert!(!check(&server_verifier(&p, true, &other, &[], None).unwrap(), &der));
+        // The bundled roots do not know a self-signed certificate; the
+        // certificate itself as the CA does.
+        assert!(!check(&server_verifier(&p, false, &[], &[], None).unwrap(), &der));
+        let pem = cert.pem();
+        assert!(check(
+            &server_verifier(&p, false, &[], &[], Some(pem.as_bytes())).unwrap(),
+            &der
+        ));
+        assert!(server_verifier(&p, false, &leaf, &[], Some(pem.as_bytes())).is_err());
+        assert!(server_verifier(&p, false, &[], &[], Some(b"no pem here")).is_err());
+    }
+}
