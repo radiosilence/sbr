@@ -19,7 +19,6 @@
 mod conn;
 pub(crate) mod ech;
 mod io;
-pub(crate) mod verify;
 
 use std::io as stdio;
 use std::sync::Arc;
@@ -30,7 +29,7 @@ use rustls::client::EchMode;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
+use rustls::{ClientConfig, SupportedProtocolVersion};
 use sbr_config::TlsOutbound;
 use sbr_core::Stream;
 use sbr_core::dns::Dns;
@@ -63,44 +62,16 @@ pub fn browser_fingerprint(t: &TlsOutbound) -> Result<Option<sbr_reality::Finger
 }
 
 /// `insecure`, pins, a configured CA, or the webpki roots.
-pub fn server_verifier(
-    t: &TlsOutbound,
-    base: Option<&std::path::Path>,
-) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String> {
+pub fn server_verifier(t: &TlsOutbound, base: Option<&std::path::Path>) -> Result<Arc<dyn ServerCertVerifier>, String> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let pinned = !t.certificate_sha256.is_empty() || !t.certificate_public_key_sha256.is_empty();
     let ca = inline_or_file(&t.certificate, &t.certificate_path, base)?;
-    if pinned && ca.is_some() {
-        return Err(invalid(
-            "tls.certificate_sha256: conflicts with certificate or certificate_path",
-        ));
-    }
-    if t.insecure || pinned {
-        let v = verify::Pinned::new(
-            &t.certificate_sha256,
-            &t.certificate_public_key_sha256,
-            t.insecure && !pinned,
-            &provider,
-        )?;
-        return Ok(Arc::new(v));
-    }
-    let mut roots = RootCertStore::empty();
-    match &ca {
-        Some(pem) => {
-            for c in CertificateDer::pem_slice_iter(pem) {
-                let c = c.map_err(|e| invalid(format!("tls.certificate: {e}")))?;
-                roots.add(c).map_err(|e| invalid(format!("tls.certificate: {e}")))?;
-            }
-            if roots.is_empty() {
-                return Err(invalid("tls.certificate: no certificate found"));
-            }
-        }
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-    }
-    let v = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-        .build()
-        .map_err(|e| invalid(format!("tls.certificate: {e}")))?;
-    Ok(v)
+    sbr_reality::verify::server_verifier(
+        &provider,
+        t.insecure,
+        &t.certificate_sha256,
+        &t.certificate_public_key_sha256,
+        ca.as_deref(),
+    )
 }
 
 fn parse_server_name(t: &TlsOutbound, server: &str) -> Result<ServerName<'static>, String> {

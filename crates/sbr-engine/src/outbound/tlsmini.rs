@@ -12,13 +12,12 @@ use std::cell::RefCell;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::{
     ActiveKeyExchange, CryptoProvider, GetRandomFailed, SecureRandom, SharedSecret, SupportedKxGroup,
 };
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, SignatureScheme};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, NamedGroup};
 use sbr_config::TlsOutbound;
 
 #[derive(Clone)]
@@ -53,9 +52,6 @@ impl TlsClient {
         if t.client_certificate.is_some() || t.client_certificate_path.is_some() {
             return Err("tls.client_certificate: not supported by sbr yet".into());
         }
-        if !t.certificate_sha256.is_empty() || !t.certificate_public_key_sha256.is_empty() {
-            return Err("tls certificate pinning: not supported by sbr yet".into());
-        }
         let fingerprint = crate::tls::browser_fingerprint(t)?;
         let version = |v: &str| match v {
             "1.3" => 13,
@@ -75,30 +71,18 @@ impl TlsClient {
             return Err("tls: no usable version (sbr supports TLS 1.2 and 1.3)".into());
         }
 
-        let verifier: Arc<dyn ServerCertVerifier> = if t.insecure {
-            Arc::new(Insecure)
-        } else {
-            let mut roots = rustls::RootCertStore::empty();
-            let pem = match (&t.certificate, &t.certificate_path) {
-                (Some(pem), _) => Some(pem.as_bytes().to_vec()),
-                (None, Some(path)) => {
-                    Some(std::fs::read(path).map_err(|e| format!("tls.certificate_path: {path}: {e}"))?)
-                }
-                (None, None) => None,
-            };
-            match pem {
-                Some(pem) => {
-                    for cert in CertificateDer::pem_slice_iter(&pem) {
-                        let cert = cert.map_err(|e| format!("tls.certificate: {e}"))?;
-                        roots.add(cert).map_err(|e| format!("tls.certificate: {e}"))?;
-                    }
-                }
-                None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-            }
-            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
-                .build()
-                .map_err(|e| format!("tls: {e}"))?
+        let ca = match (&t.certificate, &t.certificate_path) {
+            (Some(pem), _) => Some(pem.as_bytes().to_vec()),
+            (None, Some(path)) => Some(std::fs::read(path).map_err(|e| format!("tls.certificate_path: {path}: {e}"))?),
+            (None, None) => None,
         };
+        let verifier = sbr_reality::verify::server_verifier(
+            &provider(),
+            t.insecure,
+            &t.certificate_sha256,
+            &t.certificate_public_key_sha256,
+            ca.as_deref(),
+        )?;
         let name = t.server_name.clone().unwrap_or_else(|| server.to_owned());
         let server_name = ServerName::try_from(name.trim_start_matches('[').trim_end_matches(']').to_owned())
             .map_err(|e| format!("tls.server_name: {e}"))?;
@@ -181,43 +165,6 @@ fn build(
     // Every connection is a fresh handshake: no tickets to correlate.
     c.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(c))
-}
-
-#[derive(Debug)]
-struct Insecure;
-
-impl ServerCertVerifier for Insecure {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-    // `insecure` skips the certificate check only; the handshake signature is
-    // still verified against the presented key, as in the shared TLS layer.
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &provider().signature_verification_algorithms)
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &provider().signature_verification_algorithms)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        provider().signature_verification_algorithms.supported_schemes()
-    }
 }
 
 /// Deterministic ClientHello support. `ClientConnection::new` builds the

@@ -1,0 +1,1 @@
+- **Certificate pins on hysteria2, TUIC, uTLS outbounds and DNS servers.** `certificate_sha256` and `certificate_public_key_sha256` were refused there; every TLS client now checks certificates through one implementation, so a fix to it reaches all of them.

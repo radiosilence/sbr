@@ -6276,7 +6276,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]
@@ -6404,6 +6403,7 @@ dependencies = [
  "ruzstd",
  "tokio",
  "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
