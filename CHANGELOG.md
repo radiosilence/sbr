@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- **TUIC connections migrate across a handover.** As hysteria2's do, live TUIC connections move to a socket on the new path, keeping their streams and UDP sessions.
+
+### Changed
+
+- **urltest prefers member order on a new network.** After a network change, the next check picks as if no member were selected, so a group the old network pushed off its first member returns to it when that member is within `tolerance`. sing-box keeps the current member, which left groups on REALITY after a handover even where hysteria2, which survives the next handover, worked again.
+- **VLESS with Vision carries non-QUIC UDP/443.** Only a QUIC Initial to port 443 is refused, so a VPN client on UDP/443, such as AWS Client VPN by default, connects through a Vision outbound.
+
+### Fixed
+
+- **TUIC dropped pooled connections only on idle timeout after a network change.** They are now closed at once, so the next request dials over the new path.
+
+### Internal
+
+- **Tasks are mise file tasks.** `just` is gone: each task is a script under `mise-tasks/`, listed by `mise tasks`, with its arguments in `mise run <task> --help`.
+- **Shared release tasks.** `changelog`, `release` and a new `unreleased` (what is waiting to be released; exit 1 when nothing is) come from radiosilence/repo-tools at a pinned commit, in place of copies that had drifted.
+- **Shared tasks from repo-tools' main.** `changelog`, `unreleased`, `release`, `fmt`, `audit` and `setup:hooks` come from radiosilence/repo-tools as a whole directory, so new shared tasks arrive without a change here; a task of the same name here still wins.
+
 ## 0.8.3
 
 ### Internal
