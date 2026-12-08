@@ -585,3 +585,41 @@ async fn probes_of_one_server_are_spaced_out() {
     assert!(x < times[1], "the second server did not wait behind the first's queue");
     i.shutdown();
 }
+
+/// A group the old network pushed onto its second member returns to the
+/// first after a network change, though the second is within `tolerance`:
+/// member order is the preference on each new network.
+#[tokio::test]
+async fn network_change_reselects_by_member_order() {
+    let web = web().await;
+    let a = censor(connect_proxy(Duration::ZERO).await).await;
+    let b = connect_proxy(Duration::ZERO).await;
+    let cfg = format!(
+        r#"{{"log":{{"level":"warn"}},
+        "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+        "outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["a","b"],"url":"http://127.0.0.1:{web}/big","interval":"10m","tolerance":1000}},
+            {{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}},
+            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}],
+        "experimental":{{"clash_api":{{"external_controller":"127.0.0.1:0"}}}}}}"#,
+        a.port
+    );
+    a.set(REFUSE);
+    let i = start(&cfg).await;
+    let ctl = i.clash_api.unwrap();
+    let on_b = until(Duration::from_secs(10), async || {
+        api(ctl, "/proxies/auto").await["now"] == "b"
+    })
+    .await;
+    assert!(on_b.is_some(), "b selected while a refuses");
+
+    a.set(PASS);
+    i.engine.network_changed();
+    // A use re-probes the group, should the change have found it idle.
+    let _c = socks_connect(port(&i, "in"), echo().await).await;
+    let on_a = until(Duration::from_secs(10), async || {
+        api(ctl, "/proxies/auto").await["now"] == "a"
+    })
+    .await;
+    assert!(on_a.is_some(), "a selected again after the network change");
+}

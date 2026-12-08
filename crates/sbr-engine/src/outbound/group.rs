@@ -625,6 +625,10 @@ pub struct UrlTest {
     /// A network change came while nothing probed, or while asleep: check
     /// everything, fresh or not, at the next chance.
     stale: AtomicBool,
+    /// A network change came: the next check reselects as if nothing were
+    /// selected, so member order decides between members within `tolerance`
+    /// of each other, instead of keeping the member the old network chose.
+    reorder: AtomicBool,
     /// How idle the group was when the device went to sleep, in ms.
     idle_at_sleep: AtomicU64,
 }
@@ -670,6 +674,7 @@ impl UrlTest {
             epoch: Instant::now(),
             last_active: AtomicU64::new(0),
             stale: AtomicBool::new(false),
+            reorder: AtomicBool::new(false),
             idle_at_sleep: AtomicU64::new(0),
         }))
     }
@@ -756,11 +761,12 @@ impl UrlTest {
     /// more than `tolerance`. Returns (index, measured).
     /// Degraded members are skipped while any healthy member has answered.
     fn select(&self) -> (usize, bool) {
-        self.pick(None)
+        self.pick(None, true)
     }
 
-    /// [`Self::select`] with member `skip` treated as unmeasured.
-    fn pick(&self, skip: Option<usize>) -> (usize, bool) {
+    /// [`Self::select`] with member `skip` treated as unmeasured; without
+    /// `sticky`, the current member gets no preference.
+    fn pick(&self, skip: Option<usize>, sticky: bool) -> (usize, bool) {
         let state: Vec<(Option<Delay>, bool)> = self
             .members
             .iter()
@@ -780,7 +786,8 @@ impl UrlTest {
         };
         let mut best: Option<(usize, u16)> = None;
         let cur = self.selected.load(Ordering::Relaxed);
-        if cur != usize::MAX
+        if sticky
+            && cur != usize::MAX
             && let Some(h) = usable(cur)
         {
             best = Some((cur, h.delay));
@@ -801,7 +808,7 @@ impl UrlTest {
 
     /// The measured member selection would pick with `failed` left out.
     fn select_without(&self, failed: usize) -> Option<usize> {
-        match self.pick(Some(failed)) {
+        match self.pick(Some(failed), true) {
             (i, true) => Some(i),
             _ => None,
         }
@@ -820,8 +827,12 @@ impl UrlTest {
 
     /// Re-select; true if the group switched.
     pub fn perform_update_check(&self) -> bool {
+        self.update_check(true)
+    }
+
+    fn update_check(&self, sticky: bool) -> bool {
         let _g = self.update.lock().unwrap();
-        let (i, measured) = self.select();
+        let (i, measured) = self.pick(None, sticky);
         let cur = self.selected.load(Ordering::Relaxed);
         if cur == usize::MAX {
             self.selected.store(i, Ordering::Relaxed);
@@ -836,6 +847,7 @@ impl UrlTest {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
+        self.reorder.store(true, Ordering::Release);
         if self.probing() && !self.env.asleep() {
             if let Some(me) = self.me.upgrade() {
                 self.env.spawn(async move {
@@ -861,6 +873,7 @@ impl UrlTest {
             // waiting for it instead means a parent group testing this one
             // sees its results (fresh members are then skipped, so it's cheap).
             let _running = self.checking.lock().await;
+            let reorder = self.reorder.swap(false, Ordering::AcqRel);
             // Before the group has picked anything, take the first member
             // that answers rather than waiting for the slowest.
             let first = || {
@@ -877,7 +890,7 @@ impl UrlTest {
                 &first,
             )
             .await;
-            self.perform_update_check();
+            self.update_check(!reorder);
             r
         })
     }

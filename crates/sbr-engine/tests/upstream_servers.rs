@@ -9,6 +9,8 @@
 //!   ECDSA P-256 certificate pinned as the client's only trust anchor, and
 //!   `userpass` auth (client password `name:password`).
 //!
+//! - sing-box TUIC, for connection migration only.
+//!
 //! The client outbounds are built the way `singbox.ts::buildProfile` builds
 //! them. Binaries come from `$SBR_XRAY` / `$SBR_HYSTERIA` (and `$SBR_SING_BOX`
 //! for the Shadowsocks exit), else `PATH`; a missing one skips its tests.
@@ -1131,6 +1133,80 @@ async fn hysteria2_apernet_migration() {
     // The same QUIC connection carries new streams too.
     tcp_roundtrip(&out, common::echo().await, 64 * 1024).await.unwrap();
     assert_eq!(nat.seen(), 2 * before, "no reconnect");
+}
+
+/// TUIC roams as hysteria2 does: a stream opened before the path dies keeps
+/// flowing over the same QUIC connection after `network_migrate`, against a
+/// sing-box TUIC server with the old path blackholed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tuic_singbox_migration() {
+    let Some(bin) = find_bin("SBR_SING_BOX", "sing-box") else {
+        return;
+    };
+    let dir = temp_dir("tuic");
+    let (cert, key) = hy2_cert();
+    std::fs::write(dir.join("cert.pem"), &cert).unwrap();
+    std::fs::write(dir.join("key.pem"), &key).unwrap();
+    let port = common::free_udp_port();
+    let cfg = json!({
+        "log": {"level": "warn"},
+        "inbounds": [{"type": "tuic", "listen": "127.0.0.1", "listen_port": port,
+                      "users": [{"uuid": ADMIN_UUID, "password": HY2_PASSWORD}],
+                      "tls": {"enabled": true, "alpn": ["h3"],
+                              "certificate_path": dir.join("cert.pem"), "key_path": dir.join("key.pem")}}],
+        "outbounds": [{"type": "direct"}],
+    });
+    let path = dir.join("tuic.json");
+    std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let _server = Proc(
+        Command::new(&bin)
+            .args(["run", "-c"])
+            .arg(&path)
+            .stdout(Stdio::null())
+            .stderr(log_stdio())
+            .spawn()
+            .unwrap(),
+    );
+    let nat = Nat::start(SocketAddr::from(([127, 0, 0, 1], port))).await;
+    let engine = engine(vec![json!({
+        "type": "tuic", "tag": "tuic", "server": "127.0.0.1", "server_port": nat.addr.port(),
+        "uuid": ADMIN_UUID, "password": HY2_PASSWORD,
+        "tls": {"enabled": true, "server_name": HY2_SNI, "alpn": ["h3"], "certificate": cert},
+    })]);
+    let out = engine.outbound("tuic").unwrap().clone();
+    // The server takes a moment to start listening.
+    let mut s = None;
+    for _ in 0..40 {
+        if let Ok(c) = out.connect(&Destination::from(common::echo().await)).await {
+            s = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (mut r, mut w) = tokio::io::split(s.expect("tuic server never answered"));
+    let data = pattern(MIB, 5);
+    let mut got = vec![0u8; MIB];
+    w.write_all(&data[..64 * 1024]).await.unwrap();
+    r.read_exact(&mut got[..64 * 1024]).await.unwrap();
+    let before = nat.seen();
+    assert!(before >= 1);
+
+    nat.cut();
+    engine.network_migrate().await;
+    assert!(nat.seen() > before, "the connection should have moved to a new socket");
+    let after = nat.seen();
+    let writer = tokio::spawn(async move {
+        w.write_all(&data).await.unwrap();
+        (w, data)
+    });
+    tokio::time::timeout(Duration::from_secs(15), r.read_exact(&mut got))
+        .await
+        .expect("stream stalled after migration")
+        .unwrap();
+    let (_w, data) = writer.await.unwrap();
+    assert!(got == data, "data mismatch after migration");
+    tcp_roundtrip(&out, common::echo().await, 64 * 1024).await.unwrap();
+    assert_eq!(nat.seen(), after, "no reconnect");
 }
 
 // ---------------------------------------------------------------------------

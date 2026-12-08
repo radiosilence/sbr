@@ -29,8 +29,8 @@ use tokio::sync::mpsc;
 
 use super::Upstream;
 use super::quic::{
-    DEFAULT_IDLE, Dialer, Packet, PinnedUdp, Pool, Pooled, SessionEntry, Sessions, Tuning, UDP_QUEUE, Usage, UseGuard,
-    io_err, recv_into, transport, watch,
+    DEFAULT_IDLE, Dialer, EndpointSlot, Packet, PinnedUdp, Pool, Pooled, SessionEntry, Sessions, Tuning, UDP_QUEUE,
+    Usage, UseGuard, io_err, recv_into, transport, watch,
 };
 
 const VERSION: u8 = 5;
@@ -70,6 +70,8 @@ pub struct Tuic {
 
 struct Session {
     conn: Connection,
+    /// Shared with `watch`, which clears it when the connection closes.
+    endpoint: EndpointSlot,
     usage: Arc<Usage>,
     udp: Arc<Sessions<u16>>,
     next_udp: AtomicU16,
@@ -202,8 +204,10 @@ impl Tuic {
                 conn
             }
         };
+        let endpoint: EndpointSlot = Arc::new(Mutex::new(Some(endpoint)));
         let session = Arc::new(Session {
             conn: conn.clone(),
+            endpoint: endpoint.clone(),
             usage: Arc::default(),
             udp: Arc::new(Sessions::new()),
             next_udp: AtomicU16::new(0),
@@ -221,7 +225,7 @@ impl Tuic {
         tokio::spawn(watch(
             conn,
             session.usage.clone(),
-            Arc::new(Mutex::new(Some(endpoint))),
+            endpoint,
             self.quic.idle_timeout.unwrap_or(DEFAULT_IDLE),
             Some((self.heartbeat, beat)),
         ));
@@ -322,6 +326,29 @@ impl Outbound for Tuic {
 
     fn kind(&self) -> &'static str {
         "tuic"
+    }
+
+    fn migrate(&self) -> Option<BoxFuture<'_, bool>> {
+        if !self.dialer.migratable() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let mut ok = true;
+            for s in self.pool.live() {
+                // Closed since `live()`: nothing left to move.
+                let Some(endpoint) = s.endpoint.lock().unwrap().clone() else {
+                    continue;
+                };
+                ok &= self.dialer.migrate(&endpoint, &s.conn).await;
+            }
+            ok
+        }))
+    }
+
+    fn network_changed(&self) {
+        for s in self.pool.live() {
+            s.conn.close(0u32.into(), b"");
+        }
     }
 
     /// The handshake round trip of a connection dialed for the probe and

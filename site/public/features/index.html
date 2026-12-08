@@ -34,7 +34,7 @@
 <li><span class="name">trojan</span><div><p>Over TLS or any of the transports below.</p></div></li>
 <li><span class="name">vmess</span><div><p>AEAD.</p></div></li>
 <li><span class="name">shadowsocks</span><div><p>AEAD and 2022 ciphers, TCP and UDP, UDP over TCP v1 and v2.</p></div></li>
-<li><span class="name">tuic</span><div><p>Version 5, every UDP relay mode, 0-RTT.</p></div></li>
+<li><span class="name">tuic</span><div><p>Version 5, every UDP relay mode, 0-RTT. Live connections migrate across a Wi-Fi to cellular handover, as hysteria2's do.</p></div></li>
 <li><span class="name">wireguard</span><div><p>A userspace endpoint used as an outbound. Its TCP runs on sbr's own TCP stack, whose buffers hold memory only for data in flight or unread, and recovers loss inside the tunnel with SACK.</p></div></li>
 <li><span class="name">ssh</span><div><p>One SSH connection per outbound carries a channel per stream, with pinned host keys and OpenSSH 9.9's banner and algorithm order, so the banner and the key exchange agree. It sends no keepalives, so an idle connection costs no wakeups. Keys are ed25519 or ECDSA; RSA is refused because the available implementation is not constant-time.</p></div></li>
 <li><span class="name">anytls</span><div><p>With its padding scheme.</p></div></li>
