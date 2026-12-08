@@ -7,7 +7,7 @@ name: CI/CD
 # once, alongside the checks rather than after them: a broken build is one tap
 # from the previous one, and waiting on the tests is the cost worth not paying.
 # CD runs after `Checks` has passed on main. A push that changes the workspace version to one not yet released (a merged
-# `just release` pull request) also releases: the iOS and tvOS builds to
+# `mise run release` pull request) also releases: the iOS and tvOS builds to
 # TestFlight's public group, from `Release (macOS)`'s xcframework, the
 # Developer ID macOS disk image, the command-line binaries and the GitHub
 # release, whose tag CI creates, then the Homebrew formula for the command line. The Mac app's
@@ -29,6 +29,9 @@ on:
   workflow_dispatch:
 
 env:
+  # A task runs with the tools its job installed, never installing the rest
+  # of mise.toml on the way.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
   CARGO_TERM_COLOR: always
 
 # The macOS runners are few, so a run nobody will look at gives way to the
@@ -39,7 +42,7 @@ env:
 # A run that may release is in a group of its own and is never cancelled, and
 # nor is a manual run. The group is chosen before any job runs, so it cannot
 # ask `changes`: a push may release when its head commit is titled `release: `
-# (as scripts/release.sh names its pull request) or changes Cargo.toml, which
+# (as mise-tasks/release names its pull request) or changes Cargo.toml, which
 # also keeps an ordinary dependency change from being cancelled.
 concurrency:
   group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || (startsWith(github.event.head_commit.message, 'release: ') || contains(github.event.head_commit.modified, 'Cargo.toml')) && format('release-{0}', github.sha) || 'main' }}"
@@ -97,7 +100,7 @@ jobs:
               exit 1
             fi
             if ! grep -qxF "## $version" CHANGELOG.md; then
-              echo "::error::CHANGELOG.md has no section for $version: release with just release"
+              echo "::error::CHANGELOG.md has no section for $version: release with mise run release"
               exit 1
             fi
           fi
@@ -296,7 +299,7 @@ jobs:
             fi
           done
 
-  # CHANGELOG.md is generated from changelog.d/ (scripts/changelog.py). A pull
+  # CHANGELOG.md is generated from changelog.d/ (mise-tasks/changelog/_default). A pull
   # request adds fragments without regenerating it, so only its fragments and
   # the released versions are checked; a release pull request, the one that
   # writes CHANGELOG.md, must write exactly what the fragments make.
@@ -306,14 +309,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 -m unittest scripts/test_changelog.py
+      - run: mise-tasks/changelog/test
       - env:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           if [[ "$HEAD_REF" == release-v* ]]; then
-            python3 scripts/changelog.py --check
+            mise-tasks/changelog/_default --check
           else
-            python3 scripts/changelog.py --lint
+            mise-tasks/changelog/_default --lint
           fi
 
   # Always runs: the workflows are checked wherever the change is, and the

@@ -1,4 +1,4 @@
-# The App Store listing for the iOS and tvOS apps, pushed by `just app-store`
+# The App Store listing for the iOS and tvOS apps, pushed by `mise run app:store`
 # and promoted to App Review by the `store.yml` workflow. `[tv]` overrides the
 # fields that differ on the Apple TV; everything else is shared. The Mac app is
 # not listed: it ships as a Developer ID disk image.

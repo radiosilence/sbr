@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Push the App Store listing"
+#USAGE arg "[args]" var=#true
+#
+# Push the App Store listing (apple/store/listing.toml): text, review details,
+# the newest processed build of the version, and screenshots given as
+# `iphone=DIR ipad=DIR` (or `--platform tvos tv=DIR`). `--attachment FILE`
+# gives App Review a recording; `--submit` submits, as store.yml does.
+set -euo pipefail
+uv run apple/store/push.py "$@"

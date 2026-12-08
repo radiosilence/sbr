@@ -394,7 +394,7 @@ a day; later builds of the same version are normally approved at once.
 
 ```sh
 APPLE_API_KEY_PATH=AuthKey.p8 APPLE_API_KEY_ID=... APPLE_API_ISSUER_ID=... \
-  just app-store [--platform ios|tvos] [--version X.Y.Z] [--submit] [iphone=DIR ipad=DIR | tv=DIR]
+  mise run app:store [--platform ios|tvos] [--version X.Y.Z] [--submit] [iphone=DIR ipad=DIR | tv=DIR]
 ```
 
 Only iOS and tvOS are listed; the Mac app ships as a Developer ID disk image.
@@ -419,7 +419,7 @@ without it. `APPLE_REVIEW_PHONE` gives App Review's contact number the same
 way.
 
 Screenshots are taken on a Mac and passed as directories, one per display
-type; `just app-store-shots SRC OUT` frames them with the captions in
+type; `mise run app:store-shots SRC OUT` frames them with the captions in
 `store/captions.toml` (`captions-tv` for the Apple TV), whose keys name the
 files to capture. `--screenshots` uses `store/screenshots/{iphone,ipad,tv}`
 once they are committed there. `--attachment FILE` replaces the App Review

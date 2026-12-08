@@ -26,7 +26,7 @@ change reaches a phone fastest by being on main.
 - A merge to main cancels main's run in progress, its TestFlight upload
   included, and the newer run uploads instead. When the user is waiting on a
   particular build, let it upload before merging the next change.
-- Releases are the exception: `just release patch|minor|major` opens the
+- Releases are the exception: `mise run release patch|minor|major` opens the
   release PR, merged the same way, but CD publishes nothing until `Checks`
   has passed on main.
 

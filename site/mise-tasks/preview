@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Serve the site on http://localhost:3000 as the image does"
+set -euo pipefail
+nano-web serve public --port 3000 --dev

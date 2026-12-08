@@ -7,7 +7,7 @@ name: App Store
 # app ships as a Developer ID disk image.
 #
 # Screenshots and the App Review attachment are pushed from a Mac with
-# `just app-store`, since they are made there and stay with the version record.
+# `mise run app:store`, since they are made there and stay with the version record.
 
 on:
   workflow_dispatch:
@@ -32,6 +32,11 @@ permissions:
 concurrency:
   group: app-store
   cancel-in-progress: false
+
+env:
+  # A task runs with the tools its job installed, never installing the rest
+  # of mise.toml on the way.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
 
 jobs:
   promote:
