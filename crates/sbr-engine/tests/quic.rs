@@ -4,9 +4,6 @@
 //! path (or have `sing-box` on `PATH`). Without one, every test prints why
 //! and passes.
 
-#[path = "common/censor.rs"]
-mod censor;
-
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,6 +17,9 @@ use sbr_engine::sbr_core::dns::SystemDns;
 use sbr_engine::sbr_core::{Destination, Outbound};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
+
+mod common;
+use common::{censor, free_udp_port};
 
 const PASSWORD: &str = "correct horse";
 const UUID: &str = "2dd61d93-75d8-4da4-ac0e-6aece7eac365";
@@ -69,14 +69,6 @@ fn cert(dir: &std::path::Path) -> Cert {
         cert_path,
         key_path,
     }
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// Starts sing-box with one inbound (`inbound` is the JSON object minus

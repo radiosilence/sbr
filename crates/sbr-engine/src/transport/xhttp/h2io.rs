@@ -8,14 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use h2::client::{ResponseFuture, SendRequest};
 use h2::{RecvStream, SendStream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OnceCell;
 use tracing::debug;
 
 use super::super::ServerDialer;
+use super::super::h2::h2_err;
 
 /// Go's `http2.Transport` defaults are 4 MiB per stream and 1 GiB per
 /// connection. The connection window is what the server may park unread
@@ -23,15 +24,6 @@ use super::super::ServerDialer;
 /// 4 MiB where memory is capped (the iOS extension's ~50 MB).
 const STREAM_WINDOW: u32 = if crate::MOBILE { 2 } else { 4 } * 1024 * 1024;
 const CONN_WINDOW: u32 = if crate::MOBILE { 4 } else { 16 } * 1024 * 1024;
-const MAX_WRITE: usize = 64 * 1024;
-
-pub fn h2_err(e: h2::Error) -> io::Error {
-    if e.is_io() {
-        e.into_io().unwrap()
-    } else {
-        io::Error::other(e)
-    }
-}
 
 #[derive(Default)]
 pub struct H2Conn {
@@ -215,69 +207,5 @@ impl AsyncRead for H2Down {
                 Recv::Done => return Poll::Ready(Ok(())),
             }
         }
-    }
-}
-
-/// An upload: a streaming request body.
-pub struct H2Up {
-    send: SendStream<Bytes>,
-    pending: BytesMut,
-    closed: bool,
-}
-
-impl H2Up {
-    pub fn new(send: SendStream<Bytes>) -> Self {
-        Self {
-            send,
-            pending: BytesMut::new(),
-            closed: false,
-        }
-    }
-
-    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.pending.is_empty() {
-            let cap = self.send.capacity();
-            if cap == 0 {
-                self.send.reserve_capacity(self.pending.len());
-                match ready!(self.send.poll_capacity(cx)) {
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => return Poll::Ready(Err(h2_err(e))),
-                    None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                }
-            }
-            let chunk = self.pending.split_to(cap.min(self.pending.len())).freeze();
-            self.send.send_data(chunk, false).map_err(h2_err)?;
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for H2Up {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        ready!(this.poll_flush_pending(cx))?;
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let n = buf.len().min(MAX_WRITE);
-        this.pending.extend_from_slice(&buf[..n]);
-        if let Poll::Ready(Err(e)) = this.poll_flush_pending(cx) {
-            return Poll::Ready(Err(e));
-        }
-        Poll::Ready(Ok(n))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_flush_pending(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_flush_pending(cx))?;
-        if !this.closed {
-            this.closed = true;
-            this.send.send_data(Bytes::new(), true).map_err(h2_err)?;
-        }
-        Poll::Ready(Ok(()))
     }
 }

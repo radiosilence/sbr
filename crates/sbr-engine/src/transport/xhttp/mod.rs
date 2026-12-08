@@ -443,7 +443,7 @@ impl Endpoint {
                     .request(&self.dialer, self.keepalive, self.h2_request(&req, None)?, false)
                     .await
                     .inspect_err(|_| slot.mark_closed())?;
-                Ok((Up::H2(h2io::H2Up::new(send)), Down::H2(h2io::H2Down::new(resp))))
+                Ok((Up::H2(super::h2::H2Send::new(send)), Down::H2(h2io::H2Down::new(resp))))
             }
             Version::H3 => {
                 let (c, d) = self.h3(slot);
@@ -846,7 +846,7 @@ impl AsyncRead for Down {
 
 enum Up {
     H1(h1::ChunkedWriter<WriteHalf<Stream>>),
-    H2(h2io::H2Up),
+    H2(super::h2::H2Send),
     H3(Box<h3io::H3Up>),
     Packet(PacketUp),
 }

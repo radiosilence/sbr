@@ -16,23 +16,11 @@ use sbr_engine::{Instance, Settings};
 use shadowsocks::config::{ServerConfig, ServerType};
 use shadowsocks::context::Context;
 use shadowsocks::relay::tcprelay::proxy_listener::ProxyListener;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
-async fn sink() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a = l.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut s, _) = l.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 256 * 1024];
-                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
-            });
-        }
-    });
-    a
-}
+mod common;
+use common::{free_port, sink, socks};
 
 async fn ss_server(method: &str, key: &str) -> u16 {
     let cfg = ServerConfig::new(
@@ -59,25 +47,6 @@ async fn ss_server(method: &str, key: &str) -> u16 {
         }
     });
     port
-}
-
-async fn socks(proxy: u16, target: SocketAddr) -> TcpStream {
-    let mut s = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
-    s.set_nodelay(true).unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
-    let mut r = [0u8; 2];
-    s.read_exact(&mut r).await.unwrap();
-    let mut req = vec![5, 1, 0, 1];
-    let std::net::IpAddr::V4(ip) = target.ip() else {
-        unreachable!()
-    };
-    req.extend_from_slice(&ip.octets());
-    req.extend_from_slice(&target.port().to_be_bytes());
-    s.write_all(&req).await.unwrap();
-    let mut rep = [0u8; 10];
-    s.read_exact(&mut rep).await.unwrap();
-    assert_eq!(rep[1], 0);
-    s
 }
 
 async fn blast(streams: Vec<TcpStream>, secs: u64) -> f64 {
@@ -179,12 +148,4 @@ async fn run_pair(name: &str, p1: u16, p2: u16, n: usize, secs: u64, target: Soc
         "  {name:<9} socks -> ss-2022 -> ss     {:>7.2} Gbit/s",
         blast(v, secs).await
     );
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }

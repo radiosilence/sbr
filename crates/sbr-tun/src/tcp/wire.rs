@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 
 use crate::device::HEADROOM;
-use crate::packet::{PROTO_TCP, Parsed, rd16, wr16};
+use crate::packet::{PROTO_TCP, Parsed, fold, rd16, wr16};
 
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
@@ -246,13 +246,6 @@ pub fn finish(buf: &mut [u8], o: &Out<'_>) {
     t[20..20 + o.opts.len()].copy_from_slice(o.opts.as_slice());
     let ck = !fold(pseudo + sum_be(t));
     wr16(t, 16, ck);
-}
-
-pub fn fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
 }
 
 /// One's-complement sum of `data` as big-endian 16-bit words, unfolded

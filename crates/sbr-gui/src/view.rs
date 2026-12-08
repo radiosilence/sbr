@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use koan_kit::app::*;
 use koan_kit::components::{Button, ButtonKind, Meter, ScrollArea, SectionHeading};
 use koan_kit::raw::{Hsla, px};
-use koan_kit::theme::{KoanStyled, Look, Space, Tone, TypeRole, label};
+use koan_kit::theme::{Look, Space, Tone, TypeRole, label};
 
 use crate::graph;
 use crate::proto::{Group, Member};
 use crate::tunnel::{POLL, Sample, Tunnel};
+use crate::ui::text;
 
 pub struct TunnelPage {
     tunnel: Entity<Tunnel>,
@@ -38,13 +39,6 @@ impl TunnelPage {
             _observe,
         }
     }
-}
-
-fn text(s: impl Into<SharedString>, role: TypeRole, tone: Tone, look: &Look) -> Div {
-    div()
-        .text_role(role, look)
-        .text_color(look.text_color(tone))
-        .child(s.into())
 }
 
 impl Render for TunnelPage {
@@ -177,8 +171,7 @@ impl Render for TunnelPage {
         let this = cx.entity();
         for g in groups {
             let testing = t.testing.contains(&g.tag);
-            let shown = open.contains(&g.tag);
-            content = content.child(self.group(g, testing, shown, &open, &this, narrow, &look));
+            content = content.child(self.group(g, testing, &open, &this, narrow, &look));
         }
 
         div()
@@ -217,17 +210,16 @@ fn gauge(name: &str, value: String, trend: Vec<f64>, look: &Look) -> Div {
 
 impl TunnelPage {
     /// A group under its heading, which folds it away; open, its members.
-    #[allow(clippy::too_many_arguments)]
     fn group(
         &self,
         g: &Group,
         testing: bool,
-        shown: bool,
         open: &BTreeSet<String>,
         this: &Entity<Self>,
         narrow: bool,
         look: &Look,
     ) -> Div {
+        let shown = open.contains(&g.tag);
         let tunnel = self.tunnel.clone();
         let tag = g.tag.clone();
         let test = Button::new(SharedString::from(format!("test-{}", g.tag)), ButtonKind::Compact)

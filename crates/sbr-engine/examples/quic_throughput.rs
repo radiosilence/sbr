@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+use common::{free_port, sbr_client, socks};
+
 async fn sink(total: Arc<AtomicU64>) -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
@@ -39,25 +42,6 @@ async fn sink(total: Arc<AtomicU64>) -> SocketAddr {
     a
 }
 
-async fn socks(proxy: u16, target: SocketAddr) -> TcpStream {
-    let mut s = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
-    s.set_nodelay(true).unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
-    let mut r = [0u8; 2];
-    s.read_exact(&mut r).await.unwrap();
-    let std::net::IpAddr::V4(ip) = target.ip() else {
-        unreachable!()
-    };
-    let mut req = vec![5, 1, 0, 1];
-    req.extend_from_slice(&ip.octets());
-    req.extend_from_slice(&target.port().to_be_bytes());
-    s.write_all(&req).await.unwrap();
-    let mut rep = [0u8; 10];
-    s.read_exact(&mut rep).await.unwrap();
-    assert_eq!(rep[1], 0, "socks connect failed");
-    s
-}
-
 /// utime + stime in seconds (USER_HZ is 100 on Linux).
 fn cpu_secs(pid: u32) -> f64 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -65,14 +49,6 @@ fn cpu_secs(pid: u32) -> f64 {
     let rest = &stat[stat.rfind(')').unwrap() + 2..];
     let f: Vec<&str> = rest.split_whitespace().collect();
     (f[11].parse::<f64>().unwrap() + f[12].parse::<f64>().unwrap()) / 100.0
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 struct Kill(Child);
@@ -151,17 +127,6 @@ async fn run(
         client_cpu: c1 - c0,
         server_cpu: s1 - s0,
     }
-}
-
-fn sbr_client(config: &str) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let o = sbr_engine::sbr_config::Options::parse(&std::fs::read_to_string(config).unwrap()).unwrap();
-        let _i = sbr_engine::Instance::start(&o, sbr_engine::Settings::default())
-            .await
-            .unwrap();
-        std::future::pending::<()>().await
-    });
 }
 
 fn main() {
