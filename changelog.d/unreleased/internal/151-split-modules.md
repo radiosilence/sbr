@@ -1,0 +1,1 @@
+- **The tunnel extension and config parser are split into modules.** `tunnel.rs` and `sbr-config`'s `lib.rs` had grown to hold several unrelated jobs each; the duplicate HTTP header parser in `sbr-config` is gone.
