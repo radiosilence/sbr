@@ -1,0 +1,1 @@
+- **The release moves the app's version itself.** The shared release raises `MARKETING_VERSION` with the crates, so the `release:bump` hook that did it is gone.
