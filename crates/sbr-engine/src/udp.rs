@@ -43,6 +43,14 @@ const MAX_DNS_INFLIGHT: usize = 128;
 const READ_BUFFER: usize = if crate::MOBILE { 16 * 1024 } else { 65535 };
 
 /// How a packet inbound delivers datagrams back to its client.
+/// A QUIC Initial to UDP/443 on an outbound that refuses QUIC. Only QUIC:
+/// a VPN client on UDP/443 sends something else and is carried.
+fn refuses_quic(out: &dyn sbr_core::Outbound, dest: &Destination, first: &[u8]) -> bool {
+    dest.port == 443
+        && out.refuses_quic()
+        && matches!(sniff::packet(first, &[sbr_core::Protocol::Quic]), Sniffed::Found { .. })
+}
+
 pub trait UdpWriteBack: Send + Sync + 'static {
     /// Send `payload` to client `to`, appearing to come from `from`.
     fn write_back(&self, payload: &[u8], from: &Destination, to: SocketAddr) -> io::Result<()>;
@@ -302,13 +310,7 @@ impl Engine {
                 // Failing QUIC (the TUN answers ICMP unreachable) makes the
                 // client fall back to TCP at once. Unsupported, as other
                 // refusals by policy are: expected, and logged quietly.
-                let quic = first_dest.port == 443
-                    && out.refuses_quic()
-                    && matches!(
-                        sniff::packet(&first, &[sbr_core::Protocol::Quic]),
-                        Sniffed::Found { .. }
-                    );
-                let connected = if quic {
+                let connected = if refuses_quic(out.as_ref(), &first_dest, &first) {
                     Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "XTLS rejected QUIC on UDP/443",
@@ -462,5 +464,43 @@ impl Engine {
             }
             _ => unreachable!("non-final action"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use sbr_core::{BoxFuture, Outbound, Stream};
+
+    use super::*;
+
+    struct NoQuic;
+    impl Outbound for NoQuic {
+        fn tag(&self) -> &str {
+            "vision"
+        }
+        fn kind(&self) -> &'static str {
+            "vless"
+        }
+        fn connect<'a>(&'a self, _: &'a Destination) -> BoxFuture<'a, io::Result<Stream>> {
+            unimplemented!()
+        }
+        fn refuses_quic(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn refuses_only_quic_on_443() {
+        let to = |port| Destination::from(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port));
+        let mut initial = vec![0xc3, 0, 0, 0, 1];
+        initial.resize(1200, 0);
+        // OpenVPN's P_CONTROL_HARD_RESET_CLIENT_V2 opcode, then a session id.
+        let mut openvpn = vec![0x38];
+        openvpn.resize(1200, 0x42);
+        assert!(refuses_quic(&NoQuic, &to(443), &initial));
+        assert!(!refuses_quic(&NoQuic, &to(443), &openvpn));
+        assert!(!refuses_quic(&NoQuic, &to(8443), &initial));
     }
 }
