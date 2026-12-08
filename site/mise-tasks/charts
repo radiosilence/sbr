@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Render src/benchmarks.json into the charts in public/benchmarks/"
+set -euo pipefail
+python3 -I src/charts.py

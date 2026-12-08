@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Frame App Store screenshots with their captions"
+#USAGE arg "<src>"
+#USAGE arg "<out>"
+#USAGE arg "[captions]" default="captions"
+#
+# Frame App Store screenshots with their captions (apple/store/captions.toml,
+# or captions-tv for the Apple TV): `mise run app:store-shots DIR target/shots`
+set -euo pipefail
+uv run apple/store/frame.py apple/store/${usage_captions}.toml ${usage_src} ${usage_out}

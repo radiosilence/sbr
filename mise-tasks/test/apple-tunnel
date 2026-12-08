@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Run sbr in a real macOS packet tunnel and check TCP, DNS, UDP and bulk through it"
+set -euo pipefail
+apple/TunnelCheck/tunnel-check.sh
