@@ -457,6 +457,9 @@ impl GroupEnv {
     /// See `Engine::network_changed`.
     pub fn network_changed(&self) {
         self.health.clear();
+        // Delays measured on the old path: none may count as fresh, so the
+        // next check of any group measures every member on the new one.
+        self.history.lock().unwrap().clear();
         for g in self.urltests() {
             g.network_changed();
         }
@@ -625,10 +628,13 @@ pub struct UrlTest {
     /// A network change came while nothing probed, or while asleep: check
     /// everything, fresh or not, at the next chance.
     stale: AtomicBool,
-    /// A network change came: the next check reselects as if nothing were
-    /// selected, so member order decides between members within `tolerance`
-    /// of each other, instead of keeping the member the old network chose.
-    reorder: AtomicBool,
+    /// Network changes seen. A check that starts after one and measures a
+    /// member reselects as if nothing were selected, so member order decides
+    /// between members within `tolerance` of each other, instead of keeping
+    /// the member the old network chose.
+    changes: AtomicU64,
+    /// The last of `changes` a check has reselected for.
+    reordered: AtomicU64,
     /// How idle the group was when the device went to sleep, in ms.
     idle_at_sleep: AtomicU64,
 }
@@ -674,7 +680,8 @@ impl UrlTest {
             epoch: Instant::now(),
             last_active: AtomicU64::new(0),
             stale: AtomicBool::new(false),
-            reorder: AtomicBool::new(false),
+            changes: AtomicU64::new(0),
+            reordered: AtomicU64::new(0),
             idle_at_sleep: AtomicU64::new(0),
         }))
     }
@@ -827,10 +834,11 @@ impl UrlTest {
 
     /// Re-select; true if the group switched.
     pub fn perform_update_check(&self) -> bool {
-        self.update_check(true)
+        self.update_check(true).0
     }
 
-    fn update_check(&self, sticky: bool) -> bool {
+    /// Re-select; (switched, measured).
+    fn update_check(&self, sticky: bool) -> (bool, bool) {
         let _g = self.update.lock().unwrap();
         let (i, measured) = self.pick(None, sticky);
         let cur = self.selected.load(Ordering::Relaxed);
@@ -838,16 +846,16 @@ impl UrlTest {
             self.selected.store(i, Ordering::Relaxed);
         } else if measured && i != cur {
             self.switch_to(i);
-            return true;
+            return (true, measured);
         }
-        false
+        (false, measured)
     }
 
     fn network_changed(&self) {
         if !self.started.load(Ordering::Relaxed) {
             return;
         }
-        self.reorder.store(true, Ordering::Release);
+        self.changes.fetch_add(1, Ordering::AcqRel);
         if self.probing() && !self.env.asleep() {
             if let Some(me) = self.me.upgrade() {
                 self.env.spawn(async move {
@@ -873,7 +881,7 @@ impl UrlTest {
             // waiting for it instead means a parent group testing this one
             // sees its results (fresh members are then skipped, so it's cheap).
             let _running = self.checking.lock().await;
-            let reorder = self.reorder.swap(false, Ordering::AcqRel);
+            let change = self.changes.load(Ordering::Acquire);
             // Before the group has picked anything, take the first member
             // that answers rather than waiting for the slowest.
             let first = || {
@@ -890,7 +898,10 @@ impl UrlTest {
                 &first,
             )
             .await;
-            self.update_check(!reorder);
+            let sticky = change == self.reordered.load(Ordering::Acquire);
+            if self.update_check(sticky).1 && !sticky {
+                self.reordered.fetch_max(change, Ordering::AcqRel);
+            }
             r
         })
     }

@@ -13,7 +13,7 @@
 //!
 //! The client outbounds are built the way `singbox.ts::buildProfile` builds
 //! them. Binaries come from `$SBR_XRAY` / `$SBR_HYSTERIA` (and `$SBR_SING_BOX`
-//! for the Shadowsocks exit), else `PATH`; a missing one skips its tests.
+//! for the Shadowsocks exit and the TUIC server), else `PATH`; a missing one skips its tests.
 
 mod common;
 

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -72,6 +72,9 @@ struct Session {
     conn: Connection,
     /// Shared with `watch`, which clears it when the connection closes.
     endpoint: EndpointSlot,
+    /// The handshake has completed. A 0-RTT connection is pooled before it
+    /// has, and QUIC does not let one migrate until then.
+    established: Arc<AtomicBool>,
     usage: Arc<Usage>,
     udp: Arc<Sessions<u16>>,
     next_udp: AtomicU16,
@@ -176,6 +179,7 @@ impl Tuic {
             cc,
         );
         let (endpoint, connecting) = self.dialer.start(t).await?;
+        let established = Arc::new(AtomicBool::new(true));
         let early = if self.zero_rtt && !probe {
             connecting.into_0rtt()
         } else {
@@ -186,8 +190,11 @@ impl Tuic {
                 // Streams go out as 0-RTT data now; the exporter needs the
                 // finished handshake, so authenticate once it completes.
                 let (c, uuid, pw) = (conn.clone(), self.uuid, self.password.clone());
+                established.store(false, Ordering::Release);
+                let done = established.clone();
                 tokio::spawn(async move {
                     accepted.await;
+                    done.store(true, Ordering::Release);
                     if let Err(e) = authenticate(&c, &uuid, &pw).await {
                         tracing::debug!(error = %e, "tuic: auth");
                         c.close(0u32.into(), b"");
@@ -208,6 +215,7 @@ impl Tuic {
         let session = Arc::new(Session {
             conn: conn.clone(),
             endpoint: endpoint.clone(),
+            established,
             usage: Arc::default(),
             udp: Arc::new(Sessions::new()),
             next_udp: AtomicU16::new(0),
@@ -335,6 +343,12 @@ impl Outbound for Tuic {
         Some(Box::pin(async move {
             let mut ok = true;
             for s in self.pool.live() {
+                // Still in its 0-RTT handshake, which the new path cannot
+                // finish: closed, so the next request dials there.
+                if !s.established.load(Ordering::Acquire) {
+                    s.conn.close(0u32.into(), b"");
+                    continue;
+                }
                 // Closed since `live()`: nothing left to move.
                 let Some(endpoint) = s.endpoint.lock().unwrap().clone() else {
                     continue;

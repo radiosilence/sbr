@@ -622,4 +622,5 @@ async fn network_change_reselects_by_member_order() {
     })
     .await;
     assert!(on_a.is_some(), "a selected again after the network change");
+    i.shutdown();
 }
