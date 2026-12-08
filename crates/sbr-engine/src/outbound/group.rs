@@ -599,6 +599,9 @@ impl Outbound for Selector {
         let member = self.current();
         Box::pin(async move { member.connect_udp(dest).await })
     }
+    fn refuses_quic(&self) -> bool {
+        self.current().refuses_quic()
+    }
     fn as_group(&self) -> Option<&dyn Group> {
         Some(self)
     }
@@ -1072,6 +1075,9 @@ impl Outbound for UrlTest {
         self.touch();
         let member = self.current();
         Box::pin(async move { member.connect_udp(dest).await })
+    }
+    fn refuses_quic(&self) -> bool {
+        self.current().refuses_quic()
     }
     fn as_group(&self) -> Option<&dyn Group> {
         Some(self)

@@ -32,6 +32,12 @@ pub trait Outbound: Send + Sync {
             ))
         })
     }
+    /// Refuses QUIC to UDP/443, as VLESS with Vision does. The engine
+    /// checks the first datagram, so other UDP to port 443 (OpenVPN, AWS
+    /// Client VPN) is still carried.
+    fn refuses_quic(&self) -> bool {
+        false
+    }
     /// Groups expose their selection API.
     fn as_group(&self) -> Option<&dyn Group> {
         None

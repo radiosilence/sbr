@@ -299,7 +299,24 @@ impl Engine {
                 let first_dest = options.apply(&meta.destination);
                 let first_dest_c = first_dest.clone();
                 debug!(source = %source, dest = %meta.destination, outbound = out.tag(), "udp route");
-                let conn: Arc<dyn sbr_core::PacketConn> = match out.connect_udp(&first_dest).await {
+                // Failing QUIC (the TUN answers ICMP unreachable) makes the
+                // client fall back to TCP at once. Unsupported, as other
+                // refusals by policy are: expected, and logged quietly.
+                let quic = first_dest.port == 443
+                    && out.refuses_quic()
+                    && matches!(
+                        sniff::packet(&first, &[sbr_core::Protocol::Quic]),
+                        Sniffed::Found { .. }
+                    );
+                let connected = if quic {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "XTLS rejected QUIC on UDP/443",
+                    ))
+                } else {
+                    out.connect_udp(&first_dest).await
+                };
+                let conn: Arc<dyn sbr_core::PacketConn> = match connected {
                     Ok(c) => {
                         self.connects_ok.fetch_add(1, Ordering::Relaxed);
                         Arc::from(c)
