@@ -6187,7 +6187,7 @@ dependencies = [
 
 [[package]]
 name = "sbr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6202,7 +6202,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-apple"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "ipnet",
  "libc",
@@ -6215,7 +6215,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-config"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -6227,7 +6227,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-control"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "clap",
  "objc2 0.6.5",
@@ -6239,7 +6239,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-core"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -6254,7 +6254,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-dns"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6281,7 +6281,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-engine"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aes 0.9.4",
  "aws-lc-rs",
@@ -6337,7 +6337,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-filter"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -6348,7 +6348,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-gui"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -6379,7 +6379,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-message"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -6388,7 +6388,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-reality"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -6408,7 +6408,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-tun"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "ipnet",
@@ -6421,7 +6421,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-tunnel-ext"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "block2 0.6.2",
  "cc",
