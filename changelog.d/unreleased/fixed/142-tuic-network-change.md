@@ -1,0 +1,1 @@
+- **TUIC dropped pooled connections only on idle timeout after a network change.** They are now closed at once, so the next request dials over the new path.
