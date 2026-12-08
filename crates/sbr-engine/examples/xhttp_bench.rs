@@ -21,6 +21,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+use common::{cpu_seconds, free_port, x25519};
+
 const UUID: &str = "6f1c2a8e-0b7d-4c55-9e3a-2d4b8f9a1c70";
 const SNI: &str = "www.example.com";
 const SHORT_ID: &str = "a1b2c3d4e5f60718";
@@ -31,21 +34,6 @@ impl Drop for Kill {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn cpu_secs() -> f64 {
-    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
-    t(u.ru_utime) + t(u.ru_stime)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,27 +107,14 @@ async fn measure(out: &Arc<dyn Outbound>, n: usize, secs: u64, dir: Dir) -> (f64
         Dir::Down => down_total.load(Ordering::Relaxed),
     };
     tokio::time::sleep_until(warm.into()).await;
-    let (b0, c0, t0) = (bytes(), cpu_secs(), Instant::now());
+    let (b0, c0, t0) = (bytes(), cpu_seconds(), Instant::now());
     tokio::time::sleep_until(deadline.into()).await;
-    let (b1, c1, t1) = (bytes(), cpu_secs(), Instant::now());
+    let (b1, c1, t1) = (bytes(), cpu_seconds(), Instant::now());
     for t in tasks {
         t.abort();
     }
     let gb = (b1 - b0) as f64 / 1e9;
     (gb * 8.0 / (t1 - t0).as_secs_f64(), (c1 - c0) / gb.max(1e-9))
-}
-
-fn x25519(bin: &str) -> (String, String) {
-    let out = Command::new(bin).arg("x25519").output().unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    let field = |pred: &dyn Fn(&str) -> bool| {
-        text.lines()
-            .find(|l| pred(&l.to_ascii_lowercase()))
-            .and_then(|l| l.split_once(':'))
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap()
-    };
-    (field(&|l| l.starts_with("private")), field(&|l| l.contains("public")))
 }
 
 async fn dest() -> SocketAddr {

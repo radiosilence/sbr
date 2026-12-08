@@ -93,7 +93,7 @@ impl H2Pool {
     }
 }
 
-fn h2_err(e: h2::Error) -> io::Error {
+pub(crate) fn h2_err(e: h2::Error) -> io::Error {
     if e.is_io() {
         e.into_io().unwrap()
     } else {
@@ -108,12 +108,11 @@ enum Recv {
 }
 
 pub struct H2Stream {
-    send: SendStream<Bytes>,
+    /// The request body; its queue holds gun frames when `gun` is set.
+    tx: H2Send,
     recv: Recv,
     /// Current received DATA chunk.
     rcur: Bytes,
-    /// Bytes queued for sending (framed, if gun).
-    pending: BytesMut,
     gun: bool,
     /// gun read state: payload bytes left in the current message, bytes to
     /// skip after it, and a partially read message header.
@@ -121,22 +120,19 @@ pub struct H2Stream {
     msg_skip: usize,
     hdr: [u8; 16],
     hdr_len: usize,
-    closed: bool,
 }
 
 impl H2Stream {
     pub(crate) fn new(resp: ResponseFuture, send: SendStream<Bytes>, gun: bool) -> Self {
         Self {
-            send,
+            tx: H2Send::new(send),
             recv: Recv::Response(resp),
             rcur: Bytes::new(),
-            pending: BytesMut::new(),
             gun,
             msg_left: 0,
             msg_skip: 0,
             hdr: [0; 16],
             hdr_len: 0,
-            closed: false,
         }
     }
 
@@ -176,23 +172,6 @@ impl H2Stream {
                 Recv::Done => return Poll::Ready(Ok(false)),
             }
         }
-    }
-
-    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.pending.is_empty() {
-            let cap = self.send.capacity();
-            if cap == 0 {
-                self.send.reserve_capacity(self.pending.len());
-                match ready!(self.send.poll_capacity(cx)) {
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => return Poll::Ready(Err(h2_err(e))),
-                    None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                }
-            }
-            let chunk = self.pending.split_to(cap.min(self.pending.len())).freeze();
-            self.send.send_data(chunk, false).map_err(h2_err)?;
-        }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -275,7 +254,7 @@ impl AsyncRead for H2Stream {
 impl AsyncWrite for H2Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_pending(cx))?;
+        ready!(this.tx.poll_flush_pending(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -295,15 +274,74 @@ impl AsyncWrite for H2Stream {
                 varint[vl] = b | 0x80;
                 vl += 1;
             }
-            this.pending.reserve(6 + vl + n);
-            this.pending.put_u8(0);
-            this.pending.put_u32((1 + vl + n) as u32);
-            this.pending.put_u8(0x0a);
-            this.pending.put_slice(&varint[..vl]);
+            this.tx.pending.reserve(6 + vl + n);
+            this.tx.pending.put_u8(0);
+            this.tx.pending.put_u32((1 + vl + n) as u32);
+            this.tx.pending.put_u8(0x0a);
+            this.tx.pending.put_slice(&varint[..vl]);
         } else {
-            this.pending.reserve(n);
+            this.tx.pending.reserve(n);
         }
-        this.pending.put_slice(&buf[..n]);
+        this.tx.pending.put_slice(&buf[..n]);
+        if let Poll::Ready(Err(e)) = this.tx.poll_flush_pending(cx) {
+            return Poll::Ready(Err(e));
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tx).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tx).poll_shutdown(cx)
+    }
+}
+
+/// A streaming request body: writes queue in `pending` and go out as the
+/// stream's flow-control window opens.
+pub struct H2Send {
+    send: SendStream<Bytes>,
+    pending: BytesMut,
+    closed: bool,
+}
+
+impl H2Send {
+    pub fn new(send: SendStream<Bytes>) -> Self {
+        Self {
+            send,
+            pending: BytesMut::new(),
+            closed: false,
+        }
+    }
+
+    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.pending.is_empty() {
+            let cap = self.send.capacity();
+            if cap == 0 {
+                self.send.reserve_capacity(self.pending.len());
+                match ready!(self.send.poll_capacity(cx)) {
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => return Poll::Ready(Err(h2_err(e))),
+                    None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                }
+            }
+            let chunk = self.pending.split_to(cap.min(self.pending.len())).freeze();
+            self.send.send_data(chunk, false).map_err(h2_err)?;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H2Send {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.poll_flush_pending(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let n = buf.len().min(MAX_WRITE);
+        this.pending.extend_from_slice(&buf[..n]);
         if let Poll::Ready(Err(e)) = this.poll_flush_pending(cx) {
             return Poll::Ready(Err(e));
         }

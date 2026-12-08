@@ -27,6 +27,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+use common::{free_port, free_udp_port, sbr_client, x25519};
+
 const UUID: &str = "6f1c2a8e-0b7d-4c55-9e3a-2d4b8f9a1c70";
 const SNI: &str = "www.microsoft.com";
 
@@ -43,22 +46,6 @@ fn cpu_secs(pid: u32) -> f64 {
     rest.split(':')
         .fold(0.0, |acc, part| acc * 60.0 + part.parse::<f64>().unwrap_or(0.0))
         + days * 86400.0
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 struct Kill(Child);
@@ -237,36 +224,12 @@ async fn measure(
     })
 }
 
-fn sbr_client(config: &str) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let o = sbr_engine::sbr_config::Options::parse(&std::fs::read_to_string(config).unwrap()).unwrap();
-        let _i = sbr_engine::Instance::start(&o, sbr_engine::Settings::default())
-            .await
-            .unwrap();
-        std::future::pending::<()>().await
-    });
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--sbr-client") {
         return sbr_client(&args[2]);
     }
     tokio::runtime::Runtime::new().unwrap().block_on(bench(args));
-}
-
-fn xray_keys(bin: &str) -> (String, String) {
-    let out = Command::new(bin).arg("x25519").output().unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    let field = |pred: &dyn Fn(&str) -> bool| {
-        text.lines()
-            .find(|l| pred(&l.to_ascii_lowercase()))
-            .and_then(|l| l.split_once(':'))
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap()
-    };
-    (field(&|l| l.starts_with("private")), field(&|l| l.contains("public")))
 }
 
 /// A dest that answers nothing useful: Xray only needs it to complete its
@@ -305,7 +268,7 @@ async fn dest() -> SocketAddr {
 /// TLS with a pinned certificate, the same Vision path for clients whose
 /// REALITY the server refuses. Returns both client outbounds.
 async fn start_xray(bin: &str, dir: &Path) -> (Kill, String, String) {
-    let (private_key, public_key) = xray_keys(bin);
+    let (private_key, public_key) = x25519(bin);
     let dest = dest().await;
     let port = free_port();
     let tls_port = free_port();

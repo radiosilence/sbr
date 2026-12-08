@@ -17,22 +17,10 @@ use shadowsocks::config::{ServerConfig, ServerType};
 use shadowsocks::context::Context;
 use shadowsocks::relay::tcprelay::proxy_listener::ProxyListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
-async fn sink() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a = l.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut s, _) = l.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 256 * 1024];
-                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
-            });
-        }
-    });
-    a
-}
+mod common;
+use common::{free_port, sink};
 
 async fn ss_server(method: &str, key: &str) -> u16 {
     let cfg = ServerConfig::new(
@@ -179,12 +167,4 @@ async fn run_pair(name: &str, p1: u16, p2: u16, n: usize, secs: u64, target: Soc
         "  {name:<9} socks -> ss-2022 -> ss     {:>7.2} Gbit/s",
         blast(v, secs).await
     );
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }

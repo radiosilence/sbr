@@ -22,6 +22,9 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+use common::{cpu_seconds, free_port, socks};
+
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
 /// Upload sink on one port, download source (writes forever) on another.
@@ -49,32 +52,6 @@ async fn sink_and_source() -> (SocketAddr, SocketAddr) {
         }
     });
     (sink, source)
-}
-
-async fn socks(proxy: u16, target: SocketAddr) -> TcpStream {
-    let mut s = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
-    s.set_nodelay(true).unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
-    let mut r = [0u8; 2];
-    s.read_exact(&mut r).await.unwrap();
-    let std::net::IpAddr::V4(ip) = target.ip() else {
-        unreachable!()
-    };
-    let mut req = vec![5, 1, 0, 1];
-    req.extend_from_slice(&ip.octets());
-    req.extend_from_slice(&target.port().to_be_bytes());
-    s.write_all(&req).await.unwrap();
-    let mut rep = [0u8; 10];
-    s.read_exact(&mut rep).await.unwrap();
-    assert_eq!(rep[1], 0, "socks connect failed");
-    s
-}
-
-fn cpu_seconds() -> f64 {
-    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
-    t(u.ru_utime) + t(u.ru_stime)
 }
 
 /// (Gbit/s, process CPU-seconds per GB) over `secs` across `streams` connections.
@@ -115,14 +92,6 @@ async fn blast(proxy: u16, target: SocketAddr, streams: usize, secs: u64, upload
         bytes * 8.0 / start.elapsed().as_secs_f64() / 1e9,
         (cpu_seconds() - cpu) / (bytes / 1e9),
     )
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 struct Proc(Child);
