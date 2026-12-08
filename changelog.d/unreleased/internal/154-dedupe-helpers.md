@@ -1,0 +1,1 @@
+- **Duplicated helpers removed and sbr-dns split into modules.** The HTTP/2 transports share one request-body writer, the benchmarks and integration tests share their helpers, and the DNS router's construction and per-server query path have files of their own.
