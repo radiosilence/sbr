@@ -145,7 +145,7 @@ impl HttpClient {
                 .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let any = crate::tls::verify::Pinned::new(&[], &[], true, &provider).expect("no pins to parse");
+        let any = sbr_reality::verify::Pinned::new(&[], &[], true, &provider).expect("no pins to parse");
         let mut insecure = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("aws-lc-rs supports the default versions")

@@ -8,11 +8,9 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, aws_lc_rs};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::ClientConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::ServerName;
 use sbr_config::TlsOutbound;
 use sbr_core::Stream;
 use tokio_rustls::TlsConnector;
@@ -55,29 +53,18 @@ impl Tls {
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&versions)
             .map_err(|e| e.to_string())?;
-        let verifier: Arc<dyn ServerCertVerifier> = if t.insecure {
-            Arc::new(NoVerify(provider.clone()))
-        } else {
-            let mut roots = RootCertStore::empty();
-            let pem = match (&t.certificate, &t.certificate_path) {
-                (Some(p), _) => Some(p.as_bytes().to_vec()),
-                (None, Some(path)) => Some(read(path).map_err(|e| format!("{path}: {e}"))?),
-                (None, None) => None,
-            };
-            match pem {
-                // A configured certificate replaces the system roots, like sing-box.
-                Some(pem) => {
-                    for c in CertificateDer::pem_slice_iter(&pem) {
-                        let c = c.map_err(|e| format!("certificate: {e}"))?;
-                        roots.add(c).map_err(|e| format!("certificate: {e}"))?;
-                    }
-                }
-                None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-            }
-            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|e| format!("certificate: {e}"))?
+        let ca = match (&t.certificate, &t.certificate_path) {
+            (Some(p), _) => Some(p.as_bytes().to_vec()),
+            (None, Some(path)) => Some(read(path).map_err(|e| format!("{path}: {e}"))?),
+            (None, None) => None,
         };
+        let verifier = sbr_reality::verify::server_verifier(
+            &provider,
+            t.insecure,
+            &t.certificate_sha256,
+            &t.certificate_public_key_sha256,
+            ca.as_deref(),
+        )?;
         let alpn: Vec<String> = if t.alpn.is_empty() {
             default_alpn.iter().map(|a| a.to_string()).collect()
         } else {
@@ -129,44 +116,5 @@ impl Tls {
                 Ok((Box::new(tls), alpn))
             }
         }
-    }
-}
-/// `insecure`: accept any certificate, but still check handshake signatures
-/// so the session is at least bound to the presented key.
-#[derive(Debug)]
-struct NoVerify(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
     }
 }

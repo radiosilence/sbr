@@ -3,11 +3,10 @@
 
 use std::sync::Arc;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use sbr_config::TlsOutbound;
 
 pub(crate) struct QuicTls {
@@ -48,12 +47,6 @@ pub(crate) fn client_config(
     if t.fragment || t.record_fragment || t.fragment_split.is_some() {
         return Err("tls.fragment: not supported by QUIC".into());
     }
-    if !t.certificate_sha256.is_empty() {
-        return unsupported("certificate_sha256");
-    }
-    if !t.certificate_public_key_sha256.is_empty() {
-        return unsupported("certificate_public_key_sha256");
-    }
     // QUIC is TLS 1.3 only (RFC 9001); a max below it can never work.
     if t.max_version.as_deref().is_some_and(|v| v != "1.3") {
         return Err("tls.max_version: QUIC requires TLS 1.3".into());
@@ -63,30 +56,14 @@ pub(crate) fn client_config(
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| e.to_string())?;
-    let verifier: Arc<dyn ServerCertVerifier> = if t.insecure {
-        Arc::new(NoVerify(provider.clone()))
-    } else {
-        let mut roots = RootCertStore::empty();
-        match read(&t.certificate, &t.certificate_path, "certificate")? {
-            // sing-box: a configured certificate replaces the default roots.
-            Some(pem) => {
-                for c in CertificateDer::pem_slice_iter(&pem) {
-                    roots
-                        .add(c.map_err(|e| format!("tls.certificate: {e}"))?)
-                        .map_err(|e| format!("tls.certificate: {e}"))?;
-                }
-                if roots.is_empty() {
-                    return Err("tls.certificate: no PEM certificate found".into());
-                }
-            }
-            // The bundled Mozilla roots, as on every other TLS path, so a
-            // root installed on the device cannot intercept QUIC alone.
-            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        }
-        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|e| e.to_string())?
-    };
+    let ca = read(&t.certificate, &t.certificate_path, "certificate")?;
+    let verifier = sbr_reality::verify::server_verifier(
+        &provider,
+        t.insecure,
+        &t.certificate_sha256,
+        &t.certificate_public_key_sha256,
+        ca.as_deref(),
+    )?;
     let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
     let cert = read(&t.client_certificate, &t.client_certificate_path, "client_certificate")?;
     let key = read(&t.client_key, &t.client_key_path, "client_key")?;
@@ -114,44 +91,4 @@ pub(crate) fn client_config(
         config: Arc::new(config),
         server_name,
     })
-}
-
-/// `insecure: true`. Signatures are still checked so the handshake keeps
-/// its integrity against a passive attacker; only the chain is not.
-#[derive(Debug)]
-struct NoVerify(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
 }

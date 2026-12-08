@@ -40,6 +40,7 @@ mod keys;
 mod reality;
 mod record;
 mod stream;
+pub mod verify;
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,8 @@
-//! Certificate checks that replace chain validation: `insecure`, and
-//! sing-box's `certificate_sha256` / `certificate_public_key_sha256` pins.
-//! Handshake signatures are still verified, so a pin really binds the key.
+//! Server certificate checks for every TLS client in sbr: `insecure`,
+//! sing-box's `certificate_sha256` / `certificate_public_key_sha256` pins, a
+//! configured CA, or the bundled Mozilla roots. Under `insecure` and pins,
+//! handshake signatures are still verified, so the session is bound to the
+//! presented key.
 
 use std::sync::Arc;
 
@@ -8,8 +10,46 @@ use aws_lc_rs::digest;
 use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+use rustls::{DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+
+/// The verifier for a TLS client's settings. `ca_pem` is the configured
+/// `certificate`, which replaces the default roots, as in sing-box. Errors
+/// name the sing-box field at fault.
+pub fn server_verifier(
+    provider: &Arc<CryptoProvider>,
+    insecure: bool,
+    certificate_sha256: &[String],
+    public_key_sha256: &[String],
+    ca_pem: Option<&[u8]>,
+) -> Result<Arc<dyn ServerCertVerifier>, String> {
+    let pinned = !certificate_sha256.is_empty() || !public_key_sha256.is_empty();
+    if pinned && ca_pem.is_some() {
+        return Err("tls.certificate_sha256: conflicts with certificate or certificate_path".into());
+    }
+    if insecure || pinned {
+        let v = Pinned::new(certificate_sha256, public_key_sha256, insecure && !pinned, provider)?;
+        return Ok(Arc::new(v));
+    }
+    let mut roots = RootCertStore::empty();
+    match ca_pem {
+        Some(pem) => {
+            for c in CertificateDer::pem_slice_iter(pem) {
+                let c = c.map_err(|e| format!("tls.certificate: {e}"))?;
+                roots.add(c).map_err(|e| format!("tls.certificate: {e}"))?;
+            }
+            if roots.is_empty() {
+                return Err("tls.certificate: no certificate found".into());
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map(|v| v as Arc<dyn ServerCertVerifier>)
+        .map_err(|e| format!("tls.certificate: {e}"))
+}
 
 #[derive(Debug)]
 pub struct Pinned {
@@ -130,7 +170,7 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 /// The DER `SubjectPublicKeyInfo` of an X.509 certificate: what Go's
 /// `x509.MarshalPKIXPublicKey` produces for the leaf's key.
-pub(crate) fn subject_public_key_info(cert: &[u8]) -> Option<&[u8]> {
+fn subject_public_key_info(cert: &[u8]) -> Option<&[u8]> {
     let (_, _, cert) = tlv(cert)?; // Certificate SEQUENCE
     let (_, _, mut tbs) = tlv(cert)?; // TBSCertificate SEQUENCE
     // [0] version (optional), serial, signature alg, issuer, validity, subject, SPKI.
