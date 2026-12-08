@@ -42,7 +42,7 @@ env:
 # A run that may release is in a group of its own and is never cancelled, and
 # nor is a manual run. The group is chosen before any job runs, so it cannot
 # ask `changes`: a push may release when its head commit is titled `release: `
-# (as mise-tasks/release names its pull request) or changes Cargo.toml, which
+# (as `mise run release` names its pull request) or changes Cargo.toml, which
 # also keeps an ordinary dependency change from being cancelled.
 concurrency:
   group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || (startsWith(github.event.head_commit.message, 'release: ') || contains(github.event.head_commit.modified, 'Cargo.toml')) && format('release-{0}', github.sha) || 'main' }}"
@@ -299,7 +299,7 @@ jobs:
             fi
           done
 
-  # CHANGELOG.md is generated from changelog.d/ (mise-tasks/changelog/_default). A pull
+  # CHANGELOG.md is generated from changelog.d/ (mise run changelog). A pull
   # request adds fragments without regenerating it, so only its fragments and
   # the released versions are checked; a release pull request, the one that
   # writes CHANGELOG.md, must write exactly what the fragments make.
@@ -309,14 +309,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: mise-tasks/changelog/test
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install: false
       - env:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           if [[ "$HEAD_REF" == release-v* ]]; then
-            mise-tasks/changelog/_default --check
+            mise run changelog --check
           else
-            mise-tasks/changelog/_default --lint
+            mise run changelog --lint
           fi
 
   # Always runs: the workflows are checked wherever the change is, and the
