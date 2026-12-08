@@ -28,7 +28,7 @@ Read this before adding a protocol, inbound or service.
 
 ## Adding an outbound protocol
 
-1. Config: add a variant to `OutboundKind` and an arm in `parse_outbound` (`sbr-config/src/lib.rs`). Put the struct and parser in their own file if they're more than a few fields. Reuse `parse_dial`, `parse_server`, `parse_tls`, `parse_transport`, `parse_multiplex`.
+1. Config: add a variant to `OutboundKind` and an arm in `parse_outbound` (`sbr-config/src/outbound.rs`). Put the struct and parser in their own file if they're more than a few fields. Reuse `parse_dial`, `parse_server`, `parse_tls`, `parse_transport`, `parse_multiplex`.
 2. Engine: `crates/sbr-engine/src/outbound/<proto>.rs` implementing `sbr_core::Outbound` (`connect`, and `connect_udp` if the protocol carries UDP). Register it in `Builder::build`.
 3. Tests: an e2e test against a real server implementation (an in-process server written for the test, or the protocol's reference crate). Byte-exactness matters more than coverage numbers. At least one test must push ≥1 MB through and compare. For a path users depend on, add a `soak_*` test (`tests/common/soak.rs`): 128 MiB with random write sizes and reader stalls, which is what exposes writers that lose bytes or strand them across `Pending`.
 

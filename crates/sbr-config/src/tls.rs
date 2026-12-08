@@ -1,5 +1,4 @@
 //! Shared outbound `tls` and v2ray `transport` objects.
-#![allow(dead_code)] // consumed by the protocol outbounds as they land
 
 use std::time::Duration;
 
