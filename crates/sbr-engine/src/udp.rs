@@ -42,15 +42,18 @@ const MAX_DNS_INFLIGHT: usize = 128;
 /// it covers sing-box's default TUN MTU (9000) and EDNS answers instead.
 const READ_BUFFER: usize = if crate::MOBILE { 16 * 1024 } else { 65535 };
 
-/// How a packet inbound delivers datagrams back to its client.
-/// A QUIC Initial to UDP/443 on an outbound that refuses QUIC. Only QUIC:
-/// a VPN client on UDP/443 sends something else and is carried.
+/// A QUIC Initial to UDP/443 on an outbound that refuses QUIC. Only an
+/// Initial: OpenVPN's data and tls-crypt-v2 packets share QUIC's short-header
+/// bits, so matching those would refuse the VPN clients this lets through. A
+/// QUIC connection that reaches a new session mid-stream (after a group
+/// switch) is carried until the client reconnects with an Initial.
 fn refuses_quic(out: &dyn sbr_core::Outbound, dest: &Destination, first: &[u8]) -> bool {
     dest.port == 443
         && out.refuses_quic()
         && matches!(sniff::packet(first, &[sbr_core::Protocol::Quic]), Sniffed::Found { .. })
 }
 
+/// How a packet inbound delivers datagrams back to its client.
 pub trait UdpWriteBack: Send + Sync + 'static {
     /// Send `payload` to client `to`, appearing to come from `from`.
     fn write_back(&self, payload: &[u8], from: &Destination, to: SocketAddr) -> io::Result<()>;
