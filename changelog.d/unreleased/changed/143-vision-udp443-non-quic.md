@@ -1,0 +1,1 @@
+- **VLESS with Vision carries non-QUIC UDP/443.** Only a QUIC Initial to port 443 is refused, so a VPN client on UDP/443, such as AWS Client VPN by default, connects through a Vision outbound.

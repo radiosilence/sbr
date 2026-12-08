@@ -126,21 +126,17 @@ impl Outbound for Vless {
             self.open(CMD_TCP, dest).await
         })
     }
+    // Xray's Vision client refuses QUIC: carried inside TLS-over-TCP it is
+    // slow and stands out, while the browser's TCP fallback rides Vision's
+    // splice. Xray refuses all of UDP/443; sbr refuses only QUIC there, so a
+    // VPN client on UDP/443 still connects.
+    fn refuses_quic(&self) -> bool {
+        self.vision
+    }
     fn connect_udp<'a>(&'a self, dest: &'a Destination) -> BoxFuture<'a, io::Result<BoxPacketConn>> {
         Box::pin(async move {
             if !self.udp {
                 return Err(disabled("udp"));
-            }
-            // Xray's Vision client refuses QUIC: carried inside TLS-over-TCP it
-            // is slow and stands out, while the browser's TCP fallback rides
-            // Vision's splice. Failing it (the TUN answers ICMP unreachable)
-            // makes clients fall back at once. Unsupported, as other
-            // refusals by policy are: expected, and logged quietly.
-            if self.vision && dest.port == 443 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "XTLS rejected UDP/443 traffic",
-                ));
             }
             let conn = if self.xudp {
                 StreamPacketConn::new(self.open(CMD_MUX, dest).await?, Framing::Xudp, dest.clone())
