@@ -1,0 +1,1 @@
+- **TUIC connections migrate across a handover.** As hysteria2's do, live TUIC connections move to a socket on the new path, keeping their streams and UDP sessions.
