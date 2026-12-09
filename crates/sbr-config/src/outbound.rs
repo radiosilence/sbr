@@ -230,6 +230,12 @@ pub(crate) fn parse_outbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Ou
             }
             let network = proxies::parse_network_list(&mut o, "network")?;
             let udp_over_tcp = proxies::parse_uot(&mut o, "udp_over_tcp")?;
+            let resume = parse_resume(&mut o)?;
+            if resume && version == "4" {
+                // SOCKS4 resolves the destination itself, and the resume
+                // destination is a name only an sbr server answers.
+                return Err(Error::at(&o.sub("resume"), "needs SOCKS version 4a or 5"));
+            }
             OutboundKind::Socks(SocksOutbound {
                 server,
                 dial,
@@ -238,7 +244,7 @@ pub(crate) fn parse_outbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Ou
                 password: o.string("password")?,
                 network,
                 udp_over_tcp,
-                resume: parse_resume(&mut o)?,
+                resume,
             })
         }
         "http" => {

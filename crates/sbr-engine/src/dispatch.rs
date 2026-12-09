@@ -108,8 +108,6 @@ impl Engine {
         self.route_tcp(meta, client).await
     }
 
-    /// [`Engine::handle_tcp`] for a connection that already holds a slot
-    /// (the proxy inbounds take theirs at accept).
     /// Route a connection from a proxy inbound. One to the resume
     /// destination is a resumable session's connection, served here.
     pub(crate) async fn route_proxied<S: InboundStream + 'static>(
@@ -124,6 +122,8 @@ impl Engine {
         self.route_tcp(meta, client).await
     }
 
+    /// [`Engine::handle_tcp`] for a connection that already holds a slot
+    /// (the proxy inbounds take theirs at accept).
     pub(crate) async fn route_tcp<S: InboundStream>(&self, mut meta: Metadata, mut client: S) -> io::Result<()> {
         // DNS: a FakeIP destination becomes its domain (and, with
         // reverse_mapping, a recently resolved IP gains one) before routing.

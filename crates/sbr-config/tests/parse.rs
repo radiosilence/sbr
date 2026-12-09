@@ -460,6 +460,11 @@ fn resume_and_shadowsocks_inbound() {
     assert!(e.contains("outbounds[0].resume") && e.contains("multiplex"), "{e}");
     let e = err(r#"{"outbounds":[{"type":"direct","tag":"d","resume":{}}]}"#);
     assert!(e.contains("outbounds[0].resume"), "{e}");
+    let e = err(
+        r#"{"outbounds":[{"type":"socks","tag":"s","server":"x","server_port":1,"version":"4",
+            "resume":{"enabled":true}}]}"#,
+    );
+    assert!(e.contains("outbounds[0].resume") && e.contains("4a"), "{e}");
     let e = err(r#"{"inbounds":[{"type":"shadowsocks","listen_port":1,"method":"none","users":[]}]}"#);
     assert!(e.contains("inbounds[0].users"), "{e}");
 }

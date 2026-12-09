@@ -252,6 +252,36 @@ async fn a_session_the_server_lost_fails_the_stream() {
     assert!(matches!(r, Ok(0) | Err(_)), "{r:?}");
 }
 
+/// An app that aborts its stream while the session has no connection: the
+/// client reconnects anyway to reset the session, so the exit lets go of
+/// the destination instead of holding it for the grace period.
+#[tokio::test]
+async fn a_stream_abandoned_while_away_is_reset_on_the_server() {
+    let target = echo().await;
+    let srv = server().await;
+    let path = Path::new(port(&srv, "ss")).await;
+    let cli = client(path.port, true).await;
+    let mut s = socks_connect(port(&cli, "in"), target).await;
+    s.write_all(b"ping").await.unwrap();
+    let mut b = [0u8; 4];
+    s.read_exact(&mut b).await.unwrap();
+    let nowhere = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    path.to.store(nowhere, Ordering::Relaxed);
+    path.set(Mode::Cut);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(srv.engine.resumed_sessions(), 1, "held while the client is away");
+    path.to.store(port(&srv, "ss"), Ordering::Relaxed);
+    settles("server sessions", || srv.engine.resumed_sessions() == 0).await;
+}
+
 /// A server that speaks Shadowsocks but not resume closes the connection;
 /// the stream fails at once instead of retrying.
 #[tokio::test]

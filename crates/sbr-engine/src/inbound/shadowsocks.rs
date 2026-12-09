@@ -86,26 +86,31 @@ impl Server {
             return Ok(());
         };
         stream.set_nodelay(true)?;
+        let accepted = Instant::now();
         let mut s = ProxyServerStream::from_stream(self.context.clone(), stream, self.method, &self.key);
         let addr = match tokio::time::timeout(HANDSHAKE_TIMEOUT, s.handshake()).await {
             Ok(Ok(a)) => a,
-            Ok(Err(e)) => {
-                debug!(inbound = %self.tag, %peer, error = %e, "handshake failed");
+            failed => {
+                match failed {
+                    Ok(Err(e)) => debug!(inbound = %self.tag, %peer, error = %e, "handshake failed"),
+                    _ => debug!(inbound = %self.tag, %peer, "handshake timed out"),
+                }
+                // Too little data and bad data are held alike, until the
+                // same time after accept.
                 let mut raw = s.into_inner();
                 let mut sink = [0u8; 2048];
-                let _ = tokio::time::timeout(PROBE_HOLD, async {
+                let _ = tokio::time::timeout_at(accepted + PROBE_HOLD, async {
                     while matches!(raw.read(&mut sink).await, Ok(n) if n > 0) {}
                 })
                 .await;
                 return Ok(());
             }
-            Err(_) => return Ok(()),
         };
         let meta = Metadata::new(self.tag.clone(), "shadowsocks", Network::Tcp, peer, from_address(addr));
         self.engine.route_proxied(meta, WriteFix::new(s)).await
     }
 
-    pub async fn serve_udp(self: Arc<Self>, sock: UdpSocket) -> io::Result<()> {
+    pub async fn serve_udp(self: Arc<Self>, sock: UdpSocket) {
         let sock = Arc::new(sock);
         let back = Arc::new(UdpBack {
             sock: sock.clone(),
@@ -117,7 +122,21 @@ impl Server {
         let dyn_back: Arc<dyn UdpWriteBack> = back.clone();
         let mut buf = vec![0u8; 65535];
         loop {
-            let (n, from) = sock.recv_from(&mut buf).await?;
+            let (n, from) = match sock.recv_from(&mut buf).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // An ICMP error for an earlier reply, or a moment short of
+                    // buffers: the socket still works.
+                    debug!(inbound = %self.tag, error = %e, "UDP receive failed");
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
+            };
             let (len, addr, control) =
                 match decrypt_client_payload(&self.context, self.method, &self.key, &mut buf[..n], None) {
                     Ok(r) => r,
@@ -146,14 +165,23 @@ impl Server {
     }
 }
 
-/// An SS-2022 UDP client: its session, the server session answering it,
-/// and the replay window over its packet ids.
+/// An SS-2022 UDP client session: where it last sent from, the server
+/// session answering it, and the replay window over its packet ids.
 struct UdpClient {
-    session: u64,
+    addr: SocketAddr,
     server_session: u64,
     next_packet: u64,
     window: PacketWindow,
     seen: Instant,
+}
+
+/// Client sessions by ID, as SIP022 keys replay windows, so a datagram
+/// from another session cannot reset one.
+#[derive(Default)]
+struct UdpClients {
+    sessions: HashMap<u64, UdpClient>,
+    /// The session each address last sent from, which replies to it use.
+    by_addr: HashMap<SocketAddr, u64>,
 }
 
 struct UdpBack {
@@ -161,35 +189,43 @@ struct UdpBack {
     context: SharedContext,
     method: CipherKind,
     key: Box<[u8]>,
-    clients: Mutex<HashMap<SocketAddr, UdpClient>>,
+    clients: Mutex<UdpClients>,
 }
 
 impl UdpBack {
     /// Whether a datagram from `from` is fresh: not a replay, and from a
-    /// client the table has room for.
+    /// session the table has room for.
     fn accept(&self, from: SocketAddr, session: u64, packet: u64) -> bool {
         let now = Instant::now();
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if !clients.contains_key(&from) && clients.len() >= MAX_UDP_CLIENTS {
-            clients.retain(|_, c| now.duration_since(c.seen) < UDP_CLIENT_IDLE);
-            if clients.len() >= MAX_UDP_CLIENTS {
+        let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let c = &mut *guard;
+        if !c.sessions.contains_key(&session) && c.sessions.len() >= MAX_UDP_CLIENTS {
+            c.sessions.retain(|_, s| now.duration_since(s.seen) < UDP_CLIENT_IDLE);
+            let live = &c.sessions;
+            c.by_addr.retain(|_, id| live.contains_key(id));
+            if c.sessions.len() >= MAX_UDP_CLIENTS {
                 return false;
             }
         }
-        let c = clients.entry(from).or_insert_with(|| new_client(session, now));
-        if c.session != session {
-            *c = new_client(session, now);
+        let s = c.sessions.entry(session).or_insert_with(|| new_client(from, now));
+        if !s.window.accept(packet) {
+            return false;
         }
-        c.seen = now;
-        c.window.accept(packet)
+        s.seen = now;
+        let old = std::mem::replace(&mut s.addr, from);
+        if old != from && c.by_addr.get(&old) == Some(&session) {
+            c.by_addr.remove(&old);
+        }
+        c.by_addr.insert(from, session);
+        true
     }
 }
 
-fn new_client(session: u64, now: Instant) -> UdpClient {
+fn new_client(addr: SocketAddr, now: Instant) -> UdpClient {
     let mut id = [0u8; 8];
     getrandom(&mut id);
     UdpClient {
-        session,
+        addr,
         server_session: u64::from_be_bytes(id),
         next_packet: 0,
         window: PacketWindow::default(),
@@ -201,11 +237,13 @@ impl UdpWriteBack for UdpBack {
     fn write_back(&self, payload: &[u8], from: &Destination, to: SocketAddr) -> io::Result<()> {
         let mut control = UdpSocketControlData::default();
         if self.method.category() == CipherCategory::Aead2022 {
-            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(c) = clients.get_mut(&to) else {
+            let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            let clients = &mut *guard;
+            let Some(c) = clients.by_addr.get(&to).and_then(|id| clients.sessions.get_mut(id)) else {
                 return Err(io::ErrorKind::BrokenPipe.into());
             };
-            control.client_session_id = c.session;
+            let session = clients.by_addr[&to];
+            control.client_session_id = session;
             control.server_session_id = c.server_session;
             control.packet_id = c.next_packet;
             c.next_packet += 1;
@@ -226,5 +264,31 @@ impl UdpWriteBack for UdpBack {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SS-2022 replay windows are kept per client session, so datagrams
+    /// from another session cannot reset one and replay into it.
+    #[tokio::test]
+    async fn replay_windows_are_per_session() {
+        let back = UdpBack {
+            sock: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            context: Context::new_shared(ServerType::Server),
+            method: parse_method("2022-blake3-aes-128-gcm").unwrap(),
+            key: vec![0u8; 16].into(),
+            clients: Mutex::default(),
+        };
+        let from: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert!(back.accept(from, 1, 0));
+        assert!(back.accept(from, 2, 0));
+        assert!(!back.accept(from, 1, 0), "a replay from the earlier session");
+        assert!(back.accept(from, 1, 1));
+        let c = back.clients.lock().unwrap();
+        assert_eq!(c.by_addr[&from], 1, "replies follow the latest session");
+        assert_eq!(c.sessions.len(), 2);
     }
 }

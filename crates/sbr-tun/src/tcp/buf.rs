@@ -55,22 +55,25 @@ impl Pool {
         }
         self.limit
             .saturating_sub(self.used.load(Ordering::SeqCst))
-            .saturating_sub(self.promised.load(Ordering::Relaxed))
+            .saturating_sub(self.promised.load(Ordering::SeqCst))
     }
 
     /// A connection's outstanding window went from `old` to `new` bytes.
+    /// A smaller promise frees headroom, so it wakes waiters as `put` does.
     pub fn promise(&self, old: usize, new: usize) {
         if new > old {
             self.promised.fetch_add(new - old, Ordering::Relaxed);
-        } else {
-            self.promised.fetch_sub(old - new, Ordering::Relaxed);
+        } else if new < old {
+            self.promised.fetch_sub(old - new, Ordering::SeqCst);
+            self.notify();
         }
     }
 
-    /// Wake `w` on the next `put`. Callers check `headroom` again after
-    /// this: a `put` between their first check and this call sees no waiter.
-    /// `waiting` and `used` are sequentially consistent so that either the
-    /// `put` sees the waiter or the second check sees the freed chunk.
+    /// Wake `w` on the next `put` or smaller promise. Callers check
+    /// `headroom` again after this: a release between their first check
+    /// and this call sees no waiter. `waiting`, `used` and `promised` are
+    /// sequentially consistent so that either the release sees the waiter
+    /// or the second check sees the memory freed.
     pub fn wait(&self, w: &Waker) {
         let mut ws = self.waiters.lock().unwrap();
         if !ws.iter().any(|x| x.will_wake(w)) {
@@ -96,6 +99,10 @@ impl Pool {
                 f.push(c);
             }
         }
+        self.notify();
+    }
+
+    fn notify(&self) {
         if self.waiting.load(Ordering::SeqCst) {
             let ws = {
                 let mut ws = self.waiters.lock().unwrap();

@@ -9,12 +9,17 @@
 //! so a failed connection loses nothing the local side wrote.
 //!
 //! Each end grants the other a window: the sequence number it may send up
-//! to, which moves as the local side reads and shrinks under the memory
+//! to, which moves as the local side reads and is held back by the memory
 //! cap. A receiver can therefore always read its connection, so
 //! acknowledgements and pings never wait behind data the app has not read,
 //! and a slow app never looks like a dead path.
 //!
-//! An idle session holds no buffer memory and arms no timer.
+//! Every grant is reserved against the cap until its data arrives, so a
+//! window starts at [`frame::INITIAL`] and doubles whenever the sender
+//! reports itself blocked by it while the local side keeps up; and once
+//! the other end has sent nothing for [`RECLAIM`], the credit past
+//! `INITIAL` is taken back. An idle session therefore reserves what a new
+//! one does, holds no buffer memory and arms no timer.
 
 use std::io;
 use std::pin::Pin;
@@ -52,20 +57,25 @@ pub(crate) const QUIET: Duration = Duration::from_secs(4);
 pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Frames, writes and loop turns per poll before yielding to other tasks.
 const BUDGET: usize = 32;
+/// Credit the other end has left unused this long, past
+/// [`frame::INITIAL`], is taken back.
+pub(crate) const RECLAIM: Duration = Duration::from_secs(1);
 
 /// What one end of a session holds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sizes {
     /// Bytes written by the local side and not yet acknowledged.
     pub buffer: usize,
-    /// How far past what the local side has read the other end may send.
+    /// How far past what the local side has read the other end may send,
+    /// at most.
     pub window: usize,
 }
 
 pub(crate) struct Shared {
     st: Mutex<State>,
     pool: Arc<Pool>,
-    window: u64,
+    /// The largest window a session grows to.
+    max_window: u64,
 }
 
 impl Shared {
@@ -100,6 +110,10 @@ pub(crate) struct State {
     received: u64,
     /// Data bytes the local side has read.
     consumed: u64,
+    /// Credit to keep open past what the local side has read: the window
+    /// the session has grown to, or [`frame::INITIAL`] while the other end
+    /// sends nothing.
+    window: u64,
     /// The limit last granted to the other end.
     adv_limit: u64,
     /// Granted and not yet received: counted against the pool's cap.
@@ -141,10 +155,11 @@ impl State {
     /// The local side has read enough that the other end should hear of
     /// it: a quarter of the window, or enough to unblock a sender that is
     /// nearly out of credit.
-    fn update_due(&self, window: u64) -> bool {
-        let fresh = self.consumed + window;
-        fresh >= self.adv_limit + window / 4
-            || (self.adv_limit - self.received < MIN_UPDATE && fresh >= self.adv_limit + MIN_UPDATE)
+    fn update_due(&self) -> bool {
+        let fresh = self.consumed + self.window;
+        !self.recv_fin
+            && (fresh >= self.adv_limit + self.window / 4
+                || (self.adv_limit.saturating_sub(self.received) < MIN_UPDATE && fresh >= self.adv_limit + MIN_UPDATE))
     }
 
     /// Abandoned by the local side with the stream unfinished.
@@ -180,7 +195,7 @@ impl AsyncRead for Handle {
             let n = st.recv.read(buf.initialize_unfilled_to(want));
             buf.advance(n);
             st.consumed += n as u64;
-            if st.update_due(shared.window) {
+            if st.update_due() {
                 st.wake_task();
             }
             return Poll::Ready(Ok(()));
@@ -296,6 +311,17 @@ pub(crate) enum Lost {
     Moved,
 }
 
+/// What a session without a connection wakes its task for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// The network changed.
+    Kick,
+    /// Some group's selection changed.
+    Recheck,
+    /// The session needs no connection any more.
+    Ended,
+}
+
 /// One connection carrying a session.
 pub(crate) struct Link {
     io: Stream,
@@ -310,6 +336,8 @@ pub(crate) struct Link {
     want_accept: bool,
     fin_sent: bool,
     rst_sent: bool,
+    /// `(peer_limit, next)` when BLOCKED was last sent: one per stall.
+    blocked: Option<(u64, u64)>,
     /// Client: the detour's leaf when the connection was made.
     pub(crate) leaf: Option<Arc<str>>,
     opened: Instant,
@@ -340,6 +368,18 @@ pub(crate) struct Core {
     fin_acked: bool,
     peer_limit: u64,
     peer_buffer: u64,
+    /// The window this session has grown to.
+    tuned: u64,
+    /// The other end reported itself blocked: acknowledge at once.
+    ack_now: bool,
+    /// Take back idle credit on the next write.
+    reclaim_due: bool,
+    /// A lower limit offered, and the PONG count that shows the other end
+    /// has seen it: until then it may still send up to the old one.
+    reclaim: Option<(u64, u64)>,
+    /// PINGs sent and PONGs received on the current link.
+    pings: u64,
+    pongs: u64,
     /// Received from the other end, a FIN included.
     rx: u64,
     /// `rx` as last acknowledged.
@@ -373,6 +413,7 @@ impl Core {
                 recv: ChunkBuf::new(pool.clone()),
                 received: 0,
                 consumed: 0,
+                window: frame::INITIAL,
                 adv_limit: 0,
                 promised: 0,
                 recv_fin: false,
@@ -388,7 +429,7 @@ impl Core {
                 task: None,
             }),
             pool,
-            window: (sizes.window as u64).max(frame::INITIAL),
+            max_window: (sizes.window as u64).max(frame::INITIAL),
         });
         let core = Self {
             shared: shared.clone(),
@@ -400,8 +441,16 @@ impl Core {
             next: 0,
             sent_max: 0,
             fin_acked: false,
-            peer_limit: frame::INITIAL,
+            // A client may send this much before the server's ACCEPT; the
+            // server learns its limit from each HELLO.
+            peer_limit: if client { frame::INITIAL } else { 0 },
             peer_buffer: frame::INITIAL,
+            tuned: frame::INITIAL,
+            ack_now: false,
+            reclaim_due: false,
+            reclaim: None,
+            pings: 0,
+            pongs: 0,
             rx: 0,
             adv_rx: 0,
             ack_at: None,
@@ -428,6 +477,11 @@ impl Core {
         self.ping_due = false;
         self.ping_at = None;
         self.pong_due = false;
+        self.ack_now = false;
+        self.reclaim_due = false;
+        self.reclaim = None;
+        self.pings = 0;
+        self.pongs = 0;
         Link {
             io,
             dec: Decoder::default(),
@@ -438,31 +492,35 @@ impl Core {
             want_accept: self.client,
             fin_sent: false,
             rst_sent: false,
+            blocked: None,
             leaf,
             opened: now,
             last_in: now,
         }
     }
 
-    /// Client: a connection that opens with HELLO. The first creates the
-    /// session and sends at once; later ones wait for ACCEPT.
+    /// Client: a connection that opens with HELLO, which asks the server
+    /// to create the session until it has accepted it on some connection.
+    /// The first sends at once; later ones wait for ACCEPT. Each states its
+    /// window afresh, since nothing is in flight on a new connection.
     pub(crate) fn client_link(&mut self, io: Stream, seq: u32, leaf: Option<Arc<str>>) -> Link {
         let mut l = self.link(io, leaf);
         l.accepted = seq == 0;
         let limit = {
             let mut st = self.shared.lock();
-            let g = self.grant(&st);
+            let g = st.received + self.credit(&st);
             self.set_limit(&mut st, g);
             g
         };
+        let create = !self.confirmed;
         let hello = Hello {
             id: self.id,
-            create: seq == 0,
+            create,
             seq,
             rx: self.rx,
             limit,
             buffer: self.buffer,
-            dest: (seq == 0).then(|| self.dest.clone()),
+            dest: create.then(|| self.dest.clone()),
         };
         frame::put_hello(&mut l.out, &hello);
         self.adv_rx = self.rx;
@@ -479,11 +537,15 @@ impl Core {
             if self.on_ack(&mut st, hello.rx).is_err() {
                 return Err(io);
             }
-            let g = self.grant(&st).max(frame::INITIAL);
+            let mut g = st.received + self.credit(&st);
+            if hello.seq == 0 {
+                // What the client sends before hearing from the server.
+                g = g.max(frame::INITIAL);
+            }
             self.set_limit(&mut st, g);
             g
         };
-        self.peer_limit = self.peer_limit.max(hello.limit);
+        self.peer_limit = hello.limit;
         self.peer_buffer = u64::from(hello.buffer).max(1);
         let mut l = self.link(io, None);
         frame::put_accept(&mut l.out, self.rx, limit, self.buffer);
@@ -491,18 +553,37 @@ impl Core {
         Ok(l)
     }
 
-    /// The limit to grant now: the window past what the local side has
-    /// read, as far as the pool's cap allows.
-    fn grant(&self, st: &State) -> u64 {
-        let want = (st.consumed + self.shared.window).saturating_sub(st.received);
+    /// Credit to offer past what has arrived: the window past what the
+    /// local side has read, as far as the pool's cap allows.
+    fn credit(&self, st: &State) -> u64 {
+        if st.recv_fin {
+            return 0;
+        }
+        let want = (st.consumed + st.window).saturating_sub(st.received);
         let afford = (self.shared.pool.headroom() as u64).saturating_add(st.promised as u64);
         let floor = if st.recv.is_empty() { MIN_UPDATE } else { 0 };
-        (st.received + want.min(afford.max(floor))).max(st.adv_limit)
+        want.min(afford.max(floor))
+    }
+
+    /// The limit to grant now. On a connection a limit only rises, except
+    /// through [`Self::start_reclaim`].
+    fn grant(&self, st: &State) -> u64 {
+        (st.received + self.credit(st)).max(st.adv_limit)
     }
 
     fn set_limit(&self, st: &mut State, limit: u64) {
         st.adv_limit = limit;
-        let p = usize::try_from(limit - st.received).unwrap_or(usize::MAX);
+        self.sync_promise(st);
+    }
+
+    /// Keep the pool's reservation at the credit outstanding.
+    fn sync_promise(&self, st: &mut State) {
+        let open = if st.recv_fin {
+            0
+        } else {
+            st.adv_limit.saturating_sub(st.received)
+        };
+        let p = usize::try_from(open).unwrap_or(usize::MAX);
         self.shared.pool.promise(st.promised, p);
         st.promised = p;
     }
@@ -510,11 +591,35 @@ impl Core {
     /// A window update the local side's reads have earned, if the cap
     /// allows one.
     fn window_update(&self, st: &State) -> Option<u64> {
+        if st.recv_fin {
+            return None;
+        }
         let g = self.grant(st);
-        let w = self.shared.window;
-        let due =
-            g >= st.adv_limit + w / 4 || (st.adv_limit - st.received < MIN_UPDATE && g >= st.adv_limit + MIN_UPDATE);
+        let due = g >= st.adv_limit + st.window / 4
+            || (st.adv_limit.saturating_sub(st.received) < MIN_UPDATE && g >= st.adv_limit + MIN_UPDATE);
         due.then_some(g)
+    }
+
+    /// Offer a lower limit, keeping [`frame::INITIAL`] of credit, and PING
+    /// behind it. The old limit stays reserved until the PONG: data the
+    /// other end sent before it saw the new one is still on its way.
+    fn start_reclaim(&mut self, l: &mut Link, st: &mut State) {
+        let lower = st.received + (st.consumed + frame::INITIAL).saturating_sub(st.received);
+        if lower >= st.adv_limit {
+            return;
+        }
+        st.window = frame::INITIAL;
+        frame::put_ack(&mut l.out, self.rx, lower);
+        self.adv_rx = self.rx;
+        self.ack_at = None;
+        self.ping_due = true;
+        self.reclaim = Some((lower, self.pings + 1));
+    }
+
+    /// Credit worth taking back once the other end goes quiet.
+    fn reclaimable(&self) -> bool {
+        let st = self.shared.lock();
+        !st.recv_fin && st.adv_limit.saturating_sub(st.received) > frame::INITIAL
     }
 
     /// Apply an acknowledgement. Err: it acknowledges something never
@@ -548,13 +653,6 @@ impl Core {
         self.fin_acked && st.recv_fin && self.adv_rx == self.rx
     }
 
-    /// Nothing more will happen on the session: it failed, was aborted or
-    /// abandoned, or completed.
-    pub(crate) fn finished(&self) -> bool {
-        let st = self.shared.lock();
-        st.error.is_some() || st.abort.is_some() || st.abandoned() || self.complete(&st)
-    }
-
     /// End the stream for the local side with `kind`.
     pub(crate) fn fail(&self, kind: io::ErrorKind) {
         let mut st = self.shared.lock();
@@ -571,13 +669,30 @@ impl Core {
         st.wake_local();
     }
 
-    /// Resolves when the session needs its task while it has no connection:
-    /// a kick or a new selection (try again now), or the stream ending.
-    pub(crate) fn poll_event(&self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Client: the session still needs a connection. The stream goes on,
+    /// or it ended in a way the server, which has it, should hear of: the
+    /// local side abandoned it or it was aborted.
+    pub(crate) fn needs_link(&self) -> bool {
+        self.needs_link_locked(&self.shared.lock())
+    }
+
+    fn needs_link_locked(&self, st: &State) -> bool {
+        let unfinished = st.error.is_none() && st.abort.is_none() && !st.abandoned() && !self.complete(st);
+        let reset = self.confirmed && st.error.is_none() && (st.abort.is_some() || st.abandoned());
+        unfinished || reset
+    }
+
+    /// Resolves when the session needs its task while it has no connection.
+    pub(crate) fn poll_event(&self, cx: &mut Context<'_>) -> Poll<Event> {
         let mut st = self.shared.lock();
-        let retry = std::mem::take(&mut st.kick) | std::mem::take(&mut st.recheck);
-        if retry || st.abandoned() || st.abort.is_some() || st.error.is_some() {
-            return Poll::Ready(());
+        if std::mem::take(&mut st.kick) {
+            return Poll::Ready(Event::Kick);
+        }
+        if std::mem::take(&mut st.recheck) {
+            return Poll::Ready(Event::Recheck);
+        }
+        if !self.needs_link_locked(&st) {
+            return Poll::Ready(Event::Ended);
         }
         store(&mut st.task, cx.waker());
         Poll::Pending
@@ -680,9 +795,8 @@ impl Core {
             st.recv.commit(n);
             st.received += n as u64;
             self.rx += n as u64;
-            let p = st.promised.saturating_sub(n);
-            shared.pool.promise(st.promised, p);
-            st.promised = p;
+            st.window = self.tuned;
+            self.sync_promise(st);
             if let Some(w) = st.reader.take() {
                 w.wake();
             }
@@ -718,7 +832,27 @@ impl Core {
                     drop(st);
                     self.violation("ACK of data never sent");
                 } else {
-                    self.peer_limit = self.peer_limit.max(limit);
+                    // The latest limit stands, lower or not.
+                    self.peer_limit = limit;
+                }
+            }
+            Item::Blocked(limit) => {
+                if limit > st.adv_limit {
+                    drop(st);
+                    self.violation("BLOCKED past the window");
+                } else {
+                    // The sender waits on credit, or on buffer space only an
+                    // acknowledgement frees.
+                    self.ack_now = true;
+                    st.window = self.tuned;
+                    if st.received >= limit
+                        && st.recv.len() as u64 <= self.tuned / 2
+                        && self.tuned < self.shared.max_window
+                    {
+                        // The window held it back while the local side kept up.
+                        self.tuned = (self.tuned * 2).min(self.shared.max_window);
+                        st.window = self.tuned;
+                    }
                 }
             }
             Item::Fin => {
@@ -728,6 +862,7 @@ impl Core {
                 } else {
                     st.recv_fin = true;
                     self.rx += 1;
+                    self.sync_promise(&mut st);
                     if let Some(w) = st.reader.take() {
                         w.wake();
                     }
@@ -744,6 +879,18 @@ impl Core {
             Item::Pong => {
                 self.ping_at = None;
                 self.proven = Some((self.rx, self.sent_max));
+                self.pongs += 1;
+                if let Some((lower, n)) = self.reclaim
+                    && self.pongs >= n
+                {
+                    // Whatever the other end sent before it saw the lower
+                    // limit has arrived.
+                    self.reclaim = None;
+                    let lower = lower.max(st.received);
+                    if lower < st.adv_limit {
+                        self.set_limit(&mut st, lower);
+                    }
+                }
             }
             Item::Accept { rx, limit, buffer } => {
                 if !l.want_accept || self.on_ack(&mut st, rx).is_err() {
@@ -754,7 +901,7 @@ impl Core {
                     l.accepted = true;
                     self.confirmed = true;
                     self.next = self.next.max(self.base);
-                    self.peer_limit = self.peer_limit.max(limit);
+                    self.peer_limit = limit;
                     self.peer_buffer = u64::from(buffer).max(1);
                 }
             }
@@ -782,13 +929,23 @@ impl Core {
         }
         let outstanding = self.next > self.base || (l.fin_sent && !self.fin_acked);
         if outstanding {
-            let since = *self.ack_wait.get_or_insert(now);
+            // Frames still arriving keep the connection alive: the other
+            // end's acknowledgement may be queued behind its own data.
+            let since = (*self.ack_wait.get_or_insert(now)).max(l.last_in);
             if now >= since + STALL {
                 return Some(End::Lost(Lost::Stalled));
             }
             due(since + STALL);
         } else {
             self.ack_wait = None;
+        }
+        if self.reclaim.is_none() && l.accepted && self.reclaimable() {
+            let quiet_since = self.last_data_in.map_or(l.opened, |t| t.max(l.opened));
+            if now >= quiet_since + RECLAIM {
+                self.reclaim_due = true;
+            } else {
+                due(quiet_since + RECLAIM);
+            }
         }
         if self.client {
             if l.want_accept {
@@ -887,20 +1044,19 @@ impl Core {
         if std::mem::take(&mut self.pong_due) {
             l.out.push(frame::PONG);
         }
-        if std::mem::take(&mut self.ping_due) {
-            l.out.push(frame::PING);
-            self.ping_at = Some(now);
-        }
         let end = self.base + st.send.len() as u64;
         let data = self.next < end && self.next < self.peer_limit;
         let fin = st.fin && !l.fin_sent && !self.fin_acked && self.next == end;
         let update = self.window_update(st);
-        if update.is_none() && st.update_due(shared.window) {
+        if update.is_none() && st.update_due() {
             // The cap holds back credit the reader has earned.
             shared.pool.wait(cx.waker());
         }
         let unacked = self.rx - self.adv_rx;
+        let ack_now = std::mem::take(&mut self.ack_now);
+        let reclaim = std::mem::take(&mut self.reclaim_due);
         if update.is_some()
+            || ack_now && (unacked > 0 || self.grant(st) > st.adv_limit)
             || unacked > 0
                 && (data || fin || self.ack_at.is_some_and(|t| t <= now) || unacked >= (self.peer_buffer / 4).max(1))
         {
@@ -909,6 +1065,15 @@ impl Core {
             self.set_limit(st, limit);
             self.adv_rx = self.rx;
             self.ack_at = None;
+            // At least the old limit again: a reclaim in progress is void.
+            self.reclaim = None;
+        } else if reclaim && self.reclaim.is_none() {
+            self.start_reclaim(l, st);
+        }
+        if std::mem::take(&mut self.ping_due) {
+            l.out.push(frame::PING);
+            self.pings += 1;
+            self.ping_at = Some(now);
         }
         while self.next < end && self.next < self.peer_limit && l.out.len() + 3 < OUT_MAX {
             let n = (end - self.next)
@@ -923,6 +1088,14 @@ impl Core {
             self.sent_max = self.sent_max.max(self.next);
             self.last_data_out = Some(now);
             self.ack_wait.get_or_insert(now);
+        }
+        // Out of credit with data waiting, or everything sent and the local
+        // side waiting for the buffer an acknowledgement would free.
+        let out_of_credit = self.next < end && self.next >= self.peer_limit;
+        let starved = self.next == end && self.next > self.base && st.writer.is_some();
+        if (out_of_credit || starved) && l.blocked != Some((self.peer_limit, self.next)) {
+            frame::put_blocked(&mut l.out, self.peer_limit);
+            l.blocked = Some((self.peer_limit, self.next));
         }
         if st.fin && !l.fin_sent && !self.fin_acked && self.next == end {
             l.out.push(frame::FIN);
@@ -1151,5 +1324,171 @@ mod tests {
         ch.read_exact(&mut got).await.unwrap();
         assert!(got == data);
         drop(writer.await.unwrap());
+    }
+
+    /// A client short of memory grants less than INITIAL in its HELLO, and
+    /// the server keeps to it.
+    #[tokio::test]
+    async fn the_server_keeps_to_a_small_first_window() {
+        let (ctx, crx) = mpsc::unbounded_channel();
+        let (stx, srx) = mpsc::unbounded_channel();
+        let wire = Wire {
+            client: ctx,
+            server: stx,
+        };
+        let (core, mut ch) = Core::new(true, [10; 16], dest(), SIZES, Pool::new(0, CHUNK));
+        let (htx, mut hrx) = mpsc::unbounded_channel();
+        wire.connect();
+        tokio::spawn(run_client(core, crx));
+        tokio::spawn(run_server(Pool::new(0, 0), srx, htx));
+        ch.write_all(b"x").await.unwrap();
+        let mut sh = hrx.recv().await.unwrap();
+        let data = pattern(300_000, 4);
+        let writer = {
+            let data = data.clone();
+            tokio::spawn(async move {
+                sh.write_all(&data).await.unwrap();
+                sh
+            })
+        };
+        let mut got = vec![0u8; data.len()];
+        tokio::time::timeout(Duration::from_secs(10), ch.read_exact(&mut got))
+            .await
+            .expect("the data arrives")
+            .unwrap();
+        assert!(got == data);
+        drop(writer.await.unwrap());
+    }
+
+    /// A client session whose server the test plays by hand.
+    struct Manual {
+        handle: Handle,
+        shared: Arc<Shared>,
+        srv: tokio::io::DuplexStream,
+        dec: Decoder,
+        hello: Hello,
+        task: tokio::task::JoinHandle<End>,
+    }
+
+    async fn manual() -> Manual {
+        let (a, mut srv) = tokio::io::duplex(1 << 20);
+        let (mut core, handle) = Core::new(true, [12; 16], dest(), SIZES, Pool::new(0, 0));
+        let shared = core.shared.clone();
+        let mut link = core.client_link(Box::new(a), 0, None);
+        let task = tokio::spawn(async move {
+            let end = std::future::poll_fn(|cx| core.poll_link(&mut link, cx)).await;
+            core.close();
+            end
+        });
+        let hello = frame::read_hello(&mut srv).await.unwrap();
+        Manual {
+            handle,
+            shared,
+            srv,
+            dec: Decoder::default(),
+            hello,
+            task,
+        }
+    }
+
+    impl Manual {
+        async fn send(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
+            let mut out = Vec::new();
+            f(&mut out);
+            self.srv.write_all(&out).await.unwrap();
+        }
+
+        /// DATA frames carrying `len` bytes.
+        async fn data(&mut self, len: u64) {
+            self.send(|out| {
+                let mut left = len as usize;
+                while left > 0 {
+                    let n = left.min(frame::MAX_DATA);
+                    frame::put_data_header(out, n);
+                    out.resize(out.len() + n, 7);
+                    left -= n;
+                }
+            })
+            .await;
+        }
+
+        /// The client's next frame, its payload skipped.
+        async fn next(&mut self) -> Item {
+            let (srv, dec) = (&mut self.srv, &mut self.dec);
+            let item = std::future::poll_fn(|cx| dec.poll_header(srv, cx)).await.unwrap();
+            let mut room = [0u8; 4096];
+            while dec.in_data() {
+                std::future::poll_fn(|cx| dec.poll_data(srv, cx, &mut room))
+                    .await
+                    .unwrap();
+            }
+            item
+        }
+
+        /// The client's next ACK with a limit `want` accepts: `(rx, limit)`.
+        async fn ack_where(&mut self, want: impl Fn(u64) -> bool) -> (u64, u64) {
+            loop {
+                if let Item::Ack { rx, limit } = self.next().await
+                    && want(limit)
+                {
+                    return (rx, limit);
+                }
+            }
+        }
+
+        /// Accept the session, send a full first window, have the local
+        /// side read it and report the server blocked: the window doubles.
+        /// Returns the limit granted then.
+        async fn grow(&mut self) -> u64 {
+            const I: u64 = frame::INITIAL;
+            assert_eq!(self.hello.limit, I);
+            self.send(|o| frame::put_accept(o, 0, 1 << 20, 1 << 20)).await;
+            self.data(I).await;
+            let mut buf = vec![0u8; I as usize];
+            self.handle.read_exact(&mut buf).await.unwrap();
+            self.send(|o| frame::put_blocked(o, I)).await;
+            self.ack_where(|l| l >= 3 * I).await.1
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_grows_while_it_holds_the_sender_back() {
+        let mut m = manual().await;
+        // What has arrived, and a window doubled to SIZES' 128 KiB.
+        assert_eq!(m.grow().await, 3 * frame::INITIAL);
+        assert_eq!(m.shared.lock().window, 2 * frame::INITIAL);
+    }
+
+    /// Credit past INITIAL comes back once the server stops sending. The
+    /// old limit stands until the PONG shows the server saw the new one.
+    #[tokio::test(start_paused = true)]
+    async fn idle_credit_is_taken_back() {
+        const I: u64 = frame::INITIAL;
+        let mut m = manual().await;
+        let high = m.grow().await;
+        assert_eq!(m.ack_where(|l| l < high).await, (I, 2 * I));
+        assert_eq!(m.next().await, Item::Ping);
+        assert_eq!(m.shared.lock().adv_limit, high, "held until the PONG");
+        m.send(|o| o.push(frame::PONG)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let st = m.shared.lock();
+        assert_eq!((st.adv_limit, st.promised as u64, st.window), (2 * I, I, I));
+    }
+
+    /// An acknowledgement may wait well past STALL behind the other end's
+    /// own data; frames arriving meanwhile show the connection is alive.
+    #[tokio::test(start_paused = true)]
+    async fn arriving_frames_hold_off_a_stall() {
+        let mut m = manual().await;
+        m.send(|o| frame::put_accept(o, 0, 1 << 20, 1 << 20)).await;
+        m.handle.write_all(b"request").await.unwrap();
+        assert_eq!(m.next().await, Item::Data(7));
+        let mut buf = [0u8; 1000];
+        for _ in 0..3 * STALL.as_secs() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            m.data(1000).await;
+            m.handle.read_exact(&mut buf).await.unwrap();
+        }
+        assert!(!m.task.is_finished(), "the connection is kept");
     }
 }

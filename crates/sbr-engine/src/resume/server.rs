@@ -86,12 +86,11 @@ impl Server {
             if e.owner != owner {
                 return Attach::Refused(io, code::GONE);
             }
+            // A CREATE for a live session is a client that moved before it
+            // heard the ACCEPT: it resumes like any other connection.
             let mut st = e.shared.lock();
             if hello.seq <= st.seq {
                 return Attach::Stale;
-            }
-            if hello.create {
-                return Attach::Refused(io, code::PROTOCOL);
             }
             st.seq = hello.seq;
             st.incoming = Some(Incoming { io, hello });
@@ -104,10 +103,12 @@ impl Server {
         let Some(dest) = hello.dest.clone().filter(|d| !super::is_dest(d)) else {
             return Attach::Refused(io, code::REJECTED);
         };
-        if hello.seq != 0 || hello.rx != 0 {
+        // Nothing reaches a client before the server's first ACCEPT.
+        if hello.rx != 0 {
             return Attach::Refused(io, code::PROTOCOL);
         }
         let (mut core, handle) = Core::new(false, hello.id, dest, super::SERVER, super::pool());
+        core.shared.lock().seq = hello.seq;
         let link = match core.server_link(io, &hello) {
             Ok(l) => l,
             Err(io) => return Attach::Refused(io, code::PROTOCOL),
@@ -202,4 +203,56 @@ async fn run(table: Arc<Mutex<Table>>, mut core: Core, mut link: Link) {
     }
     core.close();
     table.lock().unwrap_or_else(|e| e.into_inner()).end(core.id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sbr_core::{Destination, Host};
+
+    fn hello(id: u8, seq: u32) -> Hello {
+        Hello {
+            id: [id; 16],
+            create: true,
+            seq,
+            rx: 0,
+            limit: frame::INITIAL,
+            buffer: 1 << 20,
+            dest: Some(Destination::new(Host::Domain("example.com".into()), 443)),
+        }
+    }
+
+    fn conn() -> Stream {
+        Box::new(tokio::io::duplex(64).0)
+    }
+
+    /// A client that moves before the ACCEPT reaches it sends CREATE again,
+    /// on a later connection: that resumes the session it already has.
+    #[tokio::test]
+    async fn a_repeated_create_resumes_the_session() {
+        let server = Server::default();
+        let owner = Owner {
+            inbound: "in".into(),
+            user: None,
+        };
+        let _created = match server.attach(owner.clone(), hello(1, 0), conn()) {
+            Attach::Created(c) => c,
+            _ => panic!("first CREATE"),
+        };
+        assert!(matches!(
+            server.attach(owner.clone(), hello(1, 2), conn()),
+            Attach::Handed
+        ));
+        assert!(matches!(
+            server.attach(owner.clone(), hello(1, 1), conn()),
+            Attach::Stale
+        ));
+        // The first connection never arrived: a later one creates it.
+        let created = match server.attach(owner.clone(), hello(2, 3), conn()) {
+            Attach::Created(c) => c,
+            _ => panic!("CREATE on a later connection"),
+        };
+        assert_eq!(created.0.shared.lock().seq, 3);
+        assert!(matches!(server.attach(owner, hello(2, 3), conn()), Attach::Stale));
+    }
 }

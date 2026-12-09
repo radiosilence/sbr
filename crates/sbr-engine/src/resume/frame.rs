@@ -9,15 +9,24 @@
 //! PONG    0x05
 //! HELLO   0x06 version:u8 flags:u8 id:[16] seq:u32 rx:u64 limit:u64 buffer:u32 [address]
 //! ACCEPT  0x07 rx:u64 limit:u64 buffer:u32
+//! BLOCKED 0x08 limit:u64
 //! ```
 //!
 //! HELLO is the client's first frame on every connection and ACCEPT (or
 //! RST) the server's. `rx` counts what a side has received, in sequence
 //! numbers: one per payload byte and one for the FIN. `limit` is the
-//! sequence number the other side may send up to. `buffer` is how much the
-//! sender holds unacknowledged at most, so the receiver acknowledges at
-//! least every quarter of it. The address (SOCKS form) follows only with
-//! the CREATE flag.
+//! sequence number the other side may send up to; each HELLO and ACCEPT
+//! states it afresh, and the latest ACK stands even when it is lower.
+//! `buffer` is how much the sender holds unacknowledged at most, so the
+//! receiver acknowledges at least every quarter of it. The address (SOCKS
+//! form) follows only with the CREATE flag, which a client sets until it
+//! has heard an ACCEPT: whichever of its connections reaches the server
+//! first creates the session, and later ones resume it.
+//!
+//! BLOCKED says the sender is waiting on the receiver: it has data and no
+//! credit past `limit`, or it has sent everything its buffer holds. The
+//! receiver acknowledges at once, and in the first case learns that its
+//! window, rather than the path, holds the stream back.
 //!
 //! A connection resumes the session where the other end's count says the
 //! last one stopped: the server sends from the HELLO's `rx`, the client
@@ -43,6 +52,7 @@ pub(crate) const PING: u8 = 4;
 pub(crate) const PONG: u8 = 5;
 pub(crate) const HELLO: u8 = 6;
 pub(crate) const ACCEPT: u8 = 7;
+pub(crate) const BLOCKED: u8 = 8;
 
 /// Largest DATA payload.
 pub(crate) const MAX_DATA: usize = 16 * 1024;
@@ -176,6 +186,11 @@ pub(crate) fn put_rst(out: &mut Vec<u8>, code: u8) {
     out.push(code);
 }
 
+pub(crate) fn put_blocked(out: &mut Vec<u8>, limit: u64) {
+    out.push(BLOCKED);
+    out.extend_from_slice(&limit.to_be_bytes());
+}
+
 /// A frame read by [`Decoder`], other than HELLO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Item {
@@ -195,6 +210,7 @@ pub(crate) enum Item {
         limit: u64,
         buffer: u32,
     },
+    Blocked(u64),
     /// The connection ended between frames.
     Eof,
 }
@@ -217,6 +233,7 @@ fn header_len(t: u8) -> io::Result<usize> {
         ACK => 17,
         FIN | PING | PONG => 1,
         RST => 2,
+        BLOCKED => 9,
         ACCEPT => 21,
         _ => return Err(protocol("unknown frame type")),
     })
@@ -280,6 +297,7 @@ impl Decoder {
                 limit: u64_at(9),
                 buffer: u32::from_be_bytes(h[17..21].try_into().unwrap()),
             },
+            BLOCKED => Item::Blocked(u64_at(1)),
             _ => unreachable!("header_len rejected it"),
         })
     }
@@ -341,6 +359,7 @@ mod tests {
         w.push(PING);
         w.push(PONG);
         put_accept(&mut w, 3, 4, 5);
+        put_blocked(&mut w, 1 << 33);
         let got = items(&w).await.unwrap();
         let kinds: Vec<Item> = got.iter().map(|(i, _)| *i).collect();
         assert_eq!(
@@ -360,6 +379,7 @@ mod tests {
                     limit: 4,
                     buffer: 5
                 },
+                Item::Blocked(1 << 33),
                 Item::Eof,
             ]
         );
@@ -369,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_bad_frames() {
         for wire in [
-            &[0x09u8][..],
+            &[0x0au8][..],
             &[DATA, 0, 0][..],
             &[DATA, 0x40, 0x01][..],
             &[ACK, 1, 2][..],

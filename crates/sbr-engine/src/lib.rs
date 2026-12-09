@@ -509,13 +509,7 @@ impl Instance {
                         local = sock
                             .local_addr()
                             .map_err(|e| Error::Listen(i, ib.tag.clone(), local, e))?;
-                        let server = server.clone();
-                        let tag = ib.tag.clone();
-                        tasks.spawn(async move {
-                            if let Err(e) = server.serve_udp(sock).await {
-                                warn!(inbound = %tag, error = %e, "UDP socket failed");
-                            }
-                        });
+                        tasks.spawn(server.clone().serve_udp(sock));
                     }
                     info!(inbound = %ib.tag, %local, "listening");
                     listening.push((ib.tag.clone(), local));

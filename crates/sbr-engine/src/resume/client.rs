@@ -10,7 +10,7 @@ use sbr_core::{BoxFuture, BoxPacketConn, Destination, Outbound, Stream};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::session::{Core, End, Link, Lost, Shared, State};
+use super::session::{Core, End, Event, Link, Lost, Shared, State};
 use crate::health::Signal;
 use crate::outbound::GroupEnv;
 use crate::outbound::group::real_tag;
@@ -143,8 +143,9 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
             }
             End::Lost(why) => why,
         };
-        if !core.confirmed {
-            // Nothing was ever accepted, so there is nothing to resume.
+        if !core.confirmed && matches!(why, Lost::Io(_) | Lost::Eof) {
+            // The server closed the connection without ever answering the
+            // session: not a server to resume through.
             if matches!(why, Lost::Eof) && !ctx.warned.swap(true, Ordering::Relaxed) {
                 warn!(
                     outbound = ctx.inner.tag(),
@@ -154,7 +155,6 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
             debug!(outbound = ctx.inner.tag(), dest = %core.dest, reason = ?why, "resume: session not accepted");
             core.fail(match &why {
                 Lost::Io(e) => e.kind(),
-                Lost::Stalled => io::ErrorKind::TimedOut,
                 _ => io::ErrorKind::ConnectionReset,
             });
             break;
@@ -179,8 +179,9 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
         if answered || matches!(why, Lost::Kicked | Lost::Moved) {
             backoff = Duration::ZERO;
         }
+        let tried = link.leaf.take();
         drop(link);
-        match reconnect(&ctx, &mut core, &mut seq, since, &mut backoff).await {
+        match reconnect(&ctx, &mut core, &mut seq, since, &mut backoff, tried).await {
             Some(l) => link = l,
             None => break,
         }
@@ -189,13 +190,23 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
     ctx.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
 }
 
-/// A new connection for the session, until it ends or [`super::GIVE_UP`]
-/// after `since`. Attempts back off, also across connections that die
-/// before the server answers; a kick or a new selection retries at once.
-async fn reconnect(ctx: &Ctx, core: &mut Core, seq: &mut u32, since: Instant, backoff: &mut Duration) -> Option<Link> {
+/// A new connection for the session, until it needs none or
+/// [`super::GIVE_UP`] after `since`. Attempts back off, also across
+/// connections that die before the server answers. A kick, or a selection
+/// that changes the session's path from `tried`, retries at once. A stream
+/// the local side abandons meanwhile still gets a connection, to tell the
+/// server.
+async fn reconnect(
+    ctx: &Ctx,
+    core: &mut Core,
+    seq: &mut u32,
+    since: Instant,
+    backoff: &mut Duration,
+    mut tried: Option<Arc<str>>,
+) -> Option<Link> {
     let deadline = since + super::GIVE_UP;
     loop {
-        if core.finished() {
+        if !core.needs_link() {
             return None;
         }
         if Instant::now() + *backoff >= deadline {
@@ -204,33 +215,52 @@ async fn reconnect(ctx: &Ctx, core: &mut Core, seq: &mut u32, since: Instant, ba
             return None;
         }
         if !backoff.is_zero() {
-            let kicked = tokio::select! {
-                () = tokio::time::sleep(*backoff) => false,
-                () = std::future::poll_fn(|cx| core.poll_event(cx)) => true,
+            let sleep = tokio::time::sleep(*backoff);
+            tokio::pin!(sleep);
+            let now = loop {
+                tokio::select! {
+                    () = &mut sleep => break false,
+                    ev = std::future::poll_fn(|cx| core.poll_event(cx)) => match ev {
+                        Event::Recheck if ctx.leaf() == tried => {}
+                        Event::Recheck | Event::Kick => break true,
+                        Event::Ended => return None,
+                    },
+                }
             };
-            if kicked {
+            if now {
                 *backoff = Duration::ZERO;
-                continue;
             }
         }
         *backoff = (*backoff * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
         *seq += 1;
         let leaf = ctx.leaf();
+        tried = leaf.clone();
         let dest = super::dest();
         let attempt = tokio::time::timeout(CONNECT_TIMEOUT, ctx.inner.connect(&dest));
-        tokio::select! {
-            r = attempt => match r {
-                Ok(Ok(io)) => return Some(core.client_link(io, *seq, leaf)),
-                Ok(Err(e)) => {
-                    debug!(outbound = ctx.inner.tag(), error = %e, "resume: reconnect failed");
-                    ctx.groups.report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
-                }
-                Err(_) => {
-                    debug!(outbound = ctx.inner.tag(), "resume: reconnect timed out");
-                    ctx.groups.report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
-                }
-            },
-            () = std::future::poll_fn(|cx| core.poll_event(cx)) => *backoff = Duration::ZERO,
+        tokio::pin!(attempt);
+        let result = loop {
+            tokio::select! {
+                r = &mut attempt => break Some(r),
+                ev = std::future::poll_fn(|cx| core.poll_event(cx)) => match ev {
+                    Event::Recheck if ctx.leaf() == leaf => {}
+                    Event::Recheck | Event::Kick => break None,
+                    Event::Ended => return None,
+                },
+            }
+        };
+        match result {
+            Some(Ok(Ok(io))) => return Some(core.client_link(io, *seq, leaf)),
+            Some(Ok(Err(e))) => {
+                debug!(outbound = ctx.inner.tag(), error = %e, "resume: reconnect failed");
+                ctx.groups
+                    .report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
+            }
+            Some(Err(_)) => {
+                debug!(outbound = ctx.inner.tag(), "resume: reconnect timed out");
+                ctx.groups
+                    .report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
+            }
+            None => *backoff = Duration::ZERO,
         }
     }
 }
