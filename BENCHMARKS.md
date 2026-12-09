@@ -142,6 +142,18 @@ client's CPU-seconds per GB.
   Salamander's salt, ahead of AES-GCM on a hysteria2 upload, and ChaCha20-Poly1305
   on top of WireGuard in both directions.
 
+Salamander's salts, drawn a 4 KiB pool at a time (2ebc7fc against bab34dd, same
+runner and method):
+
+| path | one RNG call per datagram | a pool of 512 salts |
+|---|---|---|
+| hysteria2, up | 1.12–1.49, 4.96–5.56 | 1.33–1.55, **3.69–4.14** |
+| hysteria2, down | 0.64–0.77, 7.60–9.05 | 0.70–0.83, 7.51–7.96 |
+
+A quarter less CPU per GB on upload, where every datagram is salted, at the
+same throughput; `getentropy` went from about 2,100 samples on top of the stack
+to 10. A download salts only its acknowledgements.
+
 ## Against the servers jaritanet runs (macOS)
 
 Run 2026-10-26 on an Apple M1 Pro (8 cores, macOS), loopback, against
