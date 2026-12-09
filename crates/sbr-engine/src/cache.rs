@@ -11,9 +11,10 @@
 //! Not file-compatible with sing-box's bbolt `cache.db`; give it a different
 //! `path` if both cores share a directory.
 
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use tracing::warn;
@@ -110,6 +111,18 @@ impl Table<'_> {
         self.write(Durability::None, |t| t.insert(key, value).map(drop))
     }
 
+    /// Several entries in one transaction, durable only when `durable`.
+    pub fn put_many(&self, entries: &[(&str, &[u8])], durable: bool) -> Result<(), String> {
+        let durability = if durable {
+            Durability::Immediate
+        } else {
+            Durability::None
+        };
+        self.write(durability, |t| {
+            entries.iter().try_for_each(|(k, v)| t.insert(*k, *v).map(drop))
+        })
+    }
+
     pub fn delete(&self, key: &str) -> Result<(), String> {
         self.write(Durability::Immediate, |t| t.remove(key).map(drop))
     }
@@ -158,6 +171,11 @@ impl Table<'_> {
 const SELECTED: &str = "selected";
 const MODE: &str = "clash_mode";
 const RULE_SET: &str = "rule_set";
+/// FakeIP mappings, keyed by address, plus `next/<range>` offsets.
+pub(crate) const FAKEIP: &str = "fakeip";
+/// The longest a new FakeIP mapping waits for a durable commit while
+/// allocations keep coming; a quiet period commits the next one at once.
+const FAKEIP_SYNC: Duration = Duration::from_secs(1);
 
 impl CacheFile {
     pub fn open(path: &Path, options: &sbr_config::CacheFileOptions) -> Result<Arc<Self>, String> {
@@ -241,6 +259,51 @@ impl CacheFile {
 
     pub fn store_rule_set(&self, tag: &str, set: &SavedRuleSet) -> Result<(), String> {
         self.table(RULE_SET).put(tag, &set.encode())
+    }
+
+    /// Load the saved FakeIP mappings into `pools` and save their new ones
+    /// from now on (`store_fakeip`).
+    pub fn persist_fakeip(self: &Arc<Self>, pools: &[Arc<sbr_dns::FakeIp>]) {
+        if pools.is_empty() {
+            return;
+        }
+        let entries: Vec<(IpAddr, Arc<str>)> = self
+            .table(FAKEIP)
+            .entries()
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.parse().ok()?, String::from_utf8(v).ok()?.into())))
+            .collect();
+        let last_sync = Arc::new(Mutex::new(None::<Instant>));
+        for pool in pools {
+            let next = |v6| {
+                let key = format!("next/{}", pool.range(v6)?);
+                let b = self.table(FAKEIP).get(&key)?;
+                Some(u128::from_be_bytes(b.try_into().ok()?))
+            };
+            let (next4, next6) = (next(false).unwrap_or(0), next(true).unwrap_or(0));
+            pool.restore(entries.iter().filter(|(a, _)| pool.contains(*a)).cloned(), next4, next6);
+            let (cache, pool_ranges) = (Arc::downgrade(self), (pool.range(false), pool.range(true)));
+            let last_sync = last_sync.clone();
+            pool.on_allocate(move |a| {
+                let Some(cache) = cache.upgrade() else { return };
+                let range = if a.addr.is_ipv6() { pool_ranges.1 } else { pool_ranges.0 };
+                let Some(range) = range else { return };
+                let (addr, next_key, next) = (a.addr.to_string(), format!("next/{range}"), a.next.to_be_bytes());
+                let durable = {
+                    let mut last = last_sync.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let due = last.is_none_or(|t| now.duration_since(t) >= FAKEIP_SYNC);
+                    if due {
+                        *last = Some(now);
+                    }
+                    due
+                };
+                let entries = [(addr.as_str(), a.domain.as_bytes()), (next_key.as_str(), &next[..])];
+                if let Err(e) = cache.table(FAKEIP).put_many(&entries, durable) {
+                    warn!(error = %e, "save FakeIP mapping");
+                }
+            });
+        }
     }
 }
 

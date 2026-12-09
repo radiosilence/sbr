@@ -173,7 +173,13 @@ impl Engine {
         let late = dns::LateOutbounds::default();
         let dns: Arc<dyn Dns> = match (&settings.dns, &options.dns) {
             (Some(d), _) => d.clone(),
-            (None, Some(cfg)) => Arc::new(dns::build(cfg, options, &rule_sets, &late, settings)?),
+            (None, Some(cfg)) => {
+                let router = dns::build(cfg, options, &rule_sets, &late, settings)?;
+                if let Some(c) = cache.as_ref().filter(|c| c.store_fakeip) {
+                    c.persist_fakeip(router.fakeips());
+                }
+                Arc::new(router)
+            }
             (None, None) => Arc::new(SystemDns),
         };
         let ctx = BuildContext {

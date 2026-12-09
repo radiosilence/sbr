@@ -268,3 +268,54 @@ async fn resolve_action_and_domain_resolver() {
     s.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"ok");
 }
+
+#[tokio::test]
+async fn fakeip_mappings_survive_a_restart_with_store_fakeip() {
+    let dir = std::env::temp_dir().join(format!("sbr-fakeip-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = r#"{"inbounds":[{"type":"socks","tag":"in","listen":"127.0.0.1","listen_port":0}],
+        "outbounds":[{"type":"direct","tag":"direct"}],
+        "dns":{"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],"final":"fake"},
+        "route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"}]},
+        "experimental":{"cache_file":{"enabled":true,"path":"cache.db","store_fakeip":true}}}"#;
+    let start = || {
+        let o = Options::parse(cfg).unwrap();
+        Instance::start(
+            &o,
+            Settings {
+                base_dir: Some(dir.clone()),
+                ..Settings::default()
+            },
+        )
+    };
+    let fake = |m: Option<msg::Message>| msg::answer_addrs(&m.unwrap())[0];
+    {
+        let i = start().await.unwrap();
+        let (_ctrl, relay) = associate(port(&i, "in")).await;
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert_eq!(fake(ask(&u, relay, "a.test", 1).await), IpAddr::from([198, 18, 0, 2]));
+        assert_eq!(fake(ask(&u, relay, "b.test", 1).await), IpAddr::from([198, 18, 0, 3]));
+        i.shutdown();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let i = start().await.unwrap();
+    assert_eq!(
+        i.engine.dns_fakeip_lookup(IpAddr::from([198, 18, 0, 3])),
+        Some(Some("b.test".into())),
+        "mapping restored"
+    );
+    let (_ctrl, relay) = associate(port(&i, "in")).await;
+    let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(
+        fake(ask(&u, relay, "a.test", 1).await),
+        IpAddr::from([198, 18, 0, 2]),
+        "same address"
+    );
+    assert_eq!(
+        fake(ask(&u, relay, "c.test", 1).await),
+        IpAddr::from([198, 18, 0, 4]),
+        "resumes the pool"
+    );
+    i.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

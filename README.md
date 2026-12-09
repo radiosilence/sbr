@@ -324,7 +324,7 @@ Merging it is what releases: CI sees the push change the version to one with no 
    - `system`: rewrite TCP SYNs to a local listener and let the kernel run TCP.
    - `gvisor`: sbr's userspace TCP, independent of kernel routing on the TUN side. Always used on iOS and tvOS, where the system stops a packet-tunnel extension running the kernel-listener path under sustained load.
    UDP NAT table, then FakeIP.
-2. **DNS.** Done except QUIC-based servers (`quic`, `h3`) and FakeIP persistence in the cache file.
+2. **DNS.** Done except QUIC-based servers (`quic`, `h3`).
 3. ~~**TLS layer** → trojan, vless, vmess, http over TLS, reality~~ (done; `multiplex` next).
 4. ~~**QUIC** (quinn) → hysteria2, tuic.~~ Done; see `outbound/quic/`.
 5. **wireguard** (boringtun or gotatun).
