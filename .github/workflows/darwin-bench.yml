@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 120
     env:
       # The branch before Darwin's UDP batching (#155).
-      BASE: ef366594b63ae955cbd3139f3044cf4090b6cbb9
+      BASE: bab34ddc421408bd101efaf22e30903fbff7a9ec
       OUT: target/aarch64-apple-darwin/release/examples
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
@@ -104,16 +104,6 @@ jobs:
                 "$BIN/xray" "$BIN/hysteria" "$BIN/sing-box" 4 5 1
             done
           done
-      - name: WireGuard, before and after
-        if: ${{ !cancelled() }}
-        run: |
-          for round in 1 2 3; do
-            for v in before after; do
-              echo "== $v, round $round"
-              SBR_BENCH_ONLY=1 SBR_BENCH_THREADS=1,0 "$RUNNER_TEMP/$v/wg_throughput" \
-                "$BIN/sing-box" 4 5 1
-            done
-          done
       - name: Profile the clients, after
         if: ${{ !cancelled() }}
         run: |
@@ -137,12 +127,6 @@ jobs:
           bench=$!
           gone "$(grab "$bench" --sbr-client 3 8 hy2-up)"
           gone "$(grab "$bench" --sbr-client 3 8 hy2-down)"
-          wait "$bench"
-          SBR_BENCH_ONLY=1 SBR_BENCH_THREADS=1 "$RUNNER_TEMP/after/wg_throughput" "$BIN/sing-box" 4 12 1 &
-          bench=$!
-          pid=$(grab "$bench" wg_throughput 3 8 wg-up)
-          sleep 3
-          sudo sample "$pid" 8 -mayDie -file "$prof/wg-down.txt" > /dev/null 2>&1 || true
           wait "$bench"
           for f in "$prof"/*.txt; do
             echo "== $(basename "$f" .txt): the frames most often on top"
