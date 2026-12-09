@@ -1,8 +1,8 @@
 name: Darwin bench
 
 # Throwaway, for one branch: measures the Darwin-only paths on a GitHub macOS
-# runner, whose passwordless sudo lets tun_bench create utuns. It runs only
-# when this file changes, and is deleted before the branch merges.
+# runner. It runs only when this file changes, and is deleted before the
+# branch merges.
 on:
   push:
     branches: [claude/dazzling-brown-xb1kmk]
@@ -18,9 +18,12 @@ concurrency:
 jobs:
   bench:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
+      # The branch before Darwin's UDP batching (#155).
+      BASE: ef366594b63ae955cbd3139f3044cf4090b6cbb9
       OUT: target/aarch64-apple-darwin/release/examples
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
@@ -35,17 +38,56 @@ jobs:
         run: |
           sw_vers
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
-      - name: Build
+      - name: Install the servers
         run: |
-          cargo build --release --locked --target aarch64-apple-darwin -p sbr-tun --example udp_batch
-          cargo build --release --locked --target aarch64-apple-darwin -p sbr-engine --example tun_bench
-      - name: UDP, one call per datagram against sendmsg_x and recvmsg_x
+          brew update --quiet
+          brew install sing-box xray hysteria
+          bin=$(brew --prefix)/bin
+          {
+            echo "BIN=$bin"
+            echo "SING_BOX=$bin/sing-box"
+            echo "SBR_SING_BOX=$bin/sing-box"
+            echo "SBR_XRAY=$bin/xray"
+            echo "SBR_HYSTERIA=$bin/hysteria"
+          } >> "$GITHUB_ENV"
+          "$bin/sing-box" version | head -1
+      - name: Tests of the batched paths
         run: |
-          "$OUT/udp_batch" 3 3
-      - name: TUN, MTU 1280 against 9000
+          cargo test --locked -p sbr-tun --lib mmsg
+          cargo test --locked -p sbr-engine --lib -- outbound::quic::socket outbound::wireguard::device
+          cargo test --locked -p sbr-engine --test quic --no-fail-fast
+          cargo test --locked -p sbr-engine --test interop --no-fail-fast wireguard
+      - name: Build the benches before and after
+        if: ${{ !cancelled() }}
+        run: |
+          build() {
+            cargo build --release --locked --target aarch64-apple-darwin -p sbr-engine \
+              --example upstream_bench --example wg_throughput
+            mkdir -p "$RUNNER_TEMP/$1"
+            cp "$OUT/upstream_bench" "$OUT/wg_throughput" "$RUNNER_TEMP/$1/"
+          }
+          build after
+          git fetch --quiet --depth=1 origin "$BASE"
+          git checkout --quiet "$BASE" -- crates
+          build before
+          git checkout --quiet HEAD -- crates
+      - name: hysteria2 with salamander, before and after
+        if: ${{ !cancelled() }}
         run: |
           for round in 1 2; do
-            for mtu in 1280 9000; do
-              sudo SBR_BENCH_MTU="$mtu" "$OUT/tun_bench" 4 5
+            for v in before after; do
+              echo "== $v, round $round"
+              SBR_BENCH_ONLY=hysteria2 "$RUNNER_TEMP/$v/upstream_bench" \
+                "$BIN/xray" "$BIN/hysteria" "$BIN/sing-box" 4 5 1
+            done
+          done
+      - name: WireGuard, before and after
+        if: ${{ !cancelled() }}
+        run: |
+          for round in 1 2; do
+            for v in before after; do
+              echo "== $v, round $round"
+              SBR_BENCH_ONLY=1 SBR_BENCH_THREADS=1,0 "$RUNNER_TEMP/$v/wg_throughput" \
+                "$BIN/sing-box" 4 5 1
             done
           done
