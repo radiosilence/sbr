@@ -32,27 +32,7 @@ pub struct Shadowsocks {
 
 impl Shadowsocks {
     pub fn new(tag: String, c: &ShadowsocksOutbound, upstream: Upstream) -> Result<Self, String> {
-        const STREAM: &[&str] = &[
-            "aes-128-ctr",
-            "aes-192-ctr",
-            "aes-256-ctr",
-            "aes-128-cfb",
-            "aes-192-cfb",
-            "aes-256-cfb",
-            "rc4-md5",
-            "chacha20-ietf",
-            "xchacha20",
-        ];
-        if STREAM.contains(&c.method.as_str()) {
-            return Err(format!(
-                "stream cipher {:?} is broken crypto and not supported by sbr",
-                c.method
-            ));
-        }
-        let method: CipherKind = c
-            .method
-            .parse()
-            .map_err(|_| format!("unsupported method {:?}", c.method))?;
+        let method = parse_method(&c.method)?;
         let addr = match c.server.server.parse() {
             Ok(ip) => ServerAddr::SocketAddr(std::net::SocketAddr::new(ip, c.server.server_port)),
             Err(_) => ServerAddr::DomainName(c.server.server.clone(), c.server.server_port),
@@ -78,14 +58,33 @@ impl Shadowsocks {
     }
 }
 
-fn to_address(d: &Destination) -> Address {
+/// A Shadowsocks method name, refusing the stream ciphers.
+pub(crate) fn parse_method(m: &str) -> Result<CipherKind, String> {
+    const STREAM: &[&str] = &[
+        "aes-128-ctr",
+        "aes-192-ctr",
+        "aes-256-ctr",
+        "aes-128-cfb",
+        "aes-192-cfb",
+        "aes-256-cfb",
+        "rc4-md5",
+        "chacha20-ietf",
+        "xchacha20",
+    ];
+    if STREAM.contains(&m) {
+        return Err(format!("stream cipher {m:?} is broken crypto and not supported by sbr"));
+    }
+    m.parse().map_err(|_| format!("unsupported method {m:?}"))
+}
+
+pub(crate) fn to_address(d: &Destination) -> Address {
     match &d.host {
         Host::Ip(ip) => Address::SocketAddress(std::net::SocketAddr::new(*ip, d.port)),
         Host::Domain(name) => Address::DomainNameAddress(name.to_string(), d.port),
     }
 }
 
-fn from_address(a: Address) -> Destination {
+pub(crate) fn from_address(a: Address) -> Destination {
     match a {
         Address::SocketAddress(sa) => Destination::from(sa),
         Address::DomainNameAddress(d, port) => Destination::from_host_port(&d, port),
@@ -166,7 +165,7 @@ impl SsPacket {
     }
 }
 
-fn getrandom(buf: &mut [u8]) {
+pub(crate) fn getrandom(buf: &mut [u8]) {
     use aws_lc_rs::rand::SecureRandom;
     aws_lc_rs::rand::SystemRandom::new().fill(buf).expect("system RNG");
 }
@@ -250,14 +249,14 @@ impl ReplayWindow {
 
 /// Sliding window over packet ids (WireGuard-style).
 #[derive(Default)]
-struct PacketWindow {
+pub(crate) struct PacketWindow {
     /// Highest id seen; `None` until the first.
     last: Option<u64>,
     bits: u128,
 }
 
 impl PacketWindow {
-    fn accept(&mut self, id: u64) -> bool {
+    pub(crate) fn accept(&mut self, id: u64) -> bool {
         let Some(last) = self.last else {
             self.last = Some(id);
             self.bits = 1;
@@ -293,7 +292,7 @@ impl PacketWindow {
 ///   retries with a longer buffer, so the difference was dropped and the
 ///   peer waited forever. Retrying with exactly the length that went
 ///   pending keeps the count equal to what was sealed.
-struct WriteFix<S> {
+pub(crate) struct WriteFix<S> {
     inner: S,
     first: bool,
     /// Length of the write that returned `Pending`.
@@ -301,7 +300,7 @@ struct WriteFix<S> {
 }
 
 impl<S> WriteFix<S> {
-    fn new(inner: S) -> Self {
+    pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
             first: true,

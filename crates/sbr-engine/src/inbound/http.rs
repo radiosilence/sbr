@@ -153,18 +153,18 @@ pub async fn handle(ctx: &Context, mut s: TcpStream, buf: Vec<u8>, deadline: Ins
 
     let mut meta = Metadata::new(ctx.tag.clone(), ctx.type_name(), Network::Tcp, source, destination);
     meta.user = user;
-    ctx.engine
-        .route_tcp(
-            meta,
-            HttpClient {
-                s,
-                prefix,
-                pos: 0,
-                connect,
-                replied: false,
-            },
-        )
-        .await
+    let client = HttpClient {
+        s,
+        prefix,
+        pos: 0,
+        connect,
+        replied: false,
+    };
+    if connect {
+        ctx.engine.route_proxied(meta, client).await
+    } else {
+        ctx.engine.route_tcp(meta, client).await
+    }
 }
 
 fn bad(target: &str) -> io::Error {

@@ -8,9 +8,9 @@ mod http;
 mod hysteria2;
 mod idle;
 mod mux;
-mod proto;
+pub(crate) mod proto;
 pub(crate) mod quic;
-mod shadowsocks;
+pub(crate) mod shadowsocks;
 mod shadowtls;
 mod socks;
 mod ssh;
@@ -237,6 +237,15 @@ impl Builder<'_> {
         self.build(self.index[tag])
     }
 
+    /// `o` carrying resumable sessions when `resume` is enabled.
+    fn resumable(&mut self, o: Arc<dyn Outbound>, resume: bool, d: &Dial) -> Result<Arc<dyn Outbound>, BuildError> {
+        if !resume {
+            return Ok(o);
+        }
+        let detour = d.detour.as_deref().map(|t| self.dep(t)).transpose()?;
+        Ok(Arc::new(crate::resume::Resume::new(o, detour, self.ctx.groups.clone())))
+    }
+
     /// The resolver for domains the outbound resolves itself (not its server's).
     fn dns(&self, d: &Dial) -> Arc<dyn Dns> {
         self.ctx.dns_for(self.current.map(|i| self.configs[i].tag.as_str()), d)
@@ -282,10 +291,14 @@ impl Builder<'_> {
                 Arc::new(direct::Direct::new(tag, d, self.ctx))
             }
             OutboundKind::Block => Arc::new(direct::Block { tag }),
-            OutboundKind::Socks(s) => Arc::new(socks::Socks::new(tag, s, self.upstream(&s.dial)?, self.dns(&s.dial))),
+            OutboundKind::Socks(s) => {
+                let o = Arc::new(socks::Socks::new(tag, s, self.upstream(&s.dial)?, self.dns(&s.dial)));
+                self.resumable(o, s.resume, &s.dial)?
+            }
             OutboundKind::Http(h) => {
                 let up = self.upstream(&h.dial)?;
-                Arc::new(http::HttpConnect::new(tag, h, up, self.ctx).map_err(invalid)?)
+                let o = Arc::new(http::HttpConnect::new(tag, h, up, self.ctx).map_err(invalid)?);
+                self.resumable(o, h.resume, &h.dial)?
             }
             OutboundKind::Trojan(c) => {
                 let up = self.upstream(&c.common.dial)?;
@@ -336,6 +349,7 @@ impl Builder<'_> {
                     None => (true, true),
                     Some(n) => (n == sbr_config::Network::Tcp, n == sbr_config::Network::Udp),
                 };
+                let o = self.resumable(o, s.resume, &s.dial)?;
                 multiplexed(o, s.multiplex.as_ref(), tcp, udp)
             }
             OutboundKind::Hysteria2(h) => Arc::new(

@@ -19,6 +19,7 @@ Read this before adding a protocol, inbound or service.
   - `inbound/`: proxy inbounds; `tun` lives in the `sbr-tun` crate plus `inbound/tun.rs` (see [TUN TCP stacks](#tun-tcp-stacks)).
   - `track.rs`: live connection registry (Clash API, `interrupt_exist_connections`). `handle_tcp` and the UDP session register once connected; closing a connection aborts its relay.
   - `outbound/group.rs`: `selector`, `urltest` and `GroupEnv` (delay history, probes, health glue). New protocols with a `server` should be added to `server_of` in `outbound/mod.rs` so URL-less `urltest` can measure them, and to `probe_target_of` if their servers front a website on their own address.
+  - `resume/`: resumable streams (README, "Resumable streams"). `session.rs` runs one session over any `Stream` (sequence numbers, timers, and flow control under a shared memory cap, with windows that grow when the sender reports itself blocked and are cut back when it goes quiet) and is unit-tested over in-memory pipes; `client.rs` wraps an outbound and reconnects; `server.rs` holds the session table behind `Engine::serve_resume`. Proxy inbounds hand TCP streams to `route_proxied`, which serves the reserved resume destination itself and passes everything else to `route_tcp`; a new proxy inbound should do the same, so that it can act as an exit.
   - `health.rs`: per-leaf health (the state machine, unit-tested with an injected clock), the relay watcher that reports stalls and resets, and its thresholds. `fetch.rs::data_probe` is the active check.
   - `ruleset.rs` (remote rule-sets), `cache.rs` (`cache_file`; other subsystems get namespaced tables via `CacheFile::table`, e.g. `"fakeip"`), `fetch.rs` (HTTP(S) client through an outbound), `clash/` (Clash API).
 - `sbr-config/src/srs.rs`: the binary rule-set codec, byte-compatible with sing-box.
@@ -29,7 +30,7 @@ Read this before adding a protocol, inbound or service.
 ## Adding an outbound protocol
 
 1. Config: add a variant to `OutboundKind` and an arm in `parse_outbound` (`sbr-config/src/outbound.rs`). Put the struct and parser in their own file if they're more than a few fields. Reuse `parse_dial`, `parse_server`, `parse_tls`, `parse_transport`, `parse_multiplex`.
-2. Engine: `crates/sbr-engine/src/outbound/<proto>.rs` implementing `sbr_core::Outbound` (`connect`, and `connect_udp` if the protocol carries UDP). Register it in `Builder::build`.
+2. Engine: `crates/sbr-engine/src/outbound/<proto>.rs` implementing `sbr_core::Outbound` (`connect`, and `connect_udp` if the protocol carries UDP). Register it in `Builder::build`. A proxy protocol that carries a TCP stream to any destination can also take `resume` (`parse_resume` in the config, `Builder::resumable` in the engine).
 3. Tests: an e2e test against a real server implementation (an in-process server written for the test, or the protocol's reference crate). Byte-exactness matters more than coverage numbers. At least one test must push ≥1 MB through and compare. For a path users depend on, add a `soak_*` test (`tests/common/soak.rs`): 128 MiB with random write sizes and reader stalls, which is what exposes writers that lose bytes or strand them across `Pending`.
 
 ## Writing `AsyncWrite` wrappers

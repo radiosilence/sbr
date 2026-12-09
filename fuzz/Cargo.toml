@@ -66,3 +66,10 @@ path = "fuzz_targets/mux_session.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "resume_session"
+path = "fuzz_targets/resume_session.rs"
+test = false
+doc = false
+bench = false

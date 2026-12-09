@@ -328,6 +328,14 @@ in flight or a back-off on an error path:
   128 KiB each way per connection at most, nothing for idle connections, and 8 MiB for all
   connections together (plus at most four 4 KiB chunks per connection), so 512 busy
   connections stay under 16 MiB. `TcpConfig` in `sbr-tun` holds the limits.
+- Resumable streams (`resume` on an outbound) keep what they sent until the exit
+  acknowledges it, and what arrived until the app reads it: at most 512 KiB unacknowledged
+  per stream, and 8 MiB for all sessions together (plus one 4 KiB chunk each way per
+  session). The 8 MiB also covers each session's receive window, which starts at 64 KiB,
+  grows towards 1 MiB only while a transfer is held back by it, and returns to 64 KiB a
+  second after the transfer stops. An idle session therefore holds no buffers and reserves
+  64 KiB, and past about 128 open sessions new ones start with less. `resume/mod.rs` in
+  `sbr-engine` holds the limits.
 - `sbr_runtime_stats` reports `phys_footprint` (`TASK_VM_INFO`, the figure jetsam uses)
   and `os_proc_available_memory()` (headroom before the kill) so the app can show them.
 - **Reported:** each UDP session's reader allocates a 64 KiB receive buffer

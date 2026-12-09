@@ -76,7 +76,7 @@ pub async fn handle(ctx: &Context, mut s: TcpStream, deadline: Instant) -> io::R
         CMD_CONNECT => {
             let mut meta = Metadata::new(ctx.tag.clone(), ctx.type_name(), Network::Tcp, source, destination);
             meta.user = user;
-            ctx.engine.route_tcp(meta, SocksClient { s, replied: false }).await
+            ctx.engine.route_proxied(meta, SocksClient { s, replied: false }).await
         }
         CMD_UDP_ASSOCIATE => udp_associate(ctx, s, source).await,
         _ => {
