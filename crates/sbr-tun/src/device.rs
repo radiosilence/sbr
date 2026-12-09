@@ -124,6 +124,11 @@ impl Device {
     /// Non-blocking send of `buf[HEADROOM..HEADROOM + len]`. `WouldBlock`
     /// means the interface queue is full: the packet is dropped, which TCP
     /// and UDP both tolerate.
+    ///
+    /// One `write` per packet, deliberately: `sendmsg_x` on a Network
+    /// Extension's utun (netif mode) leaks mbufs past 512 queued packets and
+    /// can take down the device's networking (sing-tun's finding). Batched
+    /// reads (`recvmsg_x`) are safe.
     pub fn try_send(&self, buf: &mut [u8], len: usize) -> io::Result<()> {
         let start = self.frame(buf, len);
         let frame = &buf[start..HEADROOM + len];
@@ -549,8 +554,6 @@ mod platform {
     }
 
     const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
-    #[cfg(not(target_os = "tvos"))]
-    const SYS_RECVMSG_X: libc::c_int = 480;
 
     /// Raise the control socket's receive buffer, then let utun queue as
     /// many packets as that buffer holds (capped at 64) so bursts don't
@@ -599,53 +602,15 @@ mod platform {
         }
     }
 
-    /// `struct msghdr_x` (<sys/socket.h>, private).
-    #[cfg(not(target_os = "tvos"))]
-    #[repr(C)]
-    struct MsgHdrX {
-        msg: libc::msghdr,
-        datalen: libc::size_t,
-    }
-
     /// One `recvmsg_x` for up to `batch.target` packets.
     #[cfg(not(target_os = "tvos"))]
     pub fn recv_batch_x(fd: RawFd, batch: &mut super::RecvBatch) -> io::Result<usize> {
-        // The header arrays below hold 64; never let the kernel write past them.
-        let n = batch.target.min(64);
-        let mut iov: [libc::iovec; 64] = unsafe { std::mem::zeroed() };
-        let mut hdrs: [MsgHdrX; 64] = unsafe { std::mem::zeroed() };
-        for ((iov, hdr), buf) in iov.iter_mut().zip(hdrs.iter_mut()).zip(batch.bufs.iter_mut()).take(n) {
-            *iov = libc::iovec {
-                iov_base: buf.as_mut_ptr().cast(),
-                iov_len: buf.len(),
-            };
-            // Older kernels validate the whole header, so it must be zeroed (it is).
-            hdr.msg.msg_iov = iov;
-            hdr.msg.msg_iovlen = 1;
-        }
-        // SAFETY: recvmsg_x(fd, msghdr_x *, count, flags); arrays outlive the call.
-        #[allow(deprecated)]
-        let r = unsafe {
-            libc::syscall(
-                SYS_RECVMSG_X,
-                fd,
-                hdrs.as_mut_ptr(),
-                n as libc::c_uint,
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let got = r as usize;
-        for (len, hdr) in batch.lens.iter_mut().zip(&hdrs[..got]) {
-            *len = if hdr.msg.msg_flags & libc::MSG_TRUNC != 0 {
-                0
-            } else {
-                hdr.datalen
-            };
-        }
-        Ok(got)
+        let n = batch.target;
+        crate::mmsg::recv(
+            fd,
+            batch.bufs.iter_mut().take(n).map(Vec::as_mut_slice),
+            &mut batch.lens,
+        )
     }
 
     pub fn fd_name(fd: RawFd) -> Option<String> {
