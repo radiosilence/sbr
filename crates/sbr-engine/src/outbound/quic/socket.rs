@@ -946,6 +946,10 @@ mod tests {
         assert_eq!(sock.max_transmit_segments(), sbr_tun::mmsg::MAX);
 
         let contents: Vec<u8> = (0..2500u32).map(|i| i as u8).collect();
+        // As quinn does: `try_send` reports WouldBlock until Tokio has seen
+        // the socket writable.
+        let mut poller = sock.clone().create_io_poller();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await.unwrap();
         sock.try_send(&Transmit {
             destination: far.local_addr().unwrap(),
             ecn: None,
