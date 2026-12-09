@@ -787,6 +787,13 @@ impl AsyncUdpSocket for HopSocket {
     fn max_receive_segments(&self) -> usize {
         self.current().sock.max_receive_segments()
     }
+
+    /// quinn asks this once, when the endpoint is made, and runs path MTU
+    /// discovery only if the answer is false. Every leg is dialled the same
+    /// way, so the first one answers for them all.
+    fn may_fragment(&self) -> bool {
+        self.current().sock.may_fragment()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -874,6 +881,27 @@ mod tests {
         for _ in 0..200 {
             assert!([10, 11, 20].contains(&random_port(&r)));
         }
+    }
+
+    /// A hopping socket answers quinn's one question about fragmentation as
+    /// its legs do, so hysteria2 with `server_ports` grows its packets past
+    /// 1200 bytes as a single port does, instead of staying there.
+    #[tokio::test]
+    async fn hopping_keeps_path_mtu_discovery() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = far.local_addr().unwrap().port();
+        let dial: HopDial = Arc::new(|port| {
+            Box::pin(async move {
+                let peer = SocketAddr::from(([127, 0, 0, 1], port));
+                Ok((system(peer, &DialOptions::default())?, peer))
+            })
+        });
+        let hour = Duration::from_secs(3600);
+        let hop = HopSocket::new(dial, vec![(port, port)], (hour, hour), false, None)
+            .await
+            .unwrap();
+        assert!(!hop.may_fragment());
+        assert!(!Salamander::new(hop, "pw").may_fragment());
     }
 
     /// The next datagram quinn would be handed, through one buffer as
