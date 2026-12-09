@@ -53,10 +53,33 @@ jobs:
           "$bin/sing-box" version | head -1
       - name: Tests of the batched paths
         run: |
-          cargo test --locked -p sbr-tun --lib mmsg
-          cargo test --locked -p sbr-engine --lib -- outbound::quic::socket outbound::wireguard::device
-          cargo test --locked -p sbr-engine --test quic --no-fail-fast
-          cargo test --locked -p sbr-engine --test interop --no-fail-fast wireguard
+          status=0
+          # Runs one test command to its end. On failure, each failing test's
+          # output becomes an annotation, readable before the job finishes.
+          check() {
+            local label=$1 log
+            shift
+            log=$(mktemp)
+            if "$@" > "$log" 2>&1; then
+              grep -E '^test result' "$log" || true
+              return
+            fi
+            status=1
+            cat "$log"
+            awk 'function esc(s) { gsub(/%/, "%25", s); gsub(/\r/, "%0D", s); return s }
+                 /^---- .* stdout ----$/ { if (m != "") print m; m = esc($0); n = 0; next }
+                 m != "" && /^failures:$/ { print m; m = ""; next }
+                 m != "" && n < 16 { m = m "%0A" esc($0); n++ }
+                 END { if (m != "") print m }' "$log" > "$log.failures"
+            # No failing test to quote (it did not build): quote the end.
+            [ -s "$log.failures" ] || tail -15 "$log" | awk '{ gsub(/%/, "%25"); printf "%s%%0A", $0 } END { print "" }' > "$log.failures"
+            while IFS= read -r m; do echo "::error title=$label::$m"; done < "$log.failures"
+          }
+          check mmsg cargo test --locked -p sbr-tun --lib mmsg
+          check sockets cargo test --locked -p sbr-engine --lib -- outbound::quic::socket outbound::wireguard::device
+          check quic cargo test --locked -p sbr-engine --test quic --no-fail-fast
+          check interop cargo test --locked -p sbr-engine --test interop --no-fail-fast wireguard
+          exit $status
       - name: Build the benches before and after
         if: ${{ !cancelled() }}
         run: |
@@ -74,7 +97,7 @@ jobs:
       - name: hysteria2 with salamander, before and after
         if: ${{ !cancelled() }}
         run: |
-          for round in 1 2; do
+          for round in 1 2 3; do
             for v in before after; do
               echo "== $v, round $round"
               SBR_BENCH_ONLY=hysteria2 "$RUNNER_TEMP/$v/upstream_bench" \
@@ -84,10 +107,49 @@ jobs:
       - name: WireGuard, before and after
         if: ${{ !cancelled() }}
         run: |
-          for round in 1 2; do
+          for round in 1 2 3; do
             for v in before after; do
               echo "== $v, round $round"
               SBR_BENCH_ONLY=1 SBR_BENCH_THREADS=1,0 "$RUNNER_TEMP/$v/wg_throughput" \
                 "$BIN/sing-box" 4 5 1
             done
           done
+      - name: Profile the clients, after
+        if: ${{ !cancelled() }}
+        run: |
+          prof="$RUNNER_TEMP/profiles"
+          mkdir -p "$prof"
+          # Waits for a child of $1 whose command line matches $2, lets it run
+          # for $3 seconds, then samples it for $4 seconds into $5.txt.
+          grab() {
+            local pid=""
+            until [ -n "$pid" ]; do
+              pid=$(pgrep -P "$1" -f -- "$2" | head -1 || true)
+              sleep 0.2
+            done
+            sleep "$3"
+            sudo sample "$pid" "$4" -mayDie -file "$prof/$5.txt" > /dev/null 2>&1 || true
+            echo "$pid"
+          }
+          gone() { while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; }
+          SBR_BENCH_ONLY=hysteria2 "$RUNNER_TEMP/after/upstream_bench" \
+            "$BIN/xray" "$BIN/hysteria" "$BIN/sing-box" 4 12 1 &
+          bench=$!
+          gone "$(grab "$bench" --sbr-client 3 8 hy2-up)"
+          gone "$(grab "$bench" --sbr-client 3 8 hy2-down)"
+          wait "$bench"
+          SBR_BENCH_ONLY=1 SBR_BENCH_THREADS=1 "$RUNNER_TEMP/after/wg_throughput" "$BIN/sing-box" 4 12 1 &
+          bench=$!
+          pid=$(grab "$bench" wg_throughput 3 8 wg-up)
+          sleep 3
+          sudo sample "$pid" 8 -mayDie -file "$prof/wg-down.txt" > /dev/null 2>&1 || true
+          wait "$bench"
+          for f in "$prof"/*.txt; do
+            echo "== $(basename "$f" .txt): the frames most often on top"
+            sed -n '/^Sort by top of stack/,/^Binary Images/p' "$f" | head -40
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: profiles
+          path: ${{ runner.temp }}/profiles
