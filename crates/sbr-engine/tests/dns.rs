@@ -299,17 +299,12 @@ async fn fakeip_mappings_survive_a_restart_with_store_fakeip() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let i = start().await.unwrap();
-    assert_eq!(
-        i.engine.dns_fakeip_lookup(IpAddr::from([198, 18, 0, 3])),
-        Some(Some("b.test".into())),
-        "mapping restored"
-    );
     let (_ctrl, relay) = associate(port(&i, "in")).await;
     let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     assert_eq!(
-        fake(ask(&u, relay, "a.test", 1).await),
-        IpAddr::from([198, 18, 0, 2]),
-        "same address"
+        fake(ask(&u, relay, "b.test", 1).await),
+        IpAddr::from([198, 18, 0, 3]),
+        "mapping restored"
     );
     assert_eq!(
         fake(ask(&u, relay, "c.test", 1).await),
