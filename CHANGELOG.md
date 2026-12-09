@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+### Added
+
+- **`store_fakeip` persists FakeIP mappings in the cache file.** Mappings and each pool's next offset are committed durably in batches a quarter of a second apart, off the DNS path, and loaded at start, so an app holding a fake address from before a restart (an iOS extension killed and relaunched) still reaches its domain. Entries outside a changed range are dropped. `/cache/fakeip/flush` now also resets the live pools, as sing-box's does.
+
 ## 0.10.0
 
 ### Added
