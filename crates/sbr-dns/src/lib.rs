@@ -40,7 +40,7 @@ use sbr_core::router::{DnsQuery, Matcher, RuleSets};
 use sbr_core::{BoxFuture, Destination, Host, Metadata, Network, Outbound};
 use tracing::debug;
 
-pub use fakeip::FakeIp;
+pub use fakeip::{Event as FakeIpEvent, FakeIp};
 use transport::{Remote, Transport};
 
 use crate::cache::{Cache, Join, Key};
@@ -231,6 +231,11 @@ impl DnsRouter {
     /// The domain behind a FakeIP address; see [`Dns::fakeip_lookup`].
     pub fn fakeip_lookup(&self, ip: IpAddr) -> Option<Option<Arc<str>>> {
         self.inner.fakeip_lookup(ip)
+    }
+
+    /// The `fakeip` servers' address pools.
+    pub fn fakeips(&self) -> &[Arc<FakeIp>] {
+        &self.inner.fakeips
     }
 }
 
