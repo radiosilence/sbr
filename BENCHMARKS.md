@@ -66,11 +66,53 @@ that the system stack's second trip through the kernel TCP costs.
   (app socket to TUN, then TUN to the NAT listener), the userspace stack once.
 - Both rates are far above 1 Gbit/s, so a phone's radio, not the stack, is the
   limit. What matters there is CPU per byte, and that favours the userspace stack.
-- Not measured: a real Darwin utun. Creating one needs root (or a Network
-  Extension), so macOS and iOS numbers wait for a device run. The Darwin batch read
-  path (`recvmsg_x`) is exercised by `sbr-tun/tests/user_stack.rs` over a socketpair.
 
 Reproduce (root, Linux): `tun_bench 4 5`, and `SBR_BENCH_MTU=1280 tun_bench 4 5`.
+
+### On macOS
+
+Run 2026-12-09 (700da73) on a GitHub `macos-latest` runner: a virtualised Apple M1
+with 3 cores, macOS 26.7.2, as root. Same `tun_bench 4 5`, MTU 1280 and 9000
+alternating, two rounds, min–max. CPU is the whole machine's, from its tick
+counters (`host_statistics64`), which counts the utun's kernel work outside the
+process.
+
+| MTU | path | system Gbit/s | system CPU s/GB | userspace Gbit/s | userspace CPU s/GB |
+|---|---|---|---|---|---|
+| 9000 | up | 9.6–12.1 | 2.0–2.5 | **12.7–13.5** | **1.8–1.9** |
+| 9000 | down | 10.7–13.8 | 1.7–2.3 | 10.8–13.2 | 1.8–2.2 |
+| 1280 | up | 3.7–4.2 | 5.7–6.5 | **6.1–7.2** | **3.3–3.9** |
+| 1280 | down | 3.4–4.1 | 5.8–7.0 | **5.9–6.0** | **4.0–4.1** |
+
+- MTU 9000 against 1280 is about twice the throughput on the userspace stack and
+  2.5–4 times on the system stack, at 40–75% less CPU per GB. That is the case
+  for a large TUN MTU with apps' UDP capped (`udp_mtu`).
+- At 1280 the userspace stack leads as it does on Linux: 1.5–1.7× the throughput
+  at 30–40% less CPU per GB. At 9000 the two are close.
+- A runner's utun is the classic kind, made with a utun control socket, not a
+  Network Extension's (netif mode), and the runner is a small VM. Read the ratios,
+  not the absolute figures; a phone has the last word.
+
+## Darwin: a system call per datagram against `sendmsg_x` and `recvmsg_x`
+
+Run 2026-12-09 (700da73) on the same runner. `udp_batch 3 3`: one thread sends on
+a connected loopback UDP socket while another receives, either with a `send` and
+a `recv` per datagram or 64 at a time with `sendmsg_x` and `recvmsg_x`
+(`sbr_tun::mmsg`), 3 s each, alternating, three rounds, min–max. CPU-seconds per
+GB: the sending thread's, the receiving thread's, and the machine's.
+
+| datagram | calls | Gbit/s | send s/GB | receive s/GB | machine s/GB |
+|---|---|---|---|---|---|
+| 1200 B | one per datagram | 2.84–3.44 | 2.10–2.48 | 1.52–1.67 | 6.98–8.45 |
+| 1200 B | batched | **4.91–5.38** | **1.32–1.51** | **0.71–0.84** | **4.46–4.89** |
+| 1452 B | one per datagram | 3.61–4.11 | 1.86–2.04 | 1.46–1.53 | 5.84–6.65 |
+| 1452 B | batched | **5.63–7.36** | **1.02–1.34** | **0.62–0.82** | **3.26–4.26** |
+
+Batching takes 30–45% off the sender's CPU per byte and 45–60% off the
+receiver's. These are the socket calls alone: what an outbound gains also
+depends on what else it spends per byte (below).
+
+Reproduce: `udp_batch 3 3` (macOS); `sudo SBR_BENCH_MTU=1280 tun_bench 4 5`.
 
 ## Against the servers jaritanet runs (macOS)
 
