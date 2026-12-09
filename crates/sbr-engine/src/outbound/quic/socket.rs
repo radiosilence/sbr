@@ -57,13 +57,72 @@ pub(crate) fn system(peer: SocketAddr, opts: &DialOptions) -> io::Result<Socket>
 /// Darwin routes every unconnected `sendto` afresh, which costs more than
 /// the rest of the send, and has no UDP GSO to amortise it. quinn-udp always
 /// names a destination, which a connected socket refuses (`EISCONN`), so this
-/// sends and receives with plain `send`/`recv` instead. ECN is not reported;
-/// quinn then runs without it.
+/// sends and receives itself. ECN is not reported; quinn then runs without it.
+///
+/// A system call per datagram is about half of what the socket costs in CPU
+/// (BENCHMARKS.md), so outside tvOS, which has no `syscall(2)`, a batch quinn
+/// builds leaves in one `sendmsg_x`, and one `recvmsg_x` reads up to
+/// [`AHEAD`] datagrams, which quinn then takes one per call (quinn-udp's
+/// `BATCH_SIZE` is 1 on Darwin). How many it asks for follows how many
+/// arrive ([`sbr_tun::device::BatchSize`]). tvOS sends and receives one at a
+/// time.
 #[cfg(target_vendor = "apple")]
 #[derive(Debug)]
 struct Connected {
     sock: tokio::net::UdpSocket,
     peer: SocketAddr,
+    #[cfg(not(target_os = "tvos"))]
+    ahead: Mutex<Ahead>,
+}
+
+/// Datagrams one `recvmsg_x` reads at most, and at least asks for.
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const AHEAD: usize = 32;
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const AHEAD_MIN: usize = 4;
+/// Room for each: the largest datagram an Ethernet path carries, with
+/// hysteria2's salt, and then some. One that fills its slot is taken as cut
+/// short (`sbr_tun::mmsg::recv`).
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const SLOT: usize = 2048;
+
+/// Datagrams read by one `recvmsg_x` that quinn has yet to take.
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+struct Ahead {
+    buf: Box<[u8]>,
+    lens: [usize; AHEAD],
+    next: usize,
+    got: usize,
+    size: sbr_tun::device::BatchSize,
+    /// Cleared for good once a datagram did not fit its slot, which loses
+    /// that one: the peer sends bigger datagrams than any Ethernet path
+    /// carries (a jumbo-frame LAN), and one `recv` per datagram into quinn's
+    /// own buffer holds any size.
+    batch: bool,
+}
+
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+impl Ahead {
+    fn new() -> Self {
+        Self {
+            buf: vec![0; AHEAD * SLOT].into_boxed_slice(),
+            lens: [0; AHEAD],
+            next: 0,
+            got: 0,
+            size: sbr_tun::device::BatchSize::new(AHEAD_MIN, AHEAD),
+            batch: true,
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+impl fmt::Debug for Ahead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ahead")
+            .field("held", &(self.got - self.next))
+            .field("batch", &self.batch)
+            .finish()
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -93,7 +152,51 @@ impl Connected {
         Ok(Arc::new(Self {
             sock: tokio::net::UdpSocket::from_std(sock)?,
             peer,
+            #[cfg(not(target_os = "tvos"))]
+            ahead: Mutex::new(Ahead::new()),
         }))
+    }
+
+    /// One `recv` per datagram, into quinn's buffers.
+    fn poll_recv_each(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut n = 0;
+        while n < bufs.len().min(meta.len()) {
+            let r = if n == 0 {
+                let mut rb = tokio::io::ReadBuf::new(&mut bufs[0]);
+                match self.sock.poll_recv(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => Ok(rb.filled().len()),
+                    Poll::Ready(Err(e)) => Err(e),
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                self.sock.try_recv(&mut bufs[n])
+            };
+            match r {
+                Ok(len) => {
+                    meta[n] = self.meta(len);
+                    n += 1;
+                }
+                Err(e) if transient(&e) => {}
+                Err(e) if n > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn meta(&self, len: usize) -> RecvMeta {
+        RecvMeta {
+            addr: self.peer,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: None,
+        }
     }
 }
 
@@ -129,8 +232,22 @@ impl AsyncUdpSocket for Connected {
     }
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
+        // Through `try_io`, so a full socket clears Tokio's readiness and
+        // quinn waits for it rather than spinning.
+        #[cfg(not(target_os = "tvos"))]
+        let r = {
+            use std::os::fd::AsRawFd;
+            let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
+            // A short count loses the rest of the batch, as quinn-udp's own
+            // `sendmsg_x` path does; QUIC recovers it.
+            self.sock.try_io(tokio::io::Interest::WRITABLE, || {
+                sbr_tun::mmsg::send(self.sock.as_raw_fd(), t.contents.chunks(seg))
+            })
+        };
         // max_transmit_segments is 1, so this is one datagram.
-        match self.sock.try_send(t.contents) {
+        #[cfg(target_os = "tvos")]
+        let r = self.sock.try_send(t.contents);
+        match r {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             // As quinn-udp does: anything else loses the datagram, which QUIC
@@ -145,39 +262,67 @@ impl AsyncUdpSocket for Connected {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut n = 0;
-        while n < bufs.len().min(meta.len()) {
-            let r = if n == 0 {
-                let mut rb = tokio::io::ReadBuf::new(&mut bufs[0]);
-                match self.sock.poll_recv(cx, &mut rb) {
-                    Poll::Ready(Ok(())) => Ok(rb.filled().len()),
-                    Poll::Ready(Err(e)) => Err(e),
-                    Poll::Pending => return Poll::Pending,
-                }
-            } else {
-                self.sock.try_recv(&mut bufs[n])
-            };
-            match r {
-                Ok(len) => {
-                    meta[n] = RecvMeta {
-                        addr: self.peer,
-                        len,
-                        stride: len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
+        #[cfg(not(target_os = "tvos"))]
+        {
+            use std::os::fd::AsRawFd;
+            let mut ahead = self.ahead.lock().unwrap();
+            let a = &mut *ahead;
+            loop {
+                let mut n = 0;
+                while n < bufs.len().min(meta.len()) && a.next < a.got {
+                    let (i, len) = (a.next, a.lens[a.next]);
+                    a.next += 1;
+                    if len == 0 {
+                        if a.batch {
+                            tracing::debug!(peer = %self.peer, "quic: a datagram outgrew its slot, reading one at a time");
+                        }
+                        a.batch = false;
+                        continue;
+                    }
+                    let len = len.min(bufs[n].len());
+                    bufs[n][..len].copy_from_slice(&a.buf[i * SLOT..][..len]);
+                    meta[n] = self.meta(len);
                     n += 1;
                 }
-                Err(e) if transient(&e) => {}
-                Err(e) if n > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Poll::Ready(Err(e)),
+                if n > 0 {
+                    return Poll::Ready(Ok(n));
+                }
+                if !a.batch {
+                    break;
+                }
+                let fd = self.sock.as_raw_fd();
+                let want = a.size.get();
+                let r = self.sock.try_io(tokio::io::Interest::READABLE, || {
+                    match sbr_tun::mmsg::recv(fd, a.buf.chunks_mut(SLOT).take(want), &mut a.lens[..want])? {
+                        // Never expected; read as "nothing yet" rather than spin.
+                        0 => Err(io::ErrorKind::WouldBlock.into()),
+                        got => Ok(got),
+                    }
+                });
+                match r {
+                    Ok(got) => {
+                        a.size.adapt(got);
+                        a.next = 0;
+                        a.got = got;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::task::ready!(self.sock.poll_recv_ready(cx))?;
+                    }
+                    Err(e) if transient(&e) => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
             }
         }
-        Poll::Ready(Ok(n))
+        self.poll_recv_each(cx, bufs, meta)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.sock.local_addr()
+    }
+
+    #[cfg(not(target_os = "tvos"))]
+    fn max_transmit_segments(&self) -> usize {
+        sbr_tun::mmsg::MAX
     }
 
     fn may_fragment(&self) -> bool {
@@ -356,7 +501,44 @@ const SALT: usize = 8;
 pub(crate) struct Salamander {
     inner: Socket,
     password: Box<[u8]>,
-    scratch: Mutex<Vec<u8>>,
+    scratch: Mutex<Scratch>,
+}
+
+/// What sending reuses: the obfuscated batch, and salts drawn ahead.
+struct Scratch {
+    out: Vec<u8>,
+    salts: Salts,
+}
+
+/// Bytes of salt drawn from the system's RNG at once: 512 salts.
+const SALT_POOL: usize = 4096;
+
+/// Salts drawn from the system's RNG a pool at a time. aws-lc asks the
+/// kernel for entropy on every call (`getentropy` on Darwin), and one call
+/// per datagram took more of a hysteria2 upload's CPU than its encryption.
+/// A salt travels in the clear, so drawing it early reveals nothing more.
+struct Salts {
+    pool: Box<[u8; SALT_POOL]>,
+    at: usize,
+}
+
+impl Salts {
+    fn new() -> Self {
+        Self {
+            pool: Box::new([0; SALT_POOL]),
+            at: SALT_POOL,
+        }
+    }
+
+    fn next(&mut self) -> [u8; SALT] {
+        if self.at + SALT > SALT_POOL {
+            aws_lc_rs::rand::fill(&mut self.pool[..]).expect("system RNG");
+            self.at = 0;
+        }
+        let salt = self.pool[self.at..self.at + SALT].try_into().expect("SALT bytes");
+        self.at += SALT;
+        salt
+    }
 }
 
 impl Salamander {
@@ -364,7 +546,10 @@ impl Salamander {
         Arc::new(Self {
             inner,
             password: password.as_bytes().into(),
-            scratch: Mutex::new(Vec::new()),
+            scratch: Mutex::new(Scratch {
+                out: Vec::new(),
+                salts: Salts::new(),
+            }),
         })
     }
 
@@ -397,13 +582,13 @@ impl AsyncUdpSocket for Salamander {
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
-        let mut out = self.scratch.lock().unwrap();
+        let mut scratch = self.scratch.lock().unwrap();
+        let Scratch { out, salts } = &mut *scratch;
         out.clear();
         // Each GSO segment gets its own salt; segments stay equal-sized
         // (+8 each), so the batch remains valid for GSO.
         for chunk in t.contents.chunks(seg) {
-            let mut salt = [0u8; SALT];
-            aws_lc_rs::rand::fill(&mut salt).expect("system RNG");
+            let salt = salts.next();
             let key = self.key(&salt);
             out.extend_from_slice(&salt);
             let start = out.len();
@@ -413,7 +598,7 @@ impl AsyncUdpSocket for Salamander {
         self.inner.try_send(&Transmit {
             destination: t.destination,
             ecn: t.ecn,
-            contents: &out,
+            contents: out,
             segment_size: t.segment_size.map(|s| s + SALT),
             src_ip: t.src_ip,
         })
@@ -651,6 +836,13 @@ impl AsyncUdpSocket for HopSocket {
     fn max_receive_segments(&self) -> usize {
         self.current().sock.max_receive_segments()
     }
+
+    /// quinn asks this once, when the endpoint is made, and runs path MTU
+    /// discovery only if the answer is false. Every leg is dialled the same
+    /// way, so the first one answers for them all.
+    fn may_fragment(&self) -> bool {
+        self.current().sock.may_fragment()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -738,5 +930,100 @@ mod tests {
         for _ in 0..200 {
             assert!([10, 11, 20].contains(&random_port(&r)));
         }
+    }
+
+    /// A hopping socket answers quinn's one question about fragmentation as
+    /// its legs do, so hysteria2 with `server_ports` grows its packets past
+    /// 1200 bytes as a single port does, instead of staying there.
+    #[test]
+    fn salts_are_drawn_a_pool_at_a_time_and_never_repeat_one() {
+        let mut salts = Salts::new();
+        let drawn: Vec<[u8; SALT]> = (0..3 * SALT_POOL / SALT + 1).map(|_| salts.next()).collect();
+        let distinct: std::collections::HashSet<_> = drawn.iter().collect();
+        assert_eq!(distinct.len(), drawn.len());
+    }
+
+    #[tokio::test]
+    async fn hopping_keeps_path_mtu_discovery() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = far.local_addr().unwrap().port();
+        let dial: HopDial = Arc::new(|port| {
+            Box::pin(async move {
+                let peer = SocketAddr::from(([127, 0, 0, 1], port));
+                Ok((system(peer, &DialOptions::default())?, peer))
+            })
+        });
+        let hour = Duration::from_secs(3600);
+        let hop = HopSocket::new(dial, vec![(port, port)], (hour, hour), false, None)
+            .await
+            .unwrap();
+        assert!(!hop.may_fragment());
+        assert!(!Salamander::new(hop, "pw").may_fragment());
+    }
+
+    /// The next datagram quinn would be handed, through one buffer as
+    /// quinn's Darwin endpoint passes.
+    #[cfg(target_os = "macos")]
+    async fn next(sock: &Socket) -> Vec<u8> {
+        let mut store = vec![0u8; 65536];
+        let mut meta = [RecvMeta::default()];
+        let read = std::future::poll_fn(|cx| {
+            let mut bufs = [IoSliceMut::new(&mut store)];
+            sock.poll_recv(cx, &mut bufs, &mut meta)
+        });
+        let n = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1);
+        store.truncate(meta[0].len);
+        store
+    }
+
+    /// A batch quinn builds leaves as its datagrams, and datagrams read
+    /// ahead reach quinn one per call, in order. One too big for its slot is
+    /// lost and ends batching, after which big ones arrive whole.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_batches_both_ways_and_reads_jumbo_datagrams_singly() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let near = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        far.connect(near.local_addr().unwrap()).unwrap();
+        let sock = Connected::open(near, far.local_addr().unwrap()).unwrap();
+        assert_eq!(sock.max_transmit_segments(), sbr_tun::mmsg::MAX);
+
+        let contents: Vec<u8> = (0..2500u32).map(|i| i as u8).collect();
+        // As quinn does: `try_send` reports WouldBlock until Tokio has seen
+        // the socket writable.
+        let mut poller = sock.clone().create_io_poller();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+        sock.try_send(&Transmit {
+            destination: far.local_addr().unwrap(),
+            ecn: None,
+            contents: &contents,
+            segment_size: Some(1000),
+            src_ip: None,
+        })
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        for want in contents.chunks(1000) {
+            let n = far.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], want);
+        }
+
+        for d in [vec![1u8; 1200], vec![2; 1300], vec![3; 3000], vec![4; 1400]] {
+            far.send(&d).unwrap();
+        }
+        assert_eq!(next(&sock).await, [1u8; 1200]);
+        assert_eq!(next(&sock).await, [2u8; 1300]);
+        assert_eq!(next(&sock).await, [4u8; 1400]);
+        for d in [vec![5u8; 3000], vec![6; 1200]] {
+            far.send(&d).unwrap();
+        }
+        assert_eq!(next(&sock).await, [5u8; 3000]);
+        assert_eq!(next(&sock).await, [6u8; 1200]);
     }
 }

@@ -12,6 +12,8 @@
 
 pub mod device;
 pub mod frag;
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+pub mod mmsg;
 pub mod nat;
 pub mod packet;
 pub mod stack;

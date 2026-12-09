@@ -539,6 +539,7 @@ async fn status(engine: Arc<Engine>, tuns: Vec<Arc<sbr_tun::Stack>>) {
             engine.connects_failed.load(Ordering::Relaxed),
             tun(|c| &c.packets_in),
             tun(|c| &c.read_errors),
+            tun(|c| &c.udp_too_big),
         ]
     };
     let mut last = totals(&engine);
@@ -556,6 +557,7 @@ async fn status(engine: Arc<Engine>, tuns: Vec<Arc<sbr_tun::Stack>>) {
             connects_failed = d[3],
             tun_packets_in = d[4],
             tun_read_errors = d[5],
+            tun_udp_too_big = d[6],
             "status"
         );
     }

@@ -66,11 +66,93 @@ that the system stack's second trip through the kernel TCP costs.
   (app socket to TUN, then TUN to the NAT listener), the userspace stack once.
 - Both rates are far above 1 Gbit/s, so a phone's radio, not the stack, is the
   limit. What matters there is CPU per byte, and that favours the userspace stack.
-- Not measured: a real Darwin utun. Creating one needs root (or a Network
-  Extension), so macOS and iOS numbers wait for a device run. The Darwin batch read
-  path (`recvmsg_x`) is exercised by `sbr-tun/tests/user_stack.rs` over a socketpair.
 
 Reproduce (root, Linux): `tun_bench 4 5`, and `SBR_BENCH_MTU=1280 tun_bench 4 5`.
+
+### On macOS
+
+Run 2026-12-09 (700da73) on a GitHub `macos-latest` runner: a virtualised Apple M1
+with 3 cores, macOS 26.7.2, as root. Same `tun_bench 4 5`, MTU 1280 and 9000
+alternating, two rounds, min–max. CPU is the whole machine's, from its tick
+counters (`host_statistics64`), which counts the utun's kernel work outside the
+process.
+
+| MTU | path | system Gbit/s | system CPU s/GB | userspace Gbit/s | userspace CPU s/GB |
+|---|---|---|---|---|---|
+| 9000 | up | 9.6–12.1 | 2.0–2.5 | **12.7–13.5** | **1.8–1.9** |
+| 9000 | down | 10.7–13.8 | 1.7–2.3 | 10.8–13.2 | 1.8–2.2 |
+| 1280 | up | 3.7–4.2 | 5.7–6.5 | **6.1–7.2** | **3.3–3.9** |
+| 1280 | down | 3.4–4.1 | 5.8–7.0 | **5.9–6.0** | **4.0–4.1** |
+
+- MTU 9000 against 1280 is about twice the throughput on the userspace stack and
+  2.5–4 times on the system stack, at 40–75% less CPU per GB. That is the case
+  for a large TUN MTU with apps' UDP capped (`udp_mtu`).
+- At 1280 the userspace stack leads as it does on Linux: 1.5–1.7× the throughput
+  at 30–40% less CPU per GB. At 9000 the two are close.
+- A runner's utun is the classic kind, made with a utun control socket, not a
+  Network Extension's (netif mode), and the runner is a small VM. Read the ratios,
+  not the absolute figures; a phone has the last word.
+
+## Darwin: a system call per datagram against `sendmsg_x` and `recvmsg_x`
+
+Run 2026-12-09 (700da73) on the same runner. `udp_batch 3 3`: one thread sends on
+a connected loopback UDP socket while another receives, either with a `send` and
+a `recv` per datagram or 64 at a time with `sendmsg_x` and `recvmsg_x`
+(`sbr_tun::mmsg`), 3 s each, alternating, three rounds, min–max. CPU-seconds per
+GB: the sending thread's, the receiving thread's, and the machine's.
+
+| datagram | calls | Gbit/s | send s/GB | receive s/GB | machine s/GB |
+|---|---|---|---|---|---|
+| 1200 B | one per datagram | 2.84–3.44 | 2.10–2.48 | 1.52–1.67 | 6.98–8.45 |
+| 1200 B | batched | **4.91–5.38** | **1.32–1.51** | **0.71–0.84** | **4.46–4.89** |
+| 1452 B | one per datagram | 3.61–4.11 | 1.86–2.04 | 1.46–1.53 | 5.84–6.65 |
+| 1452 B | batched | **5.63–7.36** | **1.02–1.34** | **0.62–0.82** | **3.26–4.26** |
+
+Batching takes 30–45% off the sender's CPU per byte and 45–60% off the
+receiver's. These are the socket calls alone: what an outbound gains also
+depends on what else it spends per byte (below).
+
+Reproduce: `udp_batch 3 3` (macOS); `sudo SBR_BENCH_MTU=1280 tun_bench 4 5`.
+
+### The outbounds, before and after batching
+
+Run 2026-12-09 on the same runner: the commit before batching (ef36659) against
+016a6d5, alternating, three rounds of 4 streams × 5 s, min–max. hysteria2 is
+`SBR_BENCH_ONLY=hysteria2 upstream_bench` against apernet hysteria with
+Salamander; WireGuard is `wg_throughput` against a sing-box peer, on a
+one-thread runtime (`t1`) and a multi-thread one (`t0`). Gbit/s, then the
+client's CPU-seconds per GB.
+
+| path | before | after |
+|---|---|---|
+| hysteria2, up | 0.87–0.90, 7.77–7.93 | **1.20–1.53, 5.04–5.38** |
+| hysteria2, down | 0.71–0.87, 7.29–8.53 | 0.71–0.90, 6.78–8.27 |
+| WireGuard t1, up | 0.83–1.34, 3.94–4.91 | **1.75–2.21, 2.49–2.86** |
+| WireGuard t1, down | 0.74–0.88, 5.14–5.77 | 0.73–0.94, 4.52–5.29 |
+| WireGuard t0, up | 1.44–1.57, 4.15–4.33 | **1.70–2.50, 2.42–3.11** |
+| WireGuard t0, down | 0.50–0.89, 5.62–7.86 | 0.63–0.82, 5.66–6.61 |
+
+- Uploads gain throughput and spend about a third less CPU per GB. Downloads
+  are within the noise: sing-box's own hysteria2 download, unchanged between the
+  two, ranged 0.49–0.69 Gbit/s over the same rounds.
+- A first version read 32 datagrams every time and made WireGuard downloads
+  slower (0.81–0.82 Gbit/s against 0.94–1.11): Darwin sets up every slot it is
+  given, so reads now ask for 4 to 32 by how many the last one found.
+- Profiles of the clients (`sample`) put a `getentropy` per datagram, from
+  Salamander's salt, ahead of AES-GCM on a hysteria2 upload, and ChaCha20-Poly1305
+  on top of WireGuard in both directions.
+
+Salamander's salts, drawn a 4 KiB pool at a time (2ebc7fc against bab34dd, same
+runner and method):
+
+| path | one RNG call per datagram | a pool of 512 salts |
+|---|---|---|
+| hysteria2, up | 1.12–1.49, 4.96–5.56 | 1.33–1.55, **3.69–4.14** |
+| hysteria2, down | 0.64–0.77, 7.60–9.05 | 0.70–0.83, 7.51–7.96 |
+
+A quarter less CPU per GB on upload, where every datagram is salted, at the
+same throughput; `getentropy` went from about 2,100 samples on top of the stack
+to 10. A download salts only its acknowledgements.
 
 ## Against the servers jaritanet runs (macOS)
 

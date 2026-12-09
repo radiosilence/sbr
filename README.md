@@ -155,9 +155,21 @@ Where the userspace stack behaves differently, on purpose:
 
 ## TUN: fragments
 
-A UDP tunnel nested inside sbr's (OpenVPN or AWS Client VPN over UDP, at the usual MTU 1280) sends datagrams larger than the TUN MTU, so the kernel fragments them. sing-box's kernel `system` stack drops these, which is why such profiles use `stack: mixed`. sbr reassembles them under both TCP stacks: it reassembles IPv4 and IPv6 fragments (`crates/sbr-tun/src/frag.rs`) and fragments its own replies that exceed the MTU, acting as the sending host; that applies to IPv6 too, since sbr is the source of those packets.
+A UDP tunnel nested inside sbr's (OpenVPN or AWS Client VPN over UDP) sends datagrams of about 1500 bytes, so at a smaller TUN MTU, such as 1280, the kernel fragments them. sing-box's kernel `system` stack drops these, which is why such profiles use `stack: mixed`. sbr reassembles them under both TCP stacks: it reassembles IPv4 and IPv6 fragments (`crates/sbr-tun/src/frag.rs`) and fragments its own replies that exceed the MTU, acting as the sending host; that applies to IPv6 too, since sbr is the source of those packets.
 
 The reassembly table holds at most 128 datagrams and 2 MiB, and a datagram not completed within 5 s is discarded. The timeout is checked when fragments arrive rather than by a timer, so an idle table costs no wakeups. Any overlap abandons the datagram (RFC 5722, applied to IPv4 as well); exact duplicates are ignored. TCP fragments, which the kernel does not normally produce at the TUN MTU, are reassembled, translated, and fragmented again under sbr's own IP ID, because every translated flow shares one address pair and the apps' IDs could collide in the kernel's reassembly. IPv6 Hop-by-Hop, Routing (with no segments left) and Destination Options headers are skipped to reach TCP or UDP.
+
+## TUN: MTU and `udp_mtu`
+
+The TUN MTU sets two unrelated things. One is the TCP segment size between an app's kernel and sbr. sbr ends that TCP on the device, so the size never reaches the network, and larger is cheaper: in `tun_bench`, MTU 9000 against 1280 gave about 1.9× the throughput at 38–45% less CPU per byte on the userspace stack ([BENCHMARKS.md](BENCHMARKS.md#tun-system-stack-vs-userspace-tcp)). The other is the largest datagram an app can send, which sbr relays one for one. An app's own QUIC finds its path MTU through the proxy, where the far side's 1500-byte path accepts its probes, so behind a large TUN MTU it settles on datagrams that hysteria2 has to split in two on the device's own path, and losing either half loses the datagram.
+
+`udp_mtu` on the `tun` inbound (an sbr extension) separates the two: UDP behaves as on a link of that MTU while TCP keeps the TUN's.
+
+```json
+{"type": "tun", "address": ["172.19.0.1/30"], "mtu": 9000, "udp_mtu": 1280}
+```
+
+A UDP packet larger than `udp_mtu` is dropped if it may not be fragmented (IPv4 with DF set, or any IPv6 packet), which path MTU discovery reads as too big (RFC 8899), and relayed whole otherwise, so a nested UDP tunnel that the kernel fragments at a small MTU keeps working. sbr sends no ICMP for the drop, because the host would then lower its path MTU to that address for TCP as well. An app that sends large DF datagrams without probing loses them, where at the smaller MTU its kernel would refuse them with `EMSGSIZE`. Datagrams reassembled from fragments pass at any size. The value must be at least 1280, the IPv6 minimum, below which QUIC's first packets would be dropped; unset, there is no cap. The status line counts the drops as `tun_udp_too_big`: apps probing account for a few, and a steady count is an app that never adapts.
 
 ## Roaming between Wi-Fi and cellular
 

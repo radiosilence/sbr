@@ -283,11 +283,33 @@ fn tun_inbound_and_actions() {
     assert_eq!(t.address.len(), 2);
     assert_eq!(t.route_address.len(), 1, "legacy inet4_route_address merges");
     assert_eq!(t.stack, Some(TunStack::Mixed));
+    assert_eq!(t.udp_mtu, None, "no cap unless asked for");
     assert!(matches!(&o.route.rules[0].action, RuleAction::Sniff { sniffers, .. } if sniffers.len() == 2));
     assert_eq!(o.route.rules[1].action, RuleAction::HijackDns);
     assert!(
         matches!(&o.route.rules[5].action, RuleAction::Route { options, .. } if options.override_port == Some(8443))
     );
+}
+
+#[test]
+fn tun_udp_mtu() {
+    let tun = |udp_mtu: &str| {
+        Options::parse(&format!(
+            r#"{{"inbounds":[{{"type":"tun","address":["172.19.0.1/30"],"mtu":9000,"udp_mtu":{udp_mtu}}}]}}"#
+        ))
+    };
+    let o = tun("1280").unwrap();
+    let InboundKind::Tun(t) = &o.inbounds[0].kind else {
+        panic!()
+    };
+    assert_eq!((t.mtu, t.udp_mtu), (Some(9000), Some(1280)));
+    let o = tun("0").unwrap();
+    let InboundKind::Tun(t) = &o.inbounds[0].kind else {
+        panic!()
+    };
+    assert_eq!(t.udp_mtu, None, "0 is unset, as for mtu");
+    let e = tun("1200").unwrap_err().to_string();
+    assert!(e.contains("inbounds[0].udp_mtu") && e.contains("1280"), "{e}");
 }
 
 #[test]

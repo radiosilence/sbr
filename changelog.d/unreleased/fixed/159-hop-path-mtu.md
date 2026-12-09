@@ -1,0 +1,1 @@
+- **hysteria2 with `server_ports` grows its packets past 1200 bytes.** A hopping connection told quinn its socket might fragment, so quinn never ran path MTU discovery and sent every packet at its 1200-byte minimum: about a fifth more packets per byte than a single port, whose packets grow to 1452 bytes on an Ethernet path. Hopping now probes as a single port does.

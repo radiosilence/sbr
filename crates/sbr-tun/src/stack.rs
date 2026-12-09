@@ -40,6 +40,10 @@ pub struct StackConfig {
     pub inet4: Option<(Ipv4Addr, Ipv4Addr)>,
     pub inet6: Option<(Ipv6Addr, Ipv6Addr)>,
     pub mtu: usize,
+    /// Apps' UDP packets larger than this are dropped unless the sender let
+    /// them be fragmented (IPv4 without DF), as a link of this MTU would
+    /// refuse them. `None` relays any size the MTU lets through.
+    pub udp_mtu: Option<usize>,
     pub tcp: TcpStack,
 }
 
@@ -51,6 +55,7 @@ impl StackConfig {
             inet4: None,
             inet6: None,
             mtu,
+            udp_mtu: None,
             tcp: TcpStack::System,
         };
         for p in prefixes {
@@ -196,6 +201,9 @@ pub struct Counters {
     pub packets_in: AtomicU64,
     /// Reads that failed and were retried.
     pub read_errors: AtomicU64,
+    /// UDP packets over `udp_mtu`, dropped. Apps probing for a larger path
+    /// MTU account for a few; a steady count is an app that never adapts.
+    pub udp_too_big: AtomicU64,
 }
 
 /// A read error the packet loop cannot wait out: the descriptor or the
@@ -270,6 +278,10 @@ impl Stack {
             .map_or(0, |d| d.subsec_nanos());
         let ids = Arc::new(AtomicU32::new(seed));
         let counters = Arc::new(Counters::default());
+        let mtu = Mtu {
+            link: cfg.mtu,
+            udp: cfg.udp_mtu.unwrap_or(usize::MAX),
+        };
         match cfg.tcp {
             TcpStack::System => {
                 let (device, ids, on_udp, counters) = (device.clone(), ids.clone(), Arc::new(on_udp), counters.clone());
@@ -277,7 +289,7 @@ impl Stack {
                     packet_loop(
                         device.clone(),
                         fams.clone(),
-                        cfg.mtu,
+                        mtu,
                         ids.clone(),
                         on_udp.clone(),
                         counters.clone(),
@@ -291,7 +303,7 @@ impl Stack {
                     user_loop(
                         device.clone(),
                         fams.clone(),
-                        cfg.mtu,
+                        mtu,
                         on_udp.clone(),
                         on_tcp.clone(),
                         tcfg.clone(),
@@ -596,14 +608,25 @@ fn reset_poisoned(fams: &[Option<Arc<Family>>; 2]) {
     }
 }
 
+/// The TUN MTU, and the cap on apps' UDP under it (`usize::MAX` for none).
+#[derive(Clone, Copy)]
+struct Mtu {
+    link: usize,
+    udp: usize,
+}
+
 async fn packet_loop(
     device: Arc<Device>,
     fams: [Option<Arc<Family>>; 2],
-    mtu: usize,
+    mtu: Mtu,
     ids: Arc<AtomicU32>,
     on_udp: Arc<impl Fn(UdpIn) + Send + Sync + 'static>,
     counters: Arc<Counters>,
 ) {
+    let Mtu {
+        link: mtu,
+        udp: udp_mtu,
+    } = mtu;
     reset_poisoned(&fams);
     let mut batch = RecvBatch::new(BATCH.0, BATCH.1, mtu.max(1500) + 64);
     let mut reasm = Reassembler::new(HEADROOM);
@@ -628,8 +651,12 @@ async fn packet_loop(
             if len == 0 {
                 continue;
             }
-            let r = match process(&fams, &mut reasm, batch.buf(i), len, &*on_udp, false) {
+            let r = match process(&fams, &mut reasm, batch.buf(i), len, udp_mtu, &*on_udp, false) {
                 Out::None | Out::Tcp(_) | Out::TcpOwned(..) => continue,
+                Out::TooBig => {
+                    counters.udp_too_big.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 Out::InPlace(len) => send_or_drop(&device, batch.buf(i), len).await,
                 Out::Owned(mut pkt) if pkt.len() - HEADROOM > mtu => {
                     // A reassembled TCP segment. Fragment it again with our
@@ -669,16 +696,25 @@ enum Out {
     Tcp(Parsed),
     /// A reassembled TCP packet at `[HEADROOM..]` for the userspace stack.
     TcpOwned(Vec<u8>, Parsed),
+    /// A UDP packet over `udp_mtu` that may not be fragmented, dropped.
+    TooBig,
 }
 
 /// Handle one packet in `buf[HEADROOM..HEADROOM + len]`: TCP is rewritten
 /// for writing back into the TUN (or, with `user`, handed back for the
 /// userspace stack), UDP is consumed, anything else dropped.
+///
+/// A UDP packet over `udp_mtu` is dropped unless it is IPv4 without DF, as
+/// a link of that MTU would refuse it, without the ICMP such a link sends:
+/// that would lower the host's path MTU to the destination for TCP too.
+/// Path MTU discovery reads the loss as too big (RFC 8899). Reassembled
+/// datagrams pass whatever their size, since the sender chose to fragment.
 fn process(
     fams: &[Option<Arc<Family>>; 2],
     reasm: &mut Reassembler,
     buf: &mut [u8],
     len: usize,
+    udp_mtu: usize,
     on_udp: &impl Fn(UdpIn),
     user: bool,
 ) -> Out {
@@ -698,6 +734,10 @@ fn process(
                 }
                 PROTO_TCP if nat_tcp(fam, pkt, &h) => Out::InPlace(len),
                 PROTO_UDP if global_unicast(h.dst.ip()) => {
+                    if h.len > udp_mtu && packet::dont_fragment(pkt, &h) {
+                        trace!(src = %h.src, dst = %h.dst, len = h.len, "udp: over udp_mtu, dropped");
+                        return Out::TooBig;
+                    }
                     on_udp(UdpIn {
                         source: h.src,
                         destination: h.dst,
@@ -770,12 +810,16 @@ fn refuse(pkt: &[u8], h: &Parsed) -> Out {
 async fn user_loop(
     device: Arc<Device>,
     fams: [Option<Arc<Family>>; 2],
-    mtu: usize,
+    mtu: Mtu,
     on_udp: Arc<impl Fn(UdpIn) + Send + Sync + 'static>,
     on_tcp: Arc<dyn Fn(Accepted) + Send + Sync>,
     cfg: TcpConfig,
     counters: Arc<Counters>,
 ) {
+    let Mtu {
+        link: mtu,
+        udp: udp_mtu,
+    } = mtu;
     let mut failures = 0;
     let mut batch = RecvBatch::new(BATCH.0, BATCH.1, mtu.max(1500) + 64);
     let mut reasm = Reassembler::new(HEADROOM);
@@ -828,11 +872,14 @@ async fn user_loop(
                 if len == 0 {
                     continue;
                 }
-                match process(&fams, &mut reasm, batch.buf(i), len, &*on_udp, true) {
+                match process(&fams, &mut reasm, batch.buf(i), len, udp_mtu, &*on_udp, true) {
                     Out::Tcp(h) => tcp.input(&batch.buf(i)[HEADROOM..HEADROOM + len], &h, now, &mut link),
                     Out::TcpOwned(pkt, h) => tcp.input(&pkt[HEADROOM..], &h, now, &mut link),
                     Out::Owned(mut pkt) => {
                         let _ = link(&mut pkt);
+                    }
+                    Out::TooBig => {
+                        counters.udp_too_big.fetch_add(1, Ordering::Relaxed);
                     }
                     Out::None | Out::InPlace(_) => {}
                 }
@@ -913,7 +960,7 @@ mod tests {
         for mut f in frags {
             let len = f.len() - HEADROOM;
             assert!(matches!(out, Out::None), "completed early");
-            out = process(fams, reasm, &mut f, len, on_udp, false);
+            out = process(fams, reasm, &mut f, len, usize::MAX, on_udp, false);
         }
         out
     }
@@ -977,7 +1024,117 @@ mod tests {
     fn run(fams: &[Option<Arc<Family>>; 2], p: &[u8], on_udp: &impl Fn(UdpIn), user: bool) -> Out {
         let mut buf = vec![0u8; HEADROOM];
         buf.extend_from_slice(p);
-        process(fams, &mut Reassembler::new(HEADROOM), &mut buf, p.len(), on_udp, user)
+        process(
+            fams,
+            &mut Reassembler::new(HEADROOM),
+            &mut buf,
+            p.len(),
+            usize::MAX,
+            on_udp,
+            user,
+        )
+    }
+
+    /// A UDP packet from `s` to `d` with `size` bytes of payload, DF set
+    /// (as `build_udp` makes it) or cleared.
+    fn udp(s: SocketAddr, d: SocketAddr, size: usize, df: bool) -> Vec<u8> {
+        let mut p = Vec::new();
+        build_udp(&mut p, s, d, &vec![9u8; size]);
+        if s.is_ipv4() && !df {
+            p[6] &= !0x40;
+            wr16(&mut p, 10, 0);
+            let ck = !fold(sum16(&p[..20], 0));
+            wr16(&mut p, 10, ck);
+        }
+        assert!(verify(&p));
+        p
+    }
+
+    fn capped(fams: &[Option<Arc<Family>>; 2], p: &[u8], udp_mtu: usize) -> (Out, usize) {
+        let got = std::cell::Cell::new(0);
+        let mut buf = vec![0u8; HEADROOM];
+        buf.extend_from_slice(p);
+        let out = process(
+            fams,
+            &mut Reassembler::new(HEADROOM),
+            &mut buf,
+            p.len(),
+            udp_mtu,
+            &|u: UdpIn| got.set(u.payload.len()),
+            false,
+        );
+        (out, got.get())
+    }
+
+    #[test]
+    fn udp_over_the_cap_is_dropped_only_when_it_may_not_fragment() {
+        let mut fams = fams();
+        fams[1] = Some(Arc::new(Family {
+            addr: "fdfe:dcba:9876::1".parse().unwrap(),
+            next: "fdfe:dcba:9876::2".parse().unwrap(),
+            port: 8000,
+            nat: Arc::new(Mutex::new(Nat::default())),
+        }));
+        let (s4, d4) = ("172.19.0.1:4500".parse().unwrap(), "52.1.2.3:443".parse().unwrap());
+        let (s6, d6) = (
+            "[fdfe:dcba:9876::1]:4500".parse().unwrap(),
+            "[2606:4700::1111]:443".parse().unwrap(),
+        );
+        // A path MTU probe: DF set, over the cap.
+        assert!(matches!(
+            capped(&fams, &udp(s4, d4, 1400, true), 1280),
+            (Out::TooBig, 0)
+        ));
+        // At the cap: 1252 bytes of payload is a 1280-byte packet.
+        assert!(matches!(
+            capped(&fams, &udp(s4, d4, 1252, true), 1280),
+            (Out::None, 1252)
+        ));
+        // DF clear (a nested OpenVPN): relayed whole.
+        assert!(matches!(
+            capped(&fams, &udp(s4, d4, 1400, false), 1280),
+            (Out::None, 1400)
+        ));
+        // IPv6 is never fragmented on the way, so it counts as DF.
+        assert!(matches!(
+            capped(&fams, &udp(s6, d6, 1400, true), 1280),
+            (Out::TooBig, 0)
+        ));
+        assert!(matches!(
+            capped(&fams, &udp(s6, d6, 1232, true), 1280),
+            (Out::None, 1232)
+        ));
+        // No cap.
+        assert!(matches!(
+            capped(&fams, &udp(s6, d6, 8000, true), usize::MAX),
+            (Out::None, 8000)
+        ));
+    }
+
+    #[test]
+    fn fragmented_udp_passes_the_cap() {
+        // The sender fragmented it on purpose, so it has no DF to honour.
+        let fams = fams();
+        let mut reasm = Reassembler::new(HEADROOM);
+        let mut p = Vec::new();
+        build_udp(
+            &mut p,
+            "172.19.0.1:4500".parse().unwrap(),
+            "52.1.2.3:443".parse().unwrap(),
+            &[3u8; 3000],
+        );
+        let mut frags = Vec::new();
+        assert!(fragment(&p, 1280, 7, HEADROOM, &mut Vec::new(), |f| frags.push(f.to_vec())));
+        let got = std::cell::Cell::new(0);
+        for mut f in frags {
+            let len = f.len() - HEADROOM;
+            let on_udp = |u: UdpIn| got.set(u.payload.len());
+            assert!(matches!(
+                process(&fams, &mut reasm, &mut f, len, 1280, &on_udp, false),
+                Out::None
+            ));
+        }
+        assert_eq!(got.get(), 3000);
     }
 
     #[test]

@@ -54,6 +54,18 @@ use super::stack::{Shared, TX_BATCH};
 
 /// Datagrams handled per wakeup before the stack gets polled.
 const RX_BATCH: usize = 256;
+/// Receive slots where one system call reads several datagrams (Darwin,
+/// `recvmsg_x`), and each one's size: a WireGuard datagram over any
+/// Ethernet path, with room to spare. One that fills its slot is taken as
+/// cut short and lost, and the socket reads one at a time from then on
+/// (`UdpIo::batching`). Each read asks for between `RX_SLOTS_MIN` and
+/// `RX_SLOTS`, following how many arrive (`Io::rx_size`).
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const RX_SLOTS: usize = 32;
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const RX_SLOTS_MIN: usize = 4;
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const RX_SLOT: usize = 2048;
 const ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(1);
 /// Sessions older than this are not used to send after an idle period:
@@ -84,6 +96,14 @@ pub struct UdpIo {
     /// afresh, which costs more than the rest of the send; a connected
     /// socket sends a datagram in less than half the time.
     connected: bool,
+    /// The peer it is connected to, as `PeerSetup::endpoint` names it.
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    peer: Option<SocketAddr>,
+    /// Darwin outside tvOS: a connected socket sends a round in
+    /// `sendmsg_x` batches, and reads with `recvmsg_x` until a datagram
+    /// outgrows its slot (`RX_SLOT`).
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    batch_recv: std::sync::atomic::AtomicBool,
 }
 
 impl UdpIo {
@@ -95,12 +115,111 @@ impl UdpIo {
             state,
             v6,
             connected: false,
+            #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+            peer,
+            #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+            batch_recv: std::sync::atomic::AtomicBool::new(true),
         };
         if let Some(peer) = peer {
             socket2::SockRef::from(&io.sock).connect(&io.wire_addr(peer).into())?;
             io.connected = true;
         }
         Ok(io)
+    }
+
+    /// Whether `recv_batch` reads for this socket.
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    fn batching(&self) -> bool {
+        self.connected && self.batch_recv.load(Ordering::Relaxed)
+    }
+
+    /// Up to `bufs.len()` datagrams in one `recvmsg_x`, each one's length in
+    /// `lens` (0 for one cut short by its buffer).
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    fn recv_batch(&self, bufs: &mut [Vec<u8>], lens: &mut [usize]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let fd = self.sock.as_raw_fd();
+        self.sock.try_io(Interest::READABLE, || {
+            match sbr_tun::mmsg::recv(fd, bufs.iter_mut().map(Vec::as_mut_slice), lens)? {
+                // Never expected; read as "nothing yet" rather than spin.
+                0 => Err(io::ErrorKind::WouldBlock.into()),
+                got => Ok(got),
+            }
+        })
+    }
+
+    /// One `sendmsg_x` of the datagrams in `rest`. Returns how many it dealt
+    /// with: those sent, or, when none went, the first, which is lost as a
+    /// lone `send`'s would be; `WouldBlock` while the socket is full.
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    fn send_batch<'a>(&self, rest: impl Iterator<Item = &'a [u8]>) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        match sbr_tun::mmsg::send(self.sock.as_raw_fd(), rest) {
+            Ok(n) => Ok(n.max(1)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            Err(e) => {
+                debug!(error = %e, "wireguard: send failed");
+                Ok(1)
+            }
+        }
+    }
+
+    /// Send a round's datagrams, waiting while the socket is full.
+    async fn send_round(&self, out: &Outbox) {
+        #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+        if self.connected {
+            let mut done = 0;
+            while done < out.datagrams {
+                match self
+                    .sock
+                    .try_io(Interest::WRITABLE, || self.send_batch(out.each().skip(done)))
+                {
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if let Err(e) = self.sock.writable().await {
+                            debug!(error = %e, "wireguard: send failed");
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "wireguard: send failed");
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        for (dest, data, seg) in out.sends() {
+            if let Err(e) = self.send(dest, data, seg).await {
+                debug!(error = %e, %dest, "wireguard: send failed");
+            }
+        }
+    }
+
+    /// `send_round` for the egress thread.
+    fn send_round_blocking(&self, out: &Outbox) {
+        #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+        if self.connected {
+            let mut done = 0;
+            while done < out.datagrams {
+                match self.send_batch(out.each().skip(done)) {
+                    Ok(n) => done += n,
+                    // Only ever `WouldBlock`.
+                    Err(_) => {
+                        if let Err(e) = self.wait_writable() {
+                            debug!(error = %e, "wireguard: send failed");
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for (dest, data, seg) in out.sends() {
+            if let Err(e) = self.send_blocking(dest, data, seg) {
+                debug!(error = %e, %dest, "wireguard: send failed");
+            }
+        }
     }
 
     fn wire_addr(&self, to: SocketAddr) -> SocketAddr {
@@ -148,29 +267,35 @@ impl UdpIo {
 
     /// `send` for the egress thread, which has no runtime: waits in poll(2).
     fn send_blocking(&self, to: SocketAddr, contents: &[u8], segment: Option<usize>) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
         loop {
             match self.try_send(to, contents, segment) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let mut pfd = libc::pollfd {
-                        fd: self.sock.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    // SAFETY: one valid pollfd for the duration of the call.
-                    match unsafe { libc::poll(&mut pfd, 1, 1000) } {
-                        // Stuck for a second: drop the datagram, like a full queue would.
-                        0 => return Err(io::ErrorKind::TimedOut.into()),
-                        n if n < 0 => {
-                            let e = io::Error::last_os_error();
-                            if e.kind() != io::ErrorKind::Interrupted {
-                                return Err(e);
-                            }
-                        }
-                        _ => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait_writable()?,
+                r => return r,
+            }
+        }
+    }
+
+    /// Wait in poll(2) until the socket has room. Stuck for a second, it
+    /// gives up (`TimedOut`), and the caller drops what it was sending, as a
+    /// full queue would.
+    fn wait_writable(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: self.sock.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of the call.
+            match unsafe { libc::poll(&mut pfd, 1, 1000) } {
+                0 => return Err(io::ErrorKind::TimedOut.into()),
+                n if n < 0 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
                     }
                 }
-                r => return r,
+                _ => return Ok(()),
             }
         }
     }
@@ -250,6 +375,14 @@ impl Outbox {
             .iter()
             .map(|(r, end)| (r.dest, &self.buf[r.start..*end], (r.count > 1).then_some(r.seg)))
     }
+
+    /// Every datagram, in order: what a connected socket sends in batches.
+    #[cfg_attr(not(all(target_vendor = "apple", not(target_os = "tvos"))), allow(dead_code))]
+    fn each(&self) -> impl Iterator<Item = &[u8]> {
+        self.runs
+            .iter()
+            .flat_map(|(r, end)| self.buf[r.start..*end].chunks(r.seg.max(1)))
+    }
 }
 
 /// Rounds with at most this many datagrams skip the egress thread when it
@@ -260,8 +393,8 @@ const INLINE_MAX: usize = 2;
 const MAX_IN_FLIGHT: usize = 2;
 
 /// The egress thread: sends what the device task encrypted, so syscalls
-/// (most of the upload cost on Darwin, where every datagram is one
-/// `send`) overlap with the stack and the crypto.
+/// (most of the upload cost on Darwin, which has no GSO) overlap with the
+/// stack and the crypto.
 struct Egress {
     tx: mpsc::Sender<Outbox>,
     free: mpsc::Receiver<Outbox>,
@@ -289,11 +422,7 @@ impl Egress {
                 // Ends when the device task drops its sender.
                 while let Some(mut out) = rx.blocking_recv() {
                     if let Some(io) = out.io.take() {
-                        for (dest, data, seg) in out.sends() {
-                            if let Err(e) = io.send_blocking(dest, data, seg) {
-                                debug!(error = %e, %dest, "wireguard: send failed");
-                            }
-                        }
+                        io.send_round_blocking(&out);
                     }
                     out.clear();
                     if free_tx.blocking_send(out).is_err() {
@@ -363,6 +492,9 @@ struct Io {
     open: Option<Run>,
     max_segments: usize,
     egress: Option<Egress>,
+    /// How many datagrams the next `recvmsg_x` asks for.
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    rx_size: sbr_tun::device::BatchSize,
 }
 
 impl Device {
@@ -377,6 +509,8 @@ impl Device {
             rebind,
         } = self;
         let (rx_slots, rx_size, max_segments) = match &transport {
+            #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+            Transport::Socket(u) if u.batching() => (RX_SLOTS, RX_SLOT, 1),
             Transport::Socket(u) => (
                 quinn_udp::BATCH_SIZE,
                 if u.state.gro_segments() > 1 {
@@ -400,6 +534,8 @@ impl Device {
                 Transport::Socket(_) => Egress::start(),
                 Transport::Detour { .. } => None,
             },
+            #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+            rx_size: sbr_tun::device::BatchSize::new(RX_SLOTS_MIN, RX_SLOTS),
         };
         let keepalive = peers.iter().map(|p| p.keepalive).filter(|k| *k > 0).min();
         let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH);
@@ -651,6 +787,41 @@ impl Io {
         let mut handled = 0;
         let mut metas = [RecvMeta::default(); quinn_udp::BATCH_SIZE];
         while handled < RX_BATCH {
+            #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+            if let Transport::Socket(u) = &*transport
+                && u.batching()
+            {
+                let mut lens = [0usize; RX_SLOTS];
+                let slots = rx_bufs.len().min(self.rx_size.get());
+                let n = match u.recv_batch(&mut rx_bufs[..slots], &mut lens[..slots]) {
+                    Ok(n) => {
+                        self.rx_size.adapt(n);
+                        n
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        trace!(error = %e, "wireguard: recv error");
+                        break;
+                    }
+                };
+                let (from, mut cut) = (u.peer, false);
+                for (buf, &len) in rx_bufs.iter_mut().zip(&lens[..n]) {
+                    if len == 0 {
+                        cut = true;
+                        continue;
+                    }
+                    handled += 1;
+                    self.handle_datagram(transport, peers, private, public, &mut buf[..len], from, None, rx_batch)
+                        .await;
+                }
+                if cut && let Transport::Socket(u) = &*transport {
+                    debug!("wireguard: a datagram outgrew its slot, reading one at a time");
+                    u.batch_recv.store(false, Ordering::Relaxed);
+                    // The one-at-a-time read uses the first buffer.
+                    rx_bufs[0].resize(MAX_DATAGRAM, 0);
+                }
+                continue;
+            }
             match transport {
                 Transport::Socket(u) => {
                     let n = {
@@ -861,11 +1032,7 @@ impl Io {
         {
             return;
         }
-        for (dest, data, seg) in self.out.sends() {
-            if let Err(e) = u.send(dest, data, seg).await {
-                debug!(error = %e, %dest, "wireguard: send failed");
-            }
-        }
+        u.send_round(&self.out).await;
         self.out.clear();
     }
 
@@ -884,6 +1051,84 @@ impl Io {
                 let n = out.len();
                 send_wire(transport, peer, idx, &mut self.scratch[..n]).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two runs as `send_ip` builds them: three datagrams of one size, the
+    /// last shorter, then one alone.
+    fn outbox() -> Outbox {
+        let dest: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        Outbox {
+            buf: (0..13u8).collect(),
+            runs: vec![
+                (
+                    Run {
+                        start: 0,
+                        dest,
+                        seg: 3,
+                        count: 3,
+                    },
+                    8,
+                ),
+                (
+                    Run {
+                        start: 8,
+                        dest,
+                        seg: 5,
+                        count: 1,
+                    },
+                    13,
+                ),
+            ],
+            datagrams: 4,
+            io: None,
+        }
+    }
+
+    #[test]
+    fn an_outbox_yields_each_datagram_in_order() {
+        let out = outbox();
+        let each: Vec<&[u8]> = out.each().collect();
+        assert_eq!(each, [&[0, 1, 2][..], &[3, 4, 5], &[6, 7], &[8, 9, 10, 11, 12]]);
+        assert_eq!(each.len(), out.datagrams);
+    }
+
+    /// Both ways of sending a round reach the peer whole and in order, and
+    /// one `recvmsg_x` reads several datagrams.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_connected_socket_sends_and_reads_rounds_in_batches() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let near = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        far.connect(near.local_addr().unwrap()).unwrap();
+        let io = UdpIo::new(near, false, Some(far.local_addr().unwrap())).unwrap();
+        assert!(io.batching());
+
+        let out = outbox();
+        io.send_round(&out).await;
+        io.send_round_blocking(&out);
+        let mut buf = [0u8; 64];
+        for want in out.each().chain(out.each()) {
+            let n = far.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], want);
+        }
+
+        for d in out.each() {
+            far.send(d).unwrap();
+        }
+        let mut bufs = vec![vec![0u8; RX_SLOT]; RX_SLOTS];
+        let mut lens = [0usize; RX_SLOTS];
+        io.sock.readable().await.unwrap();
+        let n = io.recv_batch(&mut bufs, &mut lens).unwrap();
+        assert_eq!(n, out.datagrams);
+        for (i, want) in out.each().enumerate() {
+            assert_eq!(&bufs[i][..lens[i]], want);
         }
     }
 }

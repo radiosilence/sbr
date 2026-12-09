@@ -86,7 +86,7 @@ impl Device {
                         }
                     }
                     let _ = off;
-                    batch.adapt(n);
+                    batch.size.adapt(n);
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -124,6 +124,11 @@ impl Device {
     /// Non-blocking send of `buf[HEADROOM..HEADROOM + len]`. `WouldBlock`
     /// means the interface queue is full: the packet is dropped, which TCP
     /// and UDP both tolerate.
+    ///
+    /// One `write` per packet, deliberately: `sendmsg_x` on a Network
+    /// Extension's utun (netif mode) leaks mbufs past 512 queued packets and
+    /// can take down the device's networking (sing-tun's finding). Batched
+    /// reads (`recvmsg_x`) are safe.
     pub fn try_send(&self, buf: &mut [u8], len: usize) -> io::Result<()> {
         let start = self.frame(buf, len);
         let frame = &buf[start..HEADROOM + len];
@@ -145,29 +150,57 @@ impl Device {
     }
 }
 
+/// How many packets or datagrams the next batched read asks for. Darwin's
+/// `recvmsg_x` sets up every slot it is given before it reads, so asking for
+/// many when few have arrived costs more than reading them one at a time:
+/// the size doubles while reads fill it and halves while they fill less
+/// than half of it, between `min` and `max`.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchSize {
+    now: usize,
+    min: usize,
+    max: usize,
+}
+
+impl BatchSize {
+    pub const fn new(min: usize, max: usize) -> Self {
+        Self { now: min, min, max }
+    }
+
+    pub fn get(&self) -> usize {
+        self.now
+    }
+
+    /// Record that a read asking for [`Self::get`] returned `got`.
+    pub fn adapt(&mut self, got: usize) {
+        if got >= self.now {
+            self.now = (self.now * 2).min(self.max);
+        } else if got * 2 < self.now {
+            self.now = (self.now / 2).max(self.min);
+        }
+    }
+}
+
 /// Reusable receive buffers for `Device::recv_batch`.
 pub struct RecvBatch {
     bufs: Vec<Vec<u8>>,
     lens: Vec<usize>,
-    target: usize,
-    min: usize,
+    size: BatchSize,
 }
 
 impl RecvBatch {
-    /// `max` buffers of `HEADROOM + mtu` bytes; the batch size adapts
-    /// between `min` and `max` with load (recvmsg_x walks every slot it is
-    /// given, so oversizing it costs CPU when idle-ish).
+    /// `max` buffers of `HEADROOM + mtu` bytes, of which each read asks for
+    /// a [`BatchSize`] between `min` and `max`.
     pub fn new(min: usize, max: usize, mtu: usize) -> Self {
         Self {
             bufs: (0..max).map(|_| vec![0u8; HEADROOM + mtu]).collect(),
             lens: vec![0; max],
-            target: min,
-            min,
+            size: BatchSize::new(min, max),
         }
     }
 
     pub fn target(&self) -> usize {
-        self.target
+        self.size.get()
     }
 
     /// The i-th received packet's buffer (packet at `[HEADROOM..HEADROOM + len(i)]`).
@@ -178,20 +211,12 @@ impl RecvBatch {
     pub fn len(&self, i: usize) -> usize {
         self.lens[i]
     }
-
-    fn adapt(&mut self, got: usize) {
-        if got >= self.target {
-            self.target = (self.target * 2).min(self.bufs.len());
-        } else if got * 2 < self.target {
-            self.target = (self.target / 2).max(self.min);
-        }
-    }
 }
 
 #[cfg(any(not(target_vendor = "apple"), target_os = "tvos"))]
 fn recv_batch_read(fd: RawFd, batch: &mut RecvBatch, off: usize) -> io::Result<usize> {
     let mut n = 0;
-    while n < batch.target {
+    while n < batch.target() {
         let buf = &mut batch.bufs[n][off..];
         // SAFETY: reading into a valid, sized buffer.
         let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -549,8 +574,6 @@ mod platform {
     }
 
     const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
-    #[cfg(not(target_os = "tvos"))]
-    const SYS_RECVMSG_X: libc::c_int = 480;
 
     /// Raise the control socket's receive buffer, then let utun queue as
     /// many packets as that buffer holds (capped at 64) so bursts don't
@@ -599,53 +622,15 @@ mod platform {
         }
     }
 
-    /// `struct msghdr_x` (<sys/socket.h>, private).
-    #[cfg(not(target_os = "tvos"))]
-    #[repr(C)]
-    struct MsgHdrX {
-        msg: libc::msghdr,
-        datalen: libc::size_t,
-    }
-
-    /// One `recvmsg_x` for up to `batch.target` packets.
+    /// One `recvmsg_x` for up to `batch.target()` packets.
     #[cfg(not(target_os = "tvos"))]
     pub fn recv_batch_x(fd: RawFd, batch: &mut super::RecvBatch) -> io::Result<usize> {
-        // The header arrays below hold 64; never let the kernel write past them.
-        let n = batch.target.min(64);
-        let mut iov: [libc::iovec; 64] = unsafe { std::mem::zeroed() };
-        let mut hdrs: [MsgHdrX; 64] = unsafe { std::mem::zeroed() };
-        for ((iov, hdr), buf) in iov.iter_mut().zip(hdrs.iter_mut()).zip(batch.bufs.iter_mut()).take(n) {
-            *iov = libc::iovec {
-                iov_base: buf.as_mut_ptr().cast(),
-                iov_len: buf.len(),
-            };
-            // Older kernels validate the whole header, so it must be zeroed (it is).
-            hdr.msg.msg_iov = iov;
-            hdr.msg.msg_iovlen = 1;
-        }
-        // SAFETY: recvmsg_x(fd, msghdr_x *, count, flags); arrays outlive the call.
-        #[allow(deprecated)]
-        let r = unsafe {
-            libc::syscall(
-                SYS_RECVMSG_X,
-                fd,
-                hdrs.as_mut_ptr(),
-                n as libc::c_uint,
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let got = r as usize;
-        for (len, hdr) in batch.lens.iter_mut().zip(&hdrs[..got]) {
-            *len = if hdr.msg.msg_flags & libc::MSG_TRUNC != 0 {
-                0
-            } else {
-                hdr.datalen
-            };
-        }
-        Ok(got)
+        let n = batch.target();
+        crate::mmsg::recv(
+            fd,
+            batch.bufs.iter_mut().take(n).map(Vec::as_mut_slice),
+            &mut batch.lens,
+        )
     }
 
     pub fn fd_name(fd: RawFd) -> Option<String> {
@@ -821,5 +806,29 @@ mod platform {
     }
     pub fn default_route() -> Option<DefaultRoute> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BatchSize;
+
+    /// Reads that fill the request double it, up to the most; reads that
+    /// fill less than half of it halve it, down to the least.
+    #[test]
+    fn a_batch_size_follows_the_load() {
+        let mut size = BatchSize::new(4, 32);
+        for want in [8, 16, 32, 32] {
+            size.adapt(size.get());
+            assert_eq!(size.get(), want);
+        }
+        size.adapt(16);
+        assert_eq!(size.get(), 32, "half full holds");
+        size.adapt(15);
+        assert_eq!(size.get(), 16);
+        for _ in 0..4 {
+            size.adapt(1);
+        }
+        assert_eq!(size.get(), 4);
     }
 }

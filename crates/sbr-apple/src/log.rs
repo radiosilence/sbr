@@ -149,6 +149,7 @@ const PUBLIC_FIELDS: &[&str] = &[
     "tcp",
     "tun_packets_in",
     "tun_read_errors",
+    "tun_udp_too_big",
     "udp",
     "udp_sessions",
     "udp_sessions_dropped",

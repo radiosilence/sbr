@@ -172,7 +172,10 @@ provider therefore calls `sbr_set_default_interface` with the first physical int
 `NWPathMonitor` reports, and every outbound socket sbr opens (TCP dials, direct UDP, the
 QUIC socket, WireGuard's socket, DNS transports) is bound to it with `IP_BOUND_IF` /
 `IPV6_BOUND_IF`. These are BSD sockets; `NWConnection` with `requiredInterface` is not
-used. `sendmsg_x` is never used on the utun (see HANDOVER.md).
+used. The QUIC socket and a WireGuard client's connected socket send and receive in
+batches with the private `sendmsg_x` and `recvmsg_x` (through `syscall(2)`, so no
+private symbol is linked; tvOS has no `syscall(2)` and sends one at a time), and the
+TUN is read with `recvmsg_x`. `sendmsg_x` is never used on the utun (see HANDOVER.md).
 
 **Server names.** An outbound's server name is resolved by its `domain_resolver`, else
 `route.default_domain_resolver`, else the DNS rules and `dns.final`. A config with no
