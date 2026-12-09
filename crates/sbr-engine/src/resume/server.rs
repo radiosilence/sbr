@@ -47,7 +47,7 @@ struct Owner {
 }
 
 enum Attach {
-    Created(Core, Link, super::session::Handle),
+    Created(Box<(Core, Link, super::session::Handle)>),
     Handed,
     /// Older than the connection the session has: closed unanswered.
     Stale,
@@ -119,7 +119,7 @@ impl Server {
                 owner,
             },
         );
-        Attach::Created(core, link, handle)
+        Attach::Created(Box::new((core, link, handle)))
     }
 }
 
@@ -136,7 +136,8 @@ impl Engine {
             user: meta.user.clone(),
         };
         match self.resume.attach(owner, hello, io) {
-            Attach::Created(core, link, handle) => {
+            Attach::Created(created) => {
+                let (core, link, handle) = *created;
                 debug!(inbound = %meta.inbound, dest = %core.dest, "resume: session created");
                 let mut m = Metadata::new(
                     meta.inbound.clone(),

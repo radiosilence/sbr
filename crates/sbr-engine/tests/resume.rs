@@ -202,6 +202,34 @@ async fn network_change_moves_streams_to_a_new_connection() {
     assert!(path.accepted() > before, "a network change opens a new connection");
 }
 
+/// A path that takes connections and drops them before the server can
+/// answer gets a few attempts spaced out, not a storm of handshakes, and
+/// the stream continues once the path works again.
+#[tokio::test]
+async fn a_path_dropping_connections_is_retried_with_backoff() {
+    let target = echo().await;
+    let srv = server().await;
+    let path = Path::new(port(&srv, "ss")).await;
+    let cli = client(path.port, true).await;
+    let s = socks_connect(port(&cli, "in"), target).await;
+    let nowhere = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    echo_through(s, 1_000_000, async || {
+        path.to.store(nowhere, Ordering::Relaxed);
+        let before = path.accepted();
+        path.set(Mode::Cut);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let attempts = path.accepted() - before;
+        assert!((2..=8).contains(&attempts), "{attempts} attempts in 3 s");
+        path.to.store(port(&srv, "ss"), Ordering::Relaxed);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_session_the_server_lost_fails_the_stream() {
     let target = echo().await;

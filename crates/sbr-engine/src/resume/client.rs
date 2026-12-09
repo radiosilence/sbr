@@ -100,6 +100,10 @@ impl Outbound for Resume {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, Arc::downgrade(&core.shared));
+            // A switch while connecting found no session to tell.
+            if self.ctx.leaf() != link.leaf {
+                core.shared.lock().recheck = true;
+            }
             tokio::spawn(run(self.ctx.clone(), core, link, key));
             Ok(Box::new(handle) as Stream)
         })
@@ -123,6 +127,10 @@ impl Outbound for Resume {
 
 async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
     let mut seq = 0u32;
+    // Since when the session has had no connection the server answered,
+    // and the wait before the next attempt.
+    let mut since = Instant::now();
+    let mut backoff = Duration::ZERO;
     loop {
         let end = std::future::poll_fn(|cx| core.poll_link(&mut link, cx)).await;
         let why = match end {
@@ -152,12 +160,27 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
             break;
         }
         debug!(outbound = ctx.inner.tag(), dest = %core.dest, reason = ?why, "resume: reconnecting");
-        if matches!(why, Lost::Stalled) {
-            ctx.groups
-                .report(&ctx.blame(link.leaf.as_ref()), Signal::NoResponse, &core.dest, None);
+        let answered = link.answered();
+        // A connection that died before the server answered says as much
+        // about the path as a failed connect.
+        let signal = match &why {
+            Lost::Stalled => Some(Signal::NoResponse),
+            Lost::Io(_) if !answered => Some(Signal::Reset),
+            Lost::Eof if !answered => Some(Signal::Closed),
+            _ => None,
+        };
+        if let Some(s) = signal {
+            ctx.groups.report(&ctx.blame(link.leaf.as_ref()), s, &core.dest, None);
+        }
+        if answered {
+            since = Instant::now();
+        }
+        // A new network or selection is worth trying at once.
+        if answered || matches!(why, Lost::Kicked | Lost::Moved) {
+            backoff = Duration::ZERO;
         }
         drop(link);
-        match reconnect(&ctx, &mut core, &mut seq).await {
+        match reconnect(&ctx, &mut core, &mut seq, since, &mut backoff).await {
             Some(l) => link = l,
             None => break,
         }
@@ -166,15 +189,31 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
     ctx.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
 }
 
-/// A new connection for the session, until it ends or [`super::GIVE_UP`].
-/// A kick or a new selection while waiting retries at once.
-async fn reconnect(ctx: &Ctx, core: &mut Core, seq: &mut u32) -> Option<Link> {
-    let deadline = Instant::now() + super::GIVE_UP;
-    let mut backoff = BACKOFF_MIN;
+/// A new connection for the session, until it ends or [`super::GIVE_UP`]
+/// after `since`. Attempts back off, also across connections that die
+/// before the server answers; a kick or a new selection retries at once.
+async fn reconnect(ctx: &Ctx, core: &mut Core, seq: &mut u32, since: Instant, backoff: &mut Duration) -> Option<Link> {
+    let deadline = since + super::GIVE_UP;
     loop {
         if core.finished() {
             return None;
         }
+        if Instant::now() + *backoff >= deadline {
+            info!(outbound = ctx.inner.tag(), dest = %core.dest, "resume: gave up reconnecting");
+            core.fail(io::ErrorKind::TimedOut);
+            return None;
+        }
+        if !backoff.is_zero() {
+            let kicked = tokio::select! {
+                () = tokio::time::sleep(*backoff) => false,
+                () = std::future::poll_fn(|cx| core.poll_event(cx)) => true,
+            };
+            if kicked {
+                *backoff = Duration::ZERO;
+                continue;
+            }
+        }
+        *backoff = (*backoff * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
         *seq += 1;
         let leaf = ctx.leaf();
         let dest = super::dest();
@@ -191,17 +230,7 @@ async fn reconnect(ctx: &Ctx, core: &mut Core, seq: &mut u32) -> Option<Link> {
                     ctx.groups.report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
                 }
             },
-            () = std::future::poll_fn(|cx| core.poll_event(cx)) => continue,
+            () = std::future::poll_fn(|cx| core.poll_event(cx)) => *backoff = Duration::ZERO,
         }
-        if Instant::now() + backoff >= deadline {
-            info!(outbound = ctx.inner.tag(), dest = %core.dest, "resume: gave up reconnecting");
-            core.fail(io::ErrorKind::TimedOut);
-            return None;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(backoff) => {}
-            () = std::future::poll_fn(|cx| core.poll_event(cx)) => {}
-        }
-        backoff = (backoff * 2).min(BACKOFF_MAX);
     }
 }

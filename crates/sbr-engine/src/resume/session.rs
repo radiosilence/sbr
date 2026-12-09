@@ -35,8 +35,10 @@ use crate::health::Framing;
 /// control frames ahead of it.
 const OUT_MAX: usize = frame::MAX_DATA + 64;
 /// Smallest window update worth a frame of its own, and the credit a
-/// session holding nothing unread is granted whatever the memory cap.
-const MIN_UPDATE: u64 = frame::MAX_DATA as u64;
+/// session holding nothing unread is granted whatever the memory cap: one
+/// chunk, as the TUN stack allows each connection, so a session at the cap
+/// still moves a chunk per round trip.
+const MIN_UPDATE: u64 = CHUNK as u64;
 /// How long a receiver holds an acknowledgement for less than a quarter of
 /// the sender's buffer, so a burst costs one ACK rather than one per read.
 pub(crate) const ACK_DELAY: Duration = Duration::from_millis(100);
@@ -312,6 +314,13 @@ pub(crate) struct Link {
     pub(crate) leaf: Option<Arc<str>>,
     opened: Instant,
     last_in: Instant,
+}
+
+impl Link {
+    /// Client: the server has answered on this connection.
+    pub(crate) fn answered(&self) -> bool {
+        !self.want_accept
+    }
 }
 
 /// The task's side of a session: sequence numbers and timers, which the
