@@ -106,7 +106,7 @@ impl Pool {
         }
     }
 
-    #[cfg(test)]
+    /// Spare chunks kept for reuse.
     pub fn spare(&self) -> usize {
         self.free.lock().unwrap().len()
     }

@@ -115,6 +115,14 @@ async fn bulk(s: &mut tokio::net::TcpStream, data: &[u8], got: &mut [u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closed_connections_leave_nothing_and_open_ones_stay_small() {
+    measure(false).await;
+    // The same through resumable sessions, which the server also holds.
+    measure(true).await;
+    assert_eq!(sbr_engine::resume::memory_in_use(), 0, "session buffers returned");
+}
+
+async fn measure(resume: bool) {
+    eprintln!("resume: {resume}");
     let echo = common::echo().await;
     let server = start(
         r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
@@ -124,11 +132,16 @@ async fn closed_connections_leave_nothing_and_open_ones_stay_small() {
     let server_port = common::port(&server, "in");
     let client = start(&format!(
         r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
-        "outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":{server_port}}}]}}"#
+        "outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":{server_port},
+            "resume":{{"enabled":{resume}}}}}]}}"#
     ))
     .await;
     let proxy = common::port(&client, "in");
-    let idle = || client.engine.active_connections() == 0 && server.engine.active_connections() == 0;
+    let idle = || {
+        client.engine.active_connections() == 0
+            && server.engine.active_connections() == 0
+            && server.engine.resumed_sessions() == 0
+    };
 
     // The bulk pattern and its echo, allocated once so they are not counted.
     let (data, got) = (&vec![0x5au8; 1 << 20], &mut vec![0u8; 1 << 20]);
@@ -145,11 +158,16 @@ async fn closed_connections_leave_nothing_and_open_ones_stay_small() {
         let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before) / CONNECTIONS;
         // Buffers grow under bulk traffic and may stay: what the connections
         // that carried a megabyte hold afterwards, beyond the idle ones.
-        let bulk_before = LIVE.load(Ordering::Relaxed);
+        let (bulk_before, cached_before) = (LIVE.load(Ordering::Relaxed), sbr_engine::resume::memory_cached());
         for s in &mut open[..BULKED] {
             bulk(s, data, got).await;
         }
-        let after_bulk = LIVE.load(Ordering::Relaxed).saturating_sub(bulk_before) / BULKED;
+        // A resumed stream keeps what it sent until the other end's delayed
+        // acknowledgement; the spare chunks the sessions share are not any
+        // one connection's.
+        settles("session buffers", || sbr_engine::resume::memory_in_use() == 0).await;
+        let cached = sbr_engine::resume::memory_cached().saturating_sub(cached_before);
+        let after_bulk = LIVE.load(Ordering::Relaxed).saturating_sub(bulk_before + cached) / BULKED;
         drop(open);
         settles("connections", idle).await;
         (per, peak, after_bulk)

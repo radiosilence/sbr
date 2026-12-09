@@ -590,6 +590,17 @@ impl Core {
 
     /// Run the session over `l` until it ends or the connection is lost.
     pub(crate) fn poll_link(&mut self, l: &mut Link, cx: &mut Context<'_>) -> Poll<End> {
+        match self.drive(l, cx) {
+            // The other end closes the connection once it has the last
+            // acknowledgement, which may arrive in the same read as the EOF.
+            Poll::Ready(End::Lost(_)) if l.out_pos == l.out.len() && self.complete(&self.shared.lock()) => {
+                Poll::Ready(End::Done)
+            }
+            r => r,
+        }
+    }
+
+    fn drive(&mut self, l: &mut Link, cx: &mut Context<'_>) -> Poll<End> {
         for _ in 0..BUDGET {
             {
                 let mut st = self.shared.lock();
@@ -938,8 +949,8 @@ mod tests {
     impl Wire {
         fn connect(&self) {
             let (a, b) = tokio::io::duplex(32 * 1024);
-            self.client.send(Box::new(a)).unwrap();
-            self.server.send(Box::new(b)).unwrap();
+            let _ = self.client.send(Box::new(a));
+            let _ = self.server.send(Box::new(b));
         }
     }
 
@@ -973,22 +984,36 @@ mod tests {
         loop {
             match std::future::poll_fn(|cx| core.poll_link(&mut link, cx)).await {
                 End::Done => break,
-                End::Lost(_) | End::Replaced | End::Recheck => {
-                    let Some(mut io) = next.recv().await else { break };
-                    let hello = frame::read_hello(&mut io).await.unwrap();
-                    link = core.server_link(io, &hello).ok().unwrap();
-                }
+                End::Lost(_) | End::Replaced | End::Recheck => match next_link(&mut core, &mut next).await {
+                    Some(l) => link = l,
+                    None => break,
+                },
             }
         }
         core.close();
+    }
+
+    /// The next connection that opens with a HELLO: a client kicked again
+    /// before writing one drops the connection unsent.
+    async fn next_link(core: &mut Core, next: &mut mpsc::UnboundedReceiver<Stream>) -> Option<Link> {
+        loop {
+            let mut io = next.recv().await?;
+            let Ok(hello) = frame::read_hello(&mut io).await else {
+                continue;
+            };
+            if let Ok(l) = core.server_link(io, &hello) {
+                return Some(l);
+            }
+        }
     }
 
     fn pattern(len: usize, salt: usize) -> Vec<u8> {
         (0..len).map(|i| ((i * 31 + salt) % 251) as u8).collect()
     }
 
-    /// Write `data`, shut down, and read everything the other end sends.
-    async fn exchange(mut h: Handle, data: Vec<u8>) -> Vec<u8> {
+    /// Write `data`, shut down, and read everything the other end sends,
+    /// reporting the count read so far after each read.
+    async fn exchange(mut h: Handle, data: Vec<u8>, mut progress: impl FnMut(usize)) -> Vec<u8> {
         let (mut r, mut w) = tokio::io::split(&mut h);
         let send = async {
             for c in data.chunks(7000) {
@@ -998,8 +1023,15 @@ mod tests {
         };
         let recv = async {
             let mut got = Vec::new();
-            r.read_to_end(&mut got).await.unwrap();
-            got
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let n = r.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break got;
+                }
+                got.extend_from_slice(&buf[..n]);
+                progress(got.len());
+            }
         };
         tokio::join!(send, recv).1
     }
@@ -1023,16 +1055,22 @@ mod tests {
 
         let up = pattern(1_500_000, 1);
         let down = pattern(1_200_000, 2);
-        let a = tokio::spawn(exchange(ch, up.clone()));
-        let b = tokio::spawn(exchange(sh, down.clone()));
-        for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            wire.connect();
-            let mut st = shared.lock();
-            st.kick = true;
-            st.wake_task();
-        }
-        let (got_down, got_up) = (a.await.unwrap(), b.await.unwrap());
+        let b = tokio::spawn(exchange(sh, down.clone(), |_| {}));
+        // A cut every 200 KB the client reads, so each lands mid-transfer.
+        let (mut next_cut, mut cuts) = (200_000, 0);
+        let got_down = exchange(ch, up.clone(), |n| {
+            if n >= next_cut {
+                next_cut += 200_000;
+                cuts += 1;
+                wire.connect();
+                let mut st = shared.lock();
+                st.kick = true;
+                st.wake_task();
+            }
+        })
+        .await;
+        let got_up = b.await.unwrap();
+        assert_eq!(cuts, 6);
         assert!(got_up == up, "client to server");
         assert!(got_down == down, "server to client");
         drop(wire);

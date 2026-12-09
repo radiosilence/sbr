@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use sbr_core::{Destination, Host};
-use sbr_tun::tcp::buf::Pool;
+use sbr_tun::tcp::buf::{CHUNK, Pool};
 
 pub(crate) use client::Resume;
 pub(crate) use server::Server;
@@ -80,6 +80,11 @@ fn pool() -> Arc<Pool> {
 /// Buffer memory the sessions hold now.
 pub fn memory_in_use() -> usize {
     pool().used()
+}
+
+/// Spare buffer memory kept for reuse, shared by every session.
+pub fn memory_cached() -> usize {
+    pool().spare() * CHUNK
 }
 
 fn session_id() -> [u8; 16] {

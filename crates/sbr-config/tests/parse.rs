@@ -458,7 +458,7 @@ fn resume_and_shadowsocks_inbound() {
             "resume":{"enabled":true},"multiplex":{"enabled":true}}]}"#,
     );
     assert!(e.contains("outbounds[0].resume") && e.contains("multiplex"), "{e}");
-    let e = err(r#"{"outbounds":[{"type":"vless","tag":"v","server":"x","server_port":1,"uuid":"u","resume":{}}]}"#);
+    let e = err(r#"{"outbounds":[{"type":"direct","tag":"d","resume":{}}]}"#);
     assert!(e.contains("outbounds[0].resume"), "{e}");
     let e = err(r#"{"inbounds":[{"type":"shadowsocks","listen_port":1,"method":"none","users":[]}]}"#);
     assert!(e.contains("inbounds[0].users"), "{e}");
