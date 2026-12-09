@@ -114,6 +114,34 @@ depends on what else it spends per byte (below).
 
 Reproduce: `udp_batch 3 3` (macOS); `sudo SBR_BENCH_MTU=1280 tun_bench 4 5`.
 
+### The outbounds, before and after batching
+
+Run 2026-12-09 on the same runner: the commit before batching (ef36659) against
+016a6d5, alternating, three rounds of 4 streams × 5 s, min–max. hysteria2 is
+`SBR_BENCH_ONLY=hysteria2 upstream_bench` against apernet hysteria with
+Salamander; WireGuard is `wg_throughput` against a sing-box peer, on a
+one-thread runtime (`t1`) and a multi-thread one (`t0`). Gbit/s, then the
+client's CPU-seconds per GB.
+
+| path | before | after |
+|---|---|---|
+| hysteria2, up | 0.87–0.90, 7.77–7.93 | **1.20–1.53, 5.04–5.38** |
+| hysteria2, down | 0.71–0.87, 7.29–8.53 | 0.71–0.90, 6.78–8.27 |
+| WireGuard t1, up | 0.83–1.34, 3.94–4.91 | **1.75–2.21, 2.49–2.86** |
+| WireGuard t1, down | 0.74–0.88, 5.14–5.77 | 0.73–0.94, 4.52–5.29 |
+| WireGuard t0, up | 1.44–1.57, 4.15–4.33 | **1.70–2.50, 2.42–3.11** |
+| WireGuard t0, down | 0.50–0.89, 5.62–7.86 | 0.63–0.82, 5.66–6.61 |
+
+- Uploads gain throughput and spend about a third less CPU per GB. Downloads
+  are within the noise: sing-box's own hysteria2 download, unchanged between the
+  two, ranged 0.49–0.69 Gbit/s over the same rounds.
+- A first version read 32 datagrams every time and made WireGuard downloads
+  slower (0.81–0.82 Gbit/s against 0.94–1.11): Darwin sets up every slot it is
+  given, so reads now ask for 4 to 32 by how many the last one found.
+- Profiles of the clients (`sample`) put a `getentropy` per datagram, from
+  Salamander's salt, ahead of AES-GCM on a hysteria2 upload, and ChaCha20-Poly1305
+  on top of WireGuard in both directions.
+
 ## Against the servers jaritanet runs (macOS)
 
 Run 2026-10-26 on an Apple M1 Pro (8 cores, macOS), loopback, against
