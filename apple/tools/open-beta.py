@@ -9,9 +9,10 @@
 Uploading only reaches internal testers. External testers, who join through
 the "open beta" group's public link, get a build only once it is in that group
 and Apple's beta review has passed it, so every upload is handed on here. It
-waits for App Store Connect to finish processing each build with that number
-(iOS and tvOS share one), sets its "What to Test" text (default: the subject
-of the last commit) and adds it to the group. Run again on the same build, it
+waits until App Store Connect has processed each build with that number (iOS
+and tvOS share one) and made it available for external testing, sets its
+"What to Test" text (default: the subject of the last commit) and adds it to
+the group. Run again on the same build, it
 changes nothing. Reads APPLE_API_KEY_PATH, APPLE_API_KEY_ID and
 APPLE_API_ISSUER_ID, as the archive does.
 """
@@ -34,6 +35,17 @@ GROUP = "open beta"
 APPEAR = 15 * 60
 PROCESS = 60 * 60
 POLL = 30
+# External testing states in which a build can join a group. A build's
+# processing is VALID before it has a beta detail in one of these states, and
+# a request to add it to a group in between fails with 404 NOT_FOUND.
+READY = {
+    "READY_FOR_BETA_SUBMISSION",
+    "READY_FOR_BETA_TESTING",
+    "IN_BETA_TESTING",
+    "WAITING_FOR_BETA_REVIEW",
+    "IN_BETA_REVIEW",
+    "BETA_APPROVED",
+}
 
 
 def token() -> str:
@@ -96,16 +108,36 @@ def main() -> None:
 
     start = time.monotonic()
     while True:
-        builds = get("/builds", **{"filter[app]": app, "filter[version]": build})
-        states = {b["id"]: b["attributes"]["processingState"] for b in builds}
-        if any(s in ("FAILED", "INVALID") for s in states.values()):
-            sys.exit(f"build {build} failed processing: {states}")
-        if builds and all(s == "VALID" for s in states.values()):
+        query = {
+            "filter[app]": app,
+            "filter[version]": build,
+            "include": "buildBetaDetail",
+        }
+        found = call("GET", f"/builds?{urllib.parse.urlencode(query)}")
+        builds = found["data"]
+        external = {
+            d["id"]: d["attributes"]["externalBuildState"]
+            for d in found.get("included", [])
+            if d["type"] == "buildBetaDetails"
+        }
+        states = {}
+        for b in builds:
+            detail = b["relationships"].get("buildBetaDetail", {}).get("data")
+            states[b["id"]] = (
+                b["attributes"]["processingState"],
+                external.get(detail["id"]) if detail else None,
+            )
+        if any(
+            p in ("FAILED", "INVALID") or e in ("PROCESSING_EXCEPTION", "EXPIRED")
+            for p, e in states.values()
+        ):
+            sys.exit(f"build {build} cannot be tested: {states}")
+        if builds and all(p == "VALID" and e in READY for p, e in states.values()):
             break
         waited = time.monotonic() - start
         if waited > (PROCESS if builds else APPEAR):
             sys.exit(
-                f"build {build} not processed after {waited / 60:.0f} min: {states or 'not uploaded'}"
+                f"build {build} not ready for external testing after {waited / 60:.0f} min: {states or 'not uploaded'}"
             )
         time.sleep(POLL)
 
