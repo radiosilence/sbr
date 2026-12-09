@@ -250,6 +250,74 @@ async fn tun_userspace_stack_fragments_at_small_mtu() {
     fragments_at_small_mtu(13, "gvisor").await;
 }
 
+/// With `udp_mtu` under a large MTU, a datagram over the cap crosses only
+/// if it may be fragmented: an app's path MTU probe (DF set) is lost, as on
+/// a link of that MTU, while a UDP tunnel nested inside (DF clear) keeps
+/// working.
+#[cfg(target_os = "linux")]
+async fn caps_udp(n: u8, stack: &str) {
+    use std::os::fd::AsRawFd;
+    if !can_tun() {
+        eprintln!("skipping: needs root and /dev/net/tun");
+        return;
+    }
+    let udp_port = udp_echo().await;
+    let cfg = config(n, stack, 9000, "").replace(r#""mtu": 9000"#, r#""mtu": 9000, "udp_mtu": 1280"#);
+    let instance = start(&cfg).await;
+    let u = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    u.connect((format!("198.18.{n}.1").as_str(), udp_port)).await.unwrap();
+    // IPv4 packets: 28 bytes of headers, so 1252 bytes is exactly the cap.
+    for (df, size, crosses) in [
+        (true, 1200, true),
+        (true, 1252, true),
+        (true, 1253, false),
+        (true, 3000, false),
+        (false, 3000, true),
+        (false, 8000, true),
+    ] {
+        // PROBE sets DF without consulting a cached path MTU.
+        let v: libc::c_int = if df {
+            libc::IP_PMTUDISC_PROBE
+        } else {
+            libc::IP_PMTUDISC_DONT
+        };
+        // SAFETY: a valid socket and an int option of the size given.
+        let r = unsafe {
+            libc::setsockopt(
+                u.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                (&raw const v).cast(),
+                std::mem::size_of_val(&v) as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0, "IP_MTU_DISCOVER");
+        let msg: Vec<u8> = (0..size).map(|i| (i % 251) as u8 ^ size as u8).collect();
+        u.send(&msg).await.unwrap();
+        let mut b = vec![0u8; 65535];
+        let wait = Duration::from_millis(if crosses { 3000 } else { 500 });
+        match tokio::time::timeout(wait, u.recv(&mut b)).await {
+            Ok(got) if crosses => assert_eq!(&b[..got.unwrap()], &msg[..], "{size}-byte echo corrupted"),
+            Ok(_) => panic!("{size}-byte datagram with DF crossed udp_mtu 1280"),
+            Err(_) if crosses => panic!("{size}-byte echo (DF {df}) timed out"),
+            Err(_) => {}
+        }
+    }
+    instance.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tun_system_stack_caps_udp() {
+    caps_udp(17, "system").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tun_userspace_stack_caps_udp() {
+    caps_udp(18, "gvisor").await;
+}
+
 /// A connection opened through one instance gets a reset, not silence,
 /// from the next: an app holding a socket across a tunnel restart learns
 /// at once that it is dead instead of waiting out its own timeouts.

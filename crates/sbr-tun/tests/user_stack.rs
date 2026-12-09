@@ -219,6 +219,7 @@ async fn start(tcp: TcpConfig) -> (Arc<Stack>, Apps, Arc<Mutex<Vec<UdpIn>>>) {
         inet4: Some((Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(172, 19, 0, 2))),
         inet6: None,
         mtu: MTU,
+        udp_mtu: None,
         tcp: TcpStack::User(tcp),
     };
     let udp = Arc::new(Mutex::new(Vec::new()));

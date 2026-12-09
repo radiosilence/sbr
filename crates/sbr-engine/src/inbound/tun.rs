@@ -185,6 +185,7 @@ pub async fn start(engine: Arc<Engine>, tag: &str, t: &TunInbound, settings: &Se
         }
     };
     let mut cfg = StackConfig::from_prefixes(&t.address, mtu as usize);
+    cfg.udp_mtu = t.udp_mtu.map(|m| m as usize);
     if tcp {
         cfg.tcp = TcpStack::User(settings.tun_tcp.clone());
     }

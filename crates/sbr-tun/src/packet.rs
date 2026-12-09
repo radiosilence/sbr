@@ -173,6 +173,12 @@ pub fn tcp_flags(p: &[u8], h: &Parsed) -> u8 {
     p[h.l4 + 13]
 }
 
+/// Whether a whole packet may not be fragmented on the way: IPv4 with DF
+/// set, or any IPv6 packet, which routers never fragment.
+pub fn dont_fragment(p: &[u8], h: &Parsed) -> bool {
+    h.v6 || p[6] & 0x40 != 0
+}
+
 // --- checksum arithmetic -------------------------------------------------
 
 #[inline]

@@ -37,6 +37,12 @@ impl InboundKind {
 pub struct TunInbound {
     pub interface_name: Option<String>,
     pub mtu: Option<u32>,
+    /// sbr extension: the largest UDP packet relayed with DF set (any IPv6
+    /// packet counts as DF), as if UDP crossed a link of this MTU. Lets a
+    /// profile take a large `mtu` for TCP, which sbr ends on the device,
+    /// while apps' own QUIC stays small enough to fit one hysteria2
+    /// datagram. Unset means no cap.
+    pub udp_mtu: Option<u32>,
     /// Interface prefixes, e.g. 172.19.0.1/30 and fdfe:dcba:9876::1/126.
     pub address: Vec<ipnet::IpNet>,
     pub auto_route: bool,
@@ -170,6 +176,16 @@ fn parse_tun(o: &mut Obj, diag: &mut Diag) -> Result<TunInbound> {
     let mut t = TunInbound {
         interface_name: o.string("interface_name")?,
         mtu: o.opt::<u32>("mtu")?.filter(|m| *m != 0),
+        udp_mtu: match o.opt::<u32>("udp_mtu")?.filter(|m| *m != 0) {
+            // QUIC's first packets are 1200-byte datagrams: 1248 bytes on IPv6.
+            Some(m) if m < 1280 => {
+                return Err(Error::at(
+                    &o.sub("udp_mtu"),
+                    format!("{m} is under 1280, the IPv6 minimum, and would drop QUIC's first packets"),
+                ));
+            }
+            m => m,
+        },
         address: prefixes(o, "address")?,
         auto_route: o.bool("auto_route")?,
         strict_route: o.bool("strict_route")?,

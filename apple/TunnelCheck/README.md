@@ -42,8 +42,9 @@ Test destinations are addresses in that subnet that route rules rewrite:
 | bulk | 32 MiB, sha256-checked, over `direct` to loopback (the TUN stack alone) and through the socks hop, each at least 20 MB/s |
 
 The local servers (HTTP, UDP echo, `sbr run` with a `mixed` inbound) listen on
-loopback only. The tun matches the user's profile where it matters: MTU 1280,
-`stack: mixed`.
+loopback only. The tun has MTU 1280 and `stack: mixed`, as sing-box profiles
+do, so the UDP check crosses the fragment path. sbr profiles take MTU 9000
+with `udp_mtu` 1280, which `crates/sbr-engine/tests/tun.rs` covers on Linux.
 
 ## Signing and the one-time approval
 

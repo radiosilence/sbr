@@ -27,8 +27,8 @@ is the actual target:
   obfs, self-signed cert pinned in the client, `userpass` auth, so the client
   password is `name:password`). Not sing-box servers.
 - **Client profile generator**: `packages/vpn/src/singbox.ts::buildProfile`.
-  Read its comments: they encode hard-won decisions (MTU 1280, 198.18.0.0/30 tun
-  addresses, urltest 10m interval and 30m idle for radio power, `stack: mixed`).
+  Read its comments: they encode hard-won decisions (MTU 1280 for sing-box and
+  9000 with `udp_mtu` 1280 for sbr, 198.18.0.0/30 tun addresses, urltest 10m interval and 30m idle for radio power, `stack: mixed`).
 - A profile in exactly that shape passes `sbr check` as of commit `50872a0` (the
   day-unit duration fix; `optimistic.timeout: "3d"` used to fail).
 
