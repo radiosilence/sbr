@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::obj::{Diag, Obj};
-use crate::{Error, Result, prefixes, tag_or_index, types};
+use crate::{Error, Network, Result, prefixes, proxies, tag_or_index, types};
 
 #[derive(Debug, Clone)]
 pub struct Inbound {
@@ -19,6 +19,7 @@ pub enum InboundKind {
     Mixed(ProxyInbound),
     Socks(ProxyInbound),
     Http(ProxyInbound),
+    Shadowsocks(ShadowsocksInbound),
     Tun(TunInbound),
 }
 
@@ -28,6 +29,7 @@ impl InboundKind {
             Self::Mixed(_) => "mixed",
             Self::Socks(_) => "socks",
             Self::Http(_) => "http",
+            Self::Shadowsocks(_) => "shadowsocks",
             Self::Tun(_) => "tun",
         }
     }
@@ -88,6 +90,17 @@ pub struct User {
 pub struct ProxyInbound {
     pub listen: Listen,
     pub users: Vec<User>,
+}
+
+/// A Shadowsocks server with one key. sbr's own clients can also resume
+/// streams through it (`resume` on the outbound).
+#[derive(Debug, Clone)]
+pub struct ShadowsocksInbound {
+    pub listen: Listen,
+    /// `None`: TCP and UDP.
+    pub network: Option<Network>,
+    pub method: String,
+    pub password: String,
 }
 
 fn parse_listen(o: &mut Obj, diag: &mut Diag) -> Result<Listen> {
@@ -159,6 +172,23 @@ pub(crate) fn parse_inbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Inb
                 "socks" => InboundKind::Socks(p),
                 _ => InboundKind::Http(p),
             }
+        }
+        "shadowsocks" => {
+            let listen = parse_listen(&mut o, diag)?;
+            let network = proxies::parse_network_list(&mut o, "network")?;
+            let method: String = o.req("method")?;
+            let password = o.string("password")?.unwrap_or_default();
+            for k in ["users", "destinations", "multiplex", "managed"] {
+                if o.has(k) {
+                    return Err(Error::at(&o.sub(k), "not supported by sbr yet"));
+                }
+            }
+            InboundKind::Shadowsocks(ShadowsocksInbound {
+                listen,
+                network,
+                method,
+                password,
+            })
         }
         "tun" => InboundKind::Tun(parse_tun(&mut o, diag)?),
         other => {

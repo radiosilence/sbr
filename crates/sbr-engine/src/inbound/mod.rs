@@ -1,4 +1,5 @@
 pub mod http;
+pub mod shadowsocks;
 pub mod socks;
 pub mod tun;
 
@@ -35,7 +36,7 @@ impl Context {
             InboundKind::Mixed(p) => (Flavor::Mixed, p),
             InboundKind::Socks(p) => (Flavor::Socks, p),
             InboundKind::Http(p) => (Flavor::Http, p),
-            InboundKind::Tun(_) => unreachable!("tun is not a proxy inbound"),
+            InboundKind::Tun(_) | InboundKind::Shadowsocks(_) => unreachable!("not a local proxy inbound"),
         };
         Self {
             engine,

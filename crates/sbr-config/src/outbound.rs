@@ -104,6 +104,8 @@ pub struct SocksOutbound {
     /// `None`: TCP and UDP.
     pub network: Option<Network>,
     pub udp_over_tcp: Option<UdpOverTcp>,
+    /// sbr extension: `resume.enabled`.
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +117,8 @@ pub struct HttpOutbound {
     pub path: Option<String>,
     pub headers: Vec<(String, String)>,
     pub tls: Option<TlsOutbound>,
+    /// sbr extension: `resume.enabled`.
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +132,8 @@ pub struct ShadowsocksOutbound {
     pub udp_over_tcp: Option<UdpOverTcp>,
     /// `multiplex`, when enabled.
     pub multiplex: Option<Multiplex>,
+    /// sbr extension: `resume.enabled`.
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +186,16 @@ pub(crate) fn parse_dial(o: &mut Obj, diag: &mut Diag) -> Result<Dial> {
     Ok(d)
 }
 
+/// sbr extension: `"resume": {"enabled": true}` carries each TCP stream as a
+/// session an sbr server can resume over a new connection.
+pub(crate) fn parse_resume(o: &mut Obj) -> Result<bool> {
+    let Some(v) = o.raw("resume") else { return Ok(false) };
+    let mut r = Obj::new(v, o.sub("resume"))?;
+    let enabled = r.bool("enabled")?;
+    r.finish()?;
+    Ok(enabled)
+}
+
 pub(crate) fn parse_server(o: &mut Obj) -> Result<ServerAddr> {
     let server: String = o.req("server")?;
     if server.is_empty() {
@@ -222,6 +238,7 @@ pub(crate) fn parse_outbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Ou
                 password: o.string("password")?,
                 network,
                 udp_over_tcp,
+                resume: parse_resume(&mut o)?,
             })
         }
         "http" => {
@@ -253,6 +270,7 @@ pub(crate) fn parse_outbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Ou
                 path: o.string("path")?,
                 headers,
                 tls,
+                resume: parse_resume(&mut o)?,
             })
         }
         "shadowsocks" => {
@@ -268,6 +286,10 @@ pub(crate) fn parse_outbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Ou
                 }
             }
             let multiplex = tls::parse_multiplex(&mut o, "multiplex")?.filter(|m| m.enabled);
+            let resume = parse_resume(&mut o)?;
+            if resume && multiplex.is_some() {
+                return Err(Error::at(&o.sub("resume"), "cannot be combined with multiplex"));
+            }
             OutboundKind::Shadowsocks(ShadowsocksOutbound {
                 server,
                 dial,
@@ -276,6 +298,7 @@ pub(crate) fn parse_outbound(mut o: Obj, i: usize, diag: &mut Diag) -> Result<Ou
                 network,
                 udp_over_tcp,
                 multiplex,
+                resume,
             })
         }
         "trojan" => OutboundKind::Trojan(proxy::parse_trojan(&mut o, diag)?),

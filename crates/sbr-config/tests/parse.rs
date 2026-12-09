@@ -429,3 +429,37 @@ fn quic_outbounds() {
     let e = tuic(&format!(r#"{uuid},"congestion_control":"vegas""#));
     assert!(e.starts_with("outbounds[0].congestion_control"), "{e}");
 }
+
+#[test]
+fn resume_and_shadowsocks_inbound() {
+    let o = Options::parse(
+        r#"{
+        "inbounds":[{"type":"shadowsocks","tag":"ss","listen":"::","listen_port":8388,
+            "network":"tcp","method":"2022-blake3-aes-128-gcm","password":"Ixi/xBrzF3Nnrel2vh8Dsg=="}],
+        "outbounds":[
+            {"type":"shadowsocks","tag":"a","server":"x","server_port":1,"method":"2022-blake3-aes-128-gcm",
+                "password":"k","resume":{"enabled":true}},
+            {"type":"socks","tag":"b","server":"x","server_port":1,"resume":{"enabled":true}},
+            {"type":"http","tag":"c","server":"x","server_port":1,"resume":{}}
+        ]}"#,
+    )
+    .unwrap();
+    let InboundKind::Shadowsocks(s) = &o.inbounds[0].kind else {
+        panic!()
+    };
+    assert_eq!(s.network, Some(Network::Tcp));
+    assert_eq!(s.listen.listen_port, 8388);
+    assert!(matches!(&o.outbounds[0].kind, OutboundKind::Shadowsocks(s) if s.resume));
+    assert!(matches!(&o.outbounds[1].kind, OutboundKind::Socks(s) if s.resume));
+    assert!(matches!(&o.outbounds[2].kind, OutboundKind::Http(h) if !h.resume));
+
+    let e = err(
+        r#"{"outbounds":[{"type":"shadowsocks","tag":"a","server":"x","server_port":1,"method":"none",
+            "resume":{"enabled":true},"multiplex":{"enabled":true}}]}"#,
+    );
+    assert!(e.contains("outbounds[0].resume") && e.contains("multiplex"), "{e}");
+    let e = err(r#"{"outbounds":[{"type":"vless","tag":"v","server":"x","server_port":1,"uuid":"u","resume":{}}]}"#);
+    assert!(e.contains("outbounds[0].resume"), "{e}");
+    let e = err(r#"{"inbounds":[{"type":"shadowsocks","listen_port":1,"method":"none","users":[]}]}"#);
+    assert!(e.contains("inbounds[0].users"), "{e}");
+}

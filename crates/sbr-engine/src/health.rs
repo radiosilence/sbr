@@ -650,7 +650,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Observed<'_, S> {
 /// Tracks TLS record boundaries in the downstream. A server writes whole
 /// records, so a stream that goes quiet inside one was cut off in transit.
 #[derive(Debug, Default)]
-enum Framing {
+pub(crate) enum Framing {
     #[default]
     Unknown,
     NotTls,
@@ -663,7 +663,7 @@ enum Framing {
 
 impl Framing {
     /// Returns whether the stream is (still) TLS.
-    fn feed(&mut self, mut b: &[u8]) -> bool {
+    pub(crate) fn feed(&mut self, mut b: &[u8]) -> bool {
         if let Self::Unknown = self {
             *self = match b.first() {
                 Some(0x14..=0x17) => Self::Tls {
@@ -700,7 +700,7 @@ impl Framing {
         true
     }
 
-    fn partial(&self) -> bool {
+    pub(crate) fn partial(&self) -> bool {
         matches!(self, Self::Tls { have, body, .. } if *have > 0 || *body > 0)
     }
 }

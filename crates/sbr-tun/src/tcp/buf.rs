@@ -111,7 +111,7 @@ impl Pool {
         self.free.lock().unwrap().len()
     }
 
-    #[cfg(test)]
+    /// Bytes of chunks held by buffers.
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
     }
@@ -167,6 +167,25 @@ impl ChunkBuf {
             self.len += n;
             data = &data[n..];
         }
+    }
+
+    /// Writable space after the last byte, for a read straight into the
+    /// buffer; a chunk is taken from the pool when the last one is full.
+    /// Whatever is not then [`Self::commit`]ted stays spare.
+    pub fn spare(&mut self) -> &mut [u8] {
+        let end = self.head + self.len;
+        let used = end - self.chunks.len().saturating_sub(1) * CHUNK;
+        if self.chunks.is_empty() || used == CHUNK {
+            self.chunks.push_back(self.pool.get());
+            return &mut self.chunks.back_mut().unwrap()[..];
+        }
+        &mut self.chunks.back_mut().unwrap()[used..]
+    }
+
+    /// `n` bytes were written into [`Self::spare`].
+    pub fn commit(&mut self, n: usize) {
+        assert!(n <= self.slack(), "commit past the spare space");
+        self.len += n;
     }
 
     /// Copy `dst.len()` bytes starting `off` bytes from the front.
@@ -230,6 +249,29 @@ impl Drop for ChunkBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spare_and_commit_append_in_place() {
+        let pool = Pool::new(4 * CHUNK, 0);
+        let mut b = ChunkBuf::new(pool.clone());
+        let data: Vec<u8> = (0..2 * CHUNK + 77).map(|i| (i % 253) as u8).collect();
+        let mut fed = 0;
+        while fed < data.len() {
+            let room = b.spare();
+            let n = room.len().min(data.len() - fed).min(1000);
+            room[..n].copy_from_slice(&data[fed..fed + n]);
+            b.commit(n);
+            fed += n;
+        }
+        assert_eq!(b.len(), data.len());
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(b.read(&mut out), data.len());
+        assert_eq!(out, data);
+        // A spare chunk taken and never filled goes back with the buffer.
+        let _ = b.spare();
+        drop(b);
+        assert_eq!(pool.used(), 0);
+    }
 
     #[test]
     fn fifo_across_chunks() {

@@ -14,7 +14,7 @@
 //! flight or unread, up to the configured caps. Timers are deadlines in one
 //! heap, so idle connections cost no wakeups.
 
-pub(crate) mod buf;
+pub mod buf;
 pub(crate) mod tcb;
 #[cfg(test)]
 mod tests;

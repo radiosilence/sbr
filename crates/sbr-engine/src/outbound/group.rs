@@ -86,7 +86,11 @@ pub struct GroupEnv {
     /// The device sleeps (`Engine::sleep`): scheduled probing waits for it
     /// to wake. Probes that failing traffic asks for still run.
     asleep: AtomicBool,
+    /// Called whenever a group's selection changes.
+    on_switch: Mutex<Vec<Switched>>,
 }
+
+type Switched = Box<dyn Fn() + Send + Sync>;
 
 /// A standalone environment (own registry, no cache file), for outbounds
 /// built outside the engine (e.g. DNS server dialers).
@@ -111,6 +115,19 @@ impl GroupEnv {
             handle: OnceLock::new(),
             shutdown: watch::channel(false).0,
             asleep: AtomicBool::new(false),
+            on_switch: Mutex::default(),
+        }
+    }
+
+    /// Call `f` whenever a group's selection changes (resumed sessions
+    /// move to the new path). `f` must not call back into groups.
+    pub(crate) fn on_switch(&self, f: Switched) {
+        self.on_switch.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+    }
+
+    fn switched(&self) {
+        for f in self.on_switch.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            f();
         }
     }
 
@@ -573,6 +590,7 @@ impl Group for Selector {
         if self.selected.swap(i, Ordering::Relaxed) == i {
             return true;
         }
+        self.env.switched();
         if let Some(c) = &self.env.cache {
             c.store_selected(&self.tag, tag);
         }
@@ -830,6 +848,7 @@ impl UrlTest {
             return;
         }
         info!(group = %self.tag, outbound = self.members[i].tag(), "urltest switched");
+        self.env.switched();
         if self.interrupt {
             self.env.tracker.close_through(&self.tag);
         }

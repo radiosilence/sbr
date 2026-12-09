@@ -10,6 +10,7 @@ pub mod health;
 mod httpx;
 pub mod inbound;
 pub mod outbound;
+pub mod resume;
 mod ruleset;
 #[cfg(unix)]
 pub mod signal_stack;
@@ -141,6 +142,8 @@ pub struct Engine {
     /// periodic status line.
     pub(crate) connects_ok: AtomicU64,
     pub(crate) connects_failed: AtomicU64,
+    /// Resumable sessions this engine serves (`resume`).
+    pub(crate) resume: resume::Server,
 }
 
 impl Engine {
@@ -211,6 +214,7 @@ impl Engine {
             max_connections: settings.max_connections,
             connects_ok: AtomicU64::new(0),
             connects_failed: AtomicU64::new(0),
+            resume: resume::Server::default(),
             tracker,
             cache,
             groups,
@@ -278,6 +282,11 @@ impl Engine {
     /// Open UDP NAT sessions.
     pub fn udp_sessions(&self) -> usize {
         self.nat.len()
+    }
+
+    /// Resumable sessions this engine serves.
+    pub fn resumed_sessions(&self) -> usize {
+        self.resume.len()
     }
 
     /// The route rule a tracked connection matched, as dashboards show it:
@@ -478,6 +487,40 @@ impl Instance {
         for (i, ib) in options.inbounds.iter().enumerate() {
             let p = match &ib.kind {
                 InboundKind::Mixed(p) | InboundKind::Socks(p) | InboundKind::Http(p) => p,
+                InboundKind::Shadowsocks(s) => {
+                    let fail = |e: String| Error::Inbound(i, ib.tag.clone(), e);
+                    let server = Arc::new(inbound::shadowsocks::Server::new(engine.clone(), &ib.tag, s).map_err(fail)?);
+                    let addr = SocketAddr::new(s.listen.listen, s.listen.listen_port);
+                    let mut local = addr;
+                    if s.network != Some(sbr_config::Network::Udp) {
+                        let listener = TcpListener::bind(addr)
+                            .await
+                            .map_err(|e| Error::Listen(i, ib.tag.clone(), addr, e))?;
+                        local = listener
+                            .local_addr()
+                            .map_err(|e| Error::Listen(i, ib.tag.clone(), addr, e))?;
+                        tasks.spawn(server.clone().accept_loop(listener));
+                    }
+                    if s.network != Some(sbr_config::Network::Tcp) {
+                        // The same port as TCP, so a client needs one address.
+                        let sock = tokio::net::UdpSocket::bind(local)
+                            .await
+                            .map_err(|e| Error::Listen(i, ib.tag.clone(), local, e))?;
+                        local = sock
+                            .local_addr()
+                            .map_err(|e| Error::Listen(i, ib.tag.clone(), local, e))?;
+                        let server = server.clone();
+                        let tag = ib.tag.clone();
+                        tasks.spawn(async move {
+                            if let Err(e) = server.serve_udp(sock).await {
+                                warn!(inbound = %tag, error = %e, "UDP socket failed");
+                            }
+                        });
+                    }
+                    info!(inbound = %ib.tag, %local, "listening");
+                    listening.push((ib.tag.clone(), local));
+                    continue;
+                }
                 InboundKind::Tun(t) => {
                     if settings.tun_fd.is_some() && tun_fd.is_none() {
                         return Err(Error::Inbound(
