@@ -997,7 +997,9 @@ mod tests {
         // As quinn does: `try_send` reports WouldBlock until Tokio has seen
         // the socket writable.
         let mut poller = sock.clone().create_io_poller();
-        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await.unwrap();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
         sock.try_send(&Transmit {
             destination: far.local_addr().unwrap(),
             ecn: None,
