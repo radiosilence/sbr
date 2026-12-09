@@ -274,6 +274,7 @@ async fn a_stream_abandoned_while_away_is_reset_on_the_server() {
     path.to.store(nowhere, Ordering::Relaxed);
     path.set(Mode::Cut);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    #[allow(deprecated)] // Linger 0 is the point: drop sends RST.
     s.set_linger(Some(Duration::ZERO)).unwrap();
     drop(s);
     tokio::time::sleep(Duration::from_millis(500)).await;

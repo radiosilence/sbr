@@ -744,7 +744,9 @@ impl Core {
             }
             let mut progress = false;
             for _ in 0..BUDGET {
-                if self.shared.lock().abort.is_some() {
+                // An aborted session reads only the ACCEPT that shows the
+                // server has its reset.
+                if self.shared.lock().abort.is_some() && !l.want_accept {
                     break;
                 }
                 match self.read_one(l, cx) {
@@ -761,7 +763,8 @@ impl Core {
                 Ok(wrote) => progress |= wrote,
                 Err(end) => return Poll::Ready(end),
             }
-            if l.out.is_empty() && !l.unflushed && (l.rst_sent || self.complete(&self.shared.lock())) {
+            let reset = l.rst_sent && !l.want_accept;
+            if l.out.is_empty() && !l.unflushed && (reset || self.complete(&self.shared.lock())) {
                 return Poll::Ready(End::Done);
             }
             if !progress {
