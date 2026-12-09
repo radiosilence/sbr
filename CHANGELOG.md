@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0
+
+### Added
+
+- **Resumable streams.** `resume` (sbr extension) on shadowsocks, socks and http outbounds carries each TCP stream as a session with an sbr exit, which keeps the destination connection while the client reconnects over whatever path and entry work now; both ends resend what the other missed, so a network change, an entry server lost or switched, or a frozen flow no longer resets the stream. A `shadowsocks` inbound (one key, TCP and UDP) lets sbr serve as that exit. Profiles that use `resume` work only with sbr servers.
+
 ## 0.10.1
 
 ### Added
