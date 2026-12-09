@@ -40,7 +40,8 @@ jobs:
           cargo build --release --locked --target aarch64-apple-darwin -p sbr-tun --example udp_batch
           cargo build --release --locked --target aarch64-apple-darwin -p sbr-engine --example tun_bench
       - name: UDP, one call per datagram against sendmsg_x and recvmsg_x
-        run: "$OUT/udp_batch" 3 3
+        run: |
+          "$OUT/udp_batch" 3 3
       - name: TUN, MTU 1280 against 9000
         run: |
           for round in 1 2; do
