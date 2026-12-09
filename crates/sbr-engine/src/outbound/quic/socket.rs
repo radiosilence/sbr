@@ -501,7 +501,44 @@ const SALT: usize = 8;
 pub(crate) struct Salamander {
     inner: Socket,
     password: Box<[u8]>,
-    scratch: Mutex<Vec<u8>>,
+    scratch: Mutex<Scratch>,
+}
+
+/// What sending reuses: the obfuscated batch, and salts drawn ahead.
+struct Scratch {
+    out: Vec<u8>,
+    salts: Salts,
+}
+
+/// Bytes of salt drawn from the system's RNG at once: 512 salts.
+const SALT_POOL: usize = 4096;
+
+/// Salts drawn from the system's RNG a pool at a time. aws-lc asks the
+/// kernel for entropy on every call (`getentropy` on Darwin), and one call
+/// per datagram took more of a hysteria2 upload's CPU than its encryption.
+/// A salt travels in the clear, so drawing it early reveals nothing more.
+struct Salts {
+    pool: Box<[u8; SALT_POOL]>,
+    at: usize,
+}
+
+impl Salts {
+    fn new() -> Self {
+        Self {
+            pool: Box::new([0; SALT_POOL]),
+            at: SALT_POOL,
+        }
+    }
+
+    fn next(&mut self) -> [u8; SALT] {
+        if self.at + SALT > SALT_POOL {
+            aws_lc_rs::rand::fill(&mut self.pool[..]).expect("system RNG");
+            self.at = 0;
+        }
+        let salt = self.pool[self.at..self.at + SALT].try_into().expect("SALT bytes");
+        self.at += SALT;
+        salt
+    }
 }
 
 impl Salamander {
@@ -509,7 +546,10 @@ impl Salamander {
         Arc::new(Self {
             inner,
             password: password.as_bytes().into(),
-            scratch: Mutex::new(Vec::new()),
+            scratch: Mutex::new(Scratch {
+                out: Vec::new(),
+                salts: Salts::new(),
+            }),
         })
     }
 
@@ -542,13 +582,13 @@ impl AsyncUdpSocket for Salamander {
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
-        let mut out = self.scratch.lock().unwrap();
+        let mut scratch = self.scratch.lock().unwrap();
+        let Scratch { out, salts } = &mut *scratch;
         out.clear();
         // Each GSO segment gets its own salt; segments stay equal-sized
         // (+8 each), so the batch remains valid for GSO.
         for chunk in t.contents.chunks(seg) {
-            let mut salt = [0u8; SALT];
-            aws_lc_rs::rand::fill(&mut salt).expect("system RNG");
+            let salt = salts.next();
             let key = self.key(&salt);
             out.extend_from_slice(&salt);
             let start = out.len();
@@ -558,7 +598,7 @@ impl AsyncUdpSocket for Salamander {
         self.inner.try_send(&Transmit {
             destination: t.destination,
             ecn: t.ecn,
-            contents: &out,
+            contents: out,
             segment_size: t.segment_size.map(|s| s + SALT),
             src_ip: t.src_ip,
         })
@@ -895,6 +935,14 @@ mod tests {
     /// A hopping socket answers quinn's one question about fragmentation as
     /// its legs do, so hysteria2 with `server_ports` grows its packets past
     /// 1200 bytes as a single port does, instead of staying there.
+    #[test]
+    fn salts_are_drawn_a_pool_at_a_time_and_never_repeat_one() {
+        let mut salts = Salts::new();
+        let drawn: Vec<[u8; SALT]> = (0..3 * SALT_POOL / SALT + 1).map(|_| salts.next()).collect();
+        let distinct: std::collections::HashSet<_> = drawn.iter().collect();
+        assert_eq!(distinct.len(), drawn.len());
+    }
+
     #[tokio::test]
     async fn hopping_keeps_path_mtu_discovery() {
         let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

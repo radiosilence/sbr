@@ -1,0 +1,1 @@
+- **hysteria2 with Salamander draws its salts 512 at a time.** Each datagram's salt was its own call to the system's random number generator, which asks the kernel for entropy every time: on a macOS profile of an upload that took more CPU than encrypting the packets. A salt is sent in the clear, so drawing it early reveals nothing more.
