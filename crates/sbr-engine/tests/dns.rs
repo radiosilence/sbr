@@ -297,7 +297,8 @@ async fn fakeip_mappings_survive_a_restart_with_store_fakeip() {
         assert_eq!(fake(ask(&u, relay, "b.test", 1).await), IpAddr::from([198, 18, 0, 3]));
         i.shutdown();
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The mappings are committed in batches a quarter of a second apart.
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let i = start().await.unwrap();
     let (_ctrl, relay) = associate(port(&i, "in")).await;
     let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();

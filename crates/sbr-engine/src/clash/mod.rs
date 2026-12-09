@@ -863,6 +863,9 @@ async fn dns_query(State(api): State<Api>, Query(q): Query<DnsQuery>) -> Respons
 }
 
 async fn flush_fakeip(State(api): State<Api>) -> Response {
+    for pool in &api.engine.fakeips {
+        pool.reset();
+    }
     if let Some(c) = &api.engine.cache
         && let Err(e) = c.table(crate::cache::FAKEIP).clear()
     {

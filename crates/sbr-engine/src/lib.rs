@@ -121,6 +121,8 @@ pub struct Engine {
     pub(crate) outbounds: Vec<Arc<dyn Outbound>>,
     pub(crate) router: Router,
     pub(crate) dns: Arc<dyn Dns>,
+    /// The DNS router's FakeIP pools, for `/cache/fakeip/flush`.
+    pub(crate) fakeips: Vec<Arc<sbr_dns::FakeIp>>,
     pub(crate) nat: udp::Nat,
     /// Owns the outbounds DNS servers dial through (see `dns::LateOutbounds`).
     _dns_outbounds: dns::LateOutbounds,
@@ -171,6 +173,7 @@ impl Engine {
             rule_sets.clash_mode().set(&mode);
         }
         let late = dns::LateOutbounds::default();
+        let mut fakeips = Vec::new();
         let dns: Arc<dyn Dns> = match (&settings.dns, &options.dns) {
             (Some(d), _) => d.clone(),
             (None, Some(cfg)) => {
@@ -178,6 +181,7 @@ impl Engine {
                 if let Some(c) = cache.as_ref().filter(|c| c.store_fakeip) {
                     c.persist_fakeip(router.fakeips());
                 }
+                fakeips = router.fakeips().to_vec();
                 Arc::new(router)
             }
             (None, None) => Arc::new(SystemDns),
@@ -198,6 +202,7 @@ impl Engine {
             outbounds,
             router,
             dns,
+            fakeips,
             nat: udp::Nat::default(),
             _dns_outbounds: late,
             traffic: Traffic::default(),

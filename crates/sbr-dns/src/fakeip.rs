@@ -1,6 +1,6 @@
 //! FakeIP allocator: hands out addresses from the configured ranges and
 //! remembers which domain each stands for, both ways. In memory; the
-//! engine persists it through [`FakeIp::on_allocate`] and [`FakeIp::restore`]
+//! engine persists it through [`FakeIp::observe`] and [`FakeIp::restore`]
 //! when the cache file's `store_fakeip` is on.
 //!
 //! Allocation follows sing-box: the first address handed out is
@@ -32,14 +32,15 @@ pub struct FakeIp {
     observer: OnceLock<Box<Observer>>,
 }
 
-/// Called after each new allocation, outside the lock.
-type Observer = dyn Fn(Allocation<'_>) + Send + Sync;
+/// Called under the pool's lock, so events arrive in the order they
+/// happened; it must not block.
+type Observer = dyn Fn(Event<'_>) + Send + Sync;
 
-/// A new `addr -> domain` mapping, and the family's offset to resume from.
-pub struct Allocation<'a> {
-    pub addr: IpAddr,
-    pub domain: &'a str,
-    pub next: u128,
+pub enum Event<'a> {
+    /// A new `addr -> domain` mapping, and the family's offset to resume from.
+    Allocated { addr: IpAddr, domain: &'a str, next: u128 },
+    /// Every mapping was dropped and the offsets reset.
+    Reset,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +59,28 @@ struct State {
     /// Last handed out, as an offset from `first`.
     next4: u128,
     next6: u128,
+}
+
+impl State {
+    /// Map `addr` to `domain`, unmapping whatever either held before (a
+    /// wrapped-around address, or a domain restored twice), so the two maps
+    /// stay inverse.
+    fn insert(&mut self, addr: IpAddr, domain: Arc<str>) {
+        if let Some(old) = self.by_addr.insert(addr, domain.clone()) {
+            if addr.is_ipv6() {
+                self.by_domain6.remove(&old);
+            } else {
+                self.by_domain4.remove(&old);
+            }
+        }
+        let prev = match addr {
+            IpAddr::V4(a) => self.by_domain4.insert(domain, a).map(IpAddr::V4),
+            IpAddr::V6(a) => self.by_domain6.insert(domain, a).map(IpAddr::V6),
+        };
+        if let Some(prev) = prev.filter(|p| *p != addr) {
+            self.by_addr.remove(&prev);
+        }
+    }
 }
 
 impl Range {
@@ -99,9 +122,19 @@ impl FakeIp {
         if v6 { self.v6 } else { self.v4 }.map(|r| r.net)
     }
 
-    /// Watch new allocations, to persist them. Set once; later calls are ignored.
-    pub fn on_allocate(&self, f: impl Fn(Allocation<'_>) + Send + Sync + 'static) {
+    /// Watch allocations and resets, to persist them. Set once; later
+    /// calls are ignored.
+    pub fn observe(&self, f: impl Fn(Event<'_>) + Send + Sync + 'static) {
         let _ = self.observer.set(Box::new(f));
+    }
+
+    /// Drop every mapping and start the ranges again (`/cache/fakeip/flush`).
+    pub fn reset(&self) {
+        let mut s = self.state.write().unwrap();
+        *s = State::default();
+        if let Some(f) = self.observer.get() {
+            f(Event::Reset);
+        }
     }
 
     /// Load saved mappings and each family's next offset. Entries outside
@@ -122,15 +155,7 @@ impl FakeIp {
             if !range.is_some_and(|r| n >= r.first && n - r.first < r.size()) {
                 continue;
             }
-            s.by_addr.insert(addr, domain.clone());
-            match addr {
-                IpAddr::V4(a) => {
-                    s.by_domain4.insert(domain, a);
-                }
-                IpAddr::V6(a) => {
-                    s.by_domain6.insert(domain, a);
-                }
-            }
+            s.insert(addr, domain);
         }
         s.next4 = next4;
         s.next6 = next6;
@@ -188,26 +213,10 @@ impl FakeIp {
             IpAddr::V4(Ipv4Addr::from(n as u32))
         };
         let domain: Arc<str> = domain.into();
-        if let Some(old) = s.by_addr.insert(addr, domain.clone()) {
-            // Wrapped around: the old domain loses this address.
-            if v6 {
-                s.by_domain6.remove(&old);
-            } else {
-                s.by_domain4.remove(&old);
-            }
-        }
-        match addr {
-            IpAddr::V4(a) => {
-                s.by_domain4.insert(domain.clone(), a);
-            }
-            IpAddr::V6(a) => {
-                s.by_domain6.insert(domain.clone(), a);
-            }
-        }
-        let next = if v6 { s.next6 } else { s.next4 };
-        drop(s);
+        s.insert(addr, domain.clone());
         if let Some(f) = self.observer.get() {
-            f(Allocation {
+            let next = if v6 { s.next6 } else { s.next4 };
+            f(Event::Allocated {
                 addr,
                 domain: &domain,
                 next,
@@ -267,7 +276,11 @@ mod tests {
             Some("fc00::/120".parse().unwrap()),
         );
         let log = saved.clone();
-        f.on_allocate(move |a| log.write().unwrap().push((a.addr, Arc::<str>::from(a.domain), a.next)));
+        f.observe(move |e| {
+            if let Event::Allocated { addr, domain, next } = e {
+                log.write().unwrap().push((addr, Arc::<str>::from(domain), next));
+            }
+        });
         f.allocate("a", false);
         f.allocate("b", false);
         f.allocate("c", true);
@@ -297,5 +310,32 @@ mod tests {
             "resumes after b"
         );
         assert_eq!(g.lookup("10.9.9.9".parse().unwrap()), None);
+
+        g.reset();
+        assert_eq!(g.lookup("10.0.0.2".parse().unwrap()), None, "reset drops mappings");
+        assert_eq!(
+            g.allocate("e", false),
+            Some("10.0.0.2".parse().unwrap()),
+            "and the offset"
+        );
+    }
+
+    #[test]
+    fn restore_keeps_one_address_per_domain() {
+        let f = FakeIp::new(Some("10.0.0.0/29".parse().unwrap()), None);
+        f.restore(
+            [
+                ("10.0.0.2".parse().unwrap(), "d".into()),
+                ("10.0.0.3".parse().unwrap(), "d".into()),
+            ],
+            2,
+            0,
+        );
+        assert_eq!(f.allocate("d", false), Some("10.0.0.3".parse().unwrap()));
+        assert_eq!(
+            f.lookup("10.0.0.2".parse().unwrap()),
+            None,
+            "the older address is unmapped"
+        );
     }
 }

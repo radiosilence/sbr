@@ -40,7 +40,7 @@ use sbr_core::router::{DnsQuery, Matcher, RuleSets};
 use sbr_core::{BoxFuture, Destination, Host, Metadata, Network, Outbound};
 use tracing::debug;
 
-pub use fakeip::{Allocation, FakeIp};
+pub use fakeip::{Event as FakeIpEvent, FakeIp};
 use transport::{Remote, Transport};
 
 use crate::cache::{Cache, Join, Key};

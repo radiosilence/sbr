@@ -13,8 +13,11 @@
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ipnet::IpNet;
+use sbr_dns::FakeIpEvent;
 
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use tracing::warn;
@@ -111,18 +114,6 @@ impl Table<'_> {
         self.write(Durability::None, |t| t.insert(key, value).map(drop))
     }
 
-    /// Several entries in one transaction, durable only when `durable`.
-    pub fn put_many(&self, entries: &[(&str, &[u8])], durable: bool) -> Result<(), String> {
-        let durability = if durable {
-            Durability::Immediate
-        } else {
-            Durability::None
-        };
-        self.write(durability, |t| {
-            entries.iter().try_for_each(|(k, v)| t.insert(*k, *v).map(drop))
-        })
-    }
-
     pub fn delete(&self, key: &str) -> Result<(), String> {
         self.write(Durability::Immediate, |t| t.remove(key).map(drop))
     }
@@ -173,9 +164,10 @@ const MODE: &str = "clash_mode";
 const RULE_SET: &str = "rule_set";
 /// FakeIP mappings, keyed by address, plus `next/<range>` offsets.
 pub(crate) const FAKEIP: &str = "fakeip";
-/// The longest a new FakeIP mapping waits for a durable commit while
-/// allocations keep coming; a quiet period commits the next one at once.
-const FAKEIP_SYNC: Duration = Duration::from_secs(1);
+/// How long FakeIP changes gather before one durable commit: a page load's
+/// burst of new names costs one fsync, and a mapping is on disk this soon
+/// after it is handed out.
+const FAKEIP_BATCH: Duration = Duration::from_millis(250);
 
 impl CacheFile {
     pub fn open(path: &Path, options: &sbr_config::CacheFileOptions) -> Result<Arc<Self>, String> {
@@ -261,8 +253,10 @@ impl CacheFile {
         self.table(RULE_SET).put(tag, &set.encode())
     }
 
-    /// Load the saved FakeIP mappings into `pools` and save their new ones
-    /// from now on (`store_fakeip`).
+    /// Load the saved FakeIP mappings into `pools` and save their changes
+    /// from now on (`store_fakeip`). Each pool's changes go, in the order
+    /// they happened, to a thread that commits them in batches, so the DNS
+    /// path never waits on the file.
     pub fn persist_fakeip(self: &Arc<Self>, pools: &[Arc<sbr_dns::FakeIp>]) {
         if pools.is_empty() {
             return;
@@ -273,38 +267,86 @@ impl CacheFile {
             .into_iter()
             .filter_map(|(k, v)| Some((k.parse().ok()?, String::from_utf8(v).ok()?.into())))
             .collect();
-        let last_sync = Arc::new(Mutex::new(None::<Instant>));
         for pool in pools {
-            let next = |v6| {
-                let key = format!("next/{}", pool.range(v6)?);
-                let b = self.table(FAKEIP).get(&key)?;
+            let ranges = [pool.range(false), pool.range(true)];
+            let next = |r: Option<IpNet>| {
+                let b = self.table(FAKEIP).get(&format!("next/{}", r?))?;
                 Some(u128::from_be_bytes(b.try_into().ok()?))
             };
-            let (next4, next6) = (next(false).unwrap_or(0), next(true).unwrap_or(0));
-            pool.restore(entries.iter().filter(|(a, _)| pool.contains(*a)).cloned(), next4, next6);
-            let (cache, pool_ranges) = (Arc::downgrade(self), (pool.range(false), pool.range(true)));
-            let last_sync = last_sync.clone();
-            pool.on_allocate(move |a| {
-                let Some(cache) = cache.upgrade() else { return };
-                let range = if a.addr.is_ipv6() { pool_ranges.1 } else { pool_ranges.0 };
-                let Some(range) = range else { return };
-                let (addr, next_key, next) = (a.addr.to_string(), format!("next/{range}"), a.next.to_be_bytes());
-                let durable = {
-                    let mut last = last_sync.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = Instant::now();
-                    let due = last.is_none_or(|t| now.duration_since(t) >= FAKEIP_SYNC);
-                    if due {
-                        *last = Some(now);
+            pool.restore(
+                entries.iter().filter(|(a, _)| pool.contains(*a)).cloned(),
+                next(ranges[0]).unwrap_or(0),
+                next(ranges[1]).unwrap_or(0),
+            );
+            let (tx, rx) = mpsc::channel();
+            pool.observe(move |e| {
+                let _ = tx.send(match e {
+                    FakeIpEvent::Allocated { addr, domain, next } => FakeIpChange::Mapped(addr, domain.into(), next),
+                    FakeIpEvent::Reset => FakeIpChange::Reset,
+                });
+            });
+            // Holds the cache until the pool, and with it the sender, is
+            // dropped, so the last batch is written on shutdown too.
+            let cache = self.clone();
+            let spawned = std::thread::Builder::new().name("fakeip-store".into()).spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    std::thread::sleep(FAKEIP_BATCH);
+                    let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
+                    let saved = cache
+                        .table(FAKEIP)
+                        .write(Durability::Immediate, |t| save_fakeip(t, &batch, ranges));
+                    if let Err(e) = saved {
+                        warn!(error = %e, "save FakeIP mappings");
                     }
-                    due
-                };
-                let entries = [(addr.as_str(), a.domain.as_bytes()), (next_key.as_str(), &next[..])];
-                if let Err(e) = cache.table(FAKEIP).put_many(&entries, durable) {
-                    warn!(error = %e, "save FakeIP mapping");
                 }
             });
+            if let Err(e) = spawned {
+                warn!(error = %e, "FakeIP mappings will not be saved");
+            }
         }
     }
+}
+
+enum FakeIpChange {
+    Mapped(IpAddr, Arc<str>, u128),
+    Reset,
+}
+
+fn save_fakeip(
+    t: &mut redb::Table<&str, &[u8]>,
+    batch: &[FakeIpChange],
+    ranges: [Option<IpNet>; 2],
+) -> Result<(), redb::StorageError> {
+    let next_key = |r: &IpNet| format!("next/{r}");
+    for change in batch {
+        match change {
+            FakeIpChange::Mapped(addr, domain, next) => {
+                t.insert(addr.to_string().as_str(), domain.as_bytes())?;
+                if let Some(r) = ranges[usize::from(addr.is_ipv6())] {
+                    t.insert(next_key(&r).as_str(), &next.to_be_bytes()[..])?;
+                }
+            }
+            // Only this pool's entries: other pools share the table.
+            FakeIpChange::Reset => {
+                let ours = |k: &str| {
+                    ranges
+                        .iter()
+                        .flatten()
+                        .any(|r| k == next_key(r) || k.parse::<IpAddr>().is_ok_and(|a| r.contains(&a)))
+                };
+                let stale: Vec<String> = t
+                    .iter()?
+                    .filter_map(Result::ok)
+                    .map(|(k, _)| k.value().to_owned())
+                    .filter(|k| ours(k))
+                    .collect();
+                for k in stale {
+                    t.remove(k.as_str())?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
