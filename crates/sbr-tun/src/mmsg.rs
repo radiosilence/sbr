@@ -61,8 +61,18 @@ pub fn send<'a>(fd: RawFd, bufs: impl IntoIterator<Item = &'a [u8]>) -> io::Resu
 }
 
 /// Receive up to [`MAX`] datagrams, one into each of `bufs`, writing each
-/// one's length to `lens` (0 for one cut short by its buffer). Returns how
-/// many arrived; `WouldBlock` when none had.
+/// one's length to `lens`. Returns how many arrived; `WouldBlock` when none
+/// had.
+///
+/// Darwin flags no datagram as cut short (no `MSG_TRUNC`): one longer than
+/// its buffer reads as the buffer's length, and the rest of it is dropped.
+/// So a datagram that fills its buffer is taken as cut short, and its
+/// length is given as 0. Give each buffer at least a byte more than the
+/// largest datagram it must hold whole.
+///
+/// The kernel sets up every buffer it is given before it reads, so asking
+/// for many when one has arrived costs more than a plain `recv`: size each
+/// request with a [`crate::device::BatchSize`].
 pub fn recv<'a>(fd: RawFd, bufs: impl IntoIterator<Item = &'a mut [u8]>, lens: &mut [usize]) -> io::Result<usize> {
     // SAFETY: as in `send`.
     let mut iov: [libc::iovec; MAX] = unsafe { std::mem::zeroed() };
@@ -98,12 +108,8 @@ pub fn recv<'a>(fd: RawFd, bufs: impl IntoIterator<Item = &'a mut [u8]>, lens: &
         return Err(io::Error::last_os_error());
     }
     let got = r as usize;
-    for (len, hdr) in lens.iter_mut().zip(&hdrs[..got]) {
-        *len = if hdr.msg.msg_flags & libc::MSG_TRUNC != 0 {
-            0
-        } else {
-            hdr.datalen
-        };
+    for ((len, hdr), iov) in lens.iter_mut().zip(&hdrs[..got]).zip(&iov) {
+        *len = if hdr.datalen >= iov.iov_len { 0 } else { hdr.datalen };
     }
     Ok(got)
 }
@@ -154,5 +160,31 @@ mod tests {
         let e = recv(b.as_raw_fd(), [&mut small[..]], &mut lens).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(send(a.as_raw_fd(), std::iter::empty()).unwrap(), 0);
+    }
+
+    /// Every datagram is reported once, in order, whole or as 0 when its
+    /// buffer cut it short, however many calls the kernel takes over them:
+    /// a cut one in the middle of a batch spoils none after it.
+    #[test]
+    fn a_cut_datagram_spoils_only_itself() {
+        let (a, b) = pair();
+        let sent = [vec![1u8; 50], vec![2; 600], vec![3; 60], vec![4; 70]];
+        assert_eq!(send(a.as_raw_fd(), sent.iter().map(Vec::as_slice)).unwrap(), 4);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut seen = Vec::new();
+        loop {
+            let mut bufs = [[0u8; 100]; 4];
+            let mut lens = [usize::MAX; 4];
+            match recv(b.as_raw_fd(), bufs.iter_mut().map(|b| b.as_mut_slice()), &mut lens) {
+                Ok(n) => seen.extend((0..n).map(|i| (lens[i], bufs[i][0]))),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            [(50, 1), (0, 2), (60, 3), (70, 4)],
+            "(length, first byte) per datagram"
+        );
     }
 }

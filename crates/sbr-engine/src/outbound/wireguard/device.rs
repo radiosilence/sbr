@@ -56,10 +56,14 @@ use super::stack::{Shared, TX_BATCH};
 const RX_BATCH: usize = 256;
 /// Receive slots where one system call reads several datagrams (Darwin,
 /// `recvmsg_x`), and each one's size: a WireGuard datagram over any
-/// Ethernet path, with room to spare. A bigger one is cut short and lost,
-/// and the socket reads one at a time from then on (`UdpIo::batching`).
+/// Ethernet path, with room to spare. One that fills its slot is taken as
+/// cut short and lost, and the socket reads one at a time from then on
+/// (`UdpIo::batching`). Each read asks for between `RX_SLOTS_MIN` and
+/// `RX_SLOTS`, following how many arrive (`Io::rx_size`).
 #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
 const RX_SLOTS: usize = 32;
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const RX_SLOTS_MIN: usize = 4;
 #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
 const RX_SLOT: usize = 2048;
 const ACTIVE_WINDOW: Duration = Duration::from_secs(30);
@@ -488,6 +492,9 @@ struct Io {
     open: Option<Run>,
     max_segments: usize,
     egress: Option<Egress>,
+    /// How many datagrams the next `recvmsg_x` asks for.
+    #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+    rx_size: sbr_tun::device::BatchSize,
 }
 
 impl Device {
@@ -527,6 +534,8 @@ impl Device {
                 Transport::Socket(_) => Egress::start(),
                 Transport::Detour { .. } => None,
             },
+            #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+            rx_size: sbr_tun::device::BatchSize::new(RX_SLOTS_MIN, RX_SLOTS),
         };
         let keepalive = peers.iter().map(|p| p.keepalive).filter(|k| *k > 0).min();
         let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH);
@@ -783,9 +792,12 @@ impl Io {
                 && u.batching()
             {
                 let mut lens = [0usize; RX_SLOTS];
-                let slots = rx_bufs.len().min(RX_SLOTS);
+                let slots = rx_bufs.len().min(self.rx_size.get());
                 let n = match u.recv_batch(&mut rx_bufs[..slots], &mut lens[..slots]) {
-                    Ok(n) => n,
+                    Ok(n) => {
+                        self.rx_size.adapt(n);
+                        n
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
                         trace!(error = %e, "wireguard: recv error");

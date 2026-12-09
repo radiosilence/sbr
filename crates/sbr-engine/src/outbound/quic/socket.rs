@@ -63,7 +63,9 @@ pub(crate) fn system(peer: SocketAddr, opts: &DialOptions) -> io::Result<Socket>
 /// (BENCHMARKS.md), so outside tvOS, which has no `syscall(2)`, a batch quinn
 /// builds leaves in one `sendmsg_x`, and one `recvmsg_x` reads up to
 /// [`AHEAD`] datagrams, which quinn then takes one per call (quinn-udp's
-/// `BATCH_SIZE` is 1 on Darwin). tvOS sends and receives one at a time.
+/// `BATCH_SIZE` is 1 on Darwin). How many it asks for follows how many
+/// arrive ([`sbr_tun::device::BatchSize`]). tvOS sends and receives one at a
+/// time.
 #[cfg(target_vendor = "apple")]
 #[derive(Debug)]
 struct Connected {
@@ -73,11 +75,14 @@ struct Connected {
     ahead: Mutex<Ahead>,
 }
 
-/// Datagrams one `recvmsg_x` reads at most.
+/// Datagrams one `recvmsg_x` reads at most, and at least asks for.
 #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
 const AHEAD: usize = 32;
+#[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
+const AHEAD_MIN: usize = 4;
 /// Room for each: the largest datagram an Ethernet path carries, with
-/// hysteria2's salt, and then some.
+/// hysteria2's salt, and then some. One that fills its slot is taken as cut
+/// short (`sbr_tun::mmsg::recv`).
 #[cfg(all(target_vendor = "apple", not(target_os = "tvos")))]
 const SLOT: usize = 2048;
 
@@ -88,6 +93,7 @@ struct Ahead {
     lens: [usize; AHEAD],
     next: usize,
     got: usize,
+    size: sbr_tun::device::BatchSize,
     /// Cleared for good once a datagram did not fit its slot, which loses
     /// that one: the peer sends bigger datagrams than any Ethernet path
     /// carries (a jumbo-frame LAN), and one `recv` per datagram into quinn's
@@ -103,6 +109,7 @@ impl Ahead {
             lens: [0; AHEAD],
             next: 0,
             got: 0,
+            size: sbr_tun::device::BatchSize::new(AHEAD_MIN, AHEAD),
             batch: true,
         }
     }
@@ -284,8 +291,9 @@ impl AsyncUdpSocket for Connected {
                     break;
                 }
                 let fd = self.sock.as_raw_fd();
+                let want = a.size.get();
                 let r = self.sock.try_io(tokio::io::Interest::READABLE, || {
-                    match sbr_tun::mmsg::recv(fd, a.buf.chunks_mut(SLOT), &mut a.lens)? {
+                    match sbr_tun::mmsg::recv(fd, a.buf.chunks_mut(SLOT).take(want), &mut a.lens[..want])? {
                         // Never expected; read as "nothing yet" rather than spin.
                         0 => Err(io::ErrorKind::WouldBlock.into()),
                         got => Ok(got),
@@ -293,6 +301,7 @@ impl AsyncUdpSocket for Connected {
                 });
                 match r {
                     Ok(got) => {
+                        a.size.adapt(got);
                         a.next = 0;
                         a.got = got;
                     }
