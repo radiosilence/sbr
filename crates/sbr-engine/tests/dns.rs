@@ -278,8 +278,8 @@ async fn fakeip_mappings_survive_a_restart_with_store_fakeip() {
         "dns":{"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],"final":"fake"},
         "route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"}]},
         "experimental":{"cache_file":{"enabled":true,"path":"cache.db","store_fakeip":true}}}"#;
+    let o = Options::parse(cfg).unwrap();
     let start = || {
-        let o = Options::parse(cfg).unwrap();
         Instance::start(
             &o,
             Settings {
