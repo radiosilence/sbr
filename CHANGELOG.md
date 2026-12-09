@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+
+- **Certificate pins on hysteria2, TUIC, uTLS outbounds and DNS servers.** `certificate_sha256` and `certificate_public_key_sha256` were refused there; every TLS client now checks certificates through one implementation, so a fix to it reaches all of them.
+- **`udp_mtu` on the `tun` inbound caps apps' UDP below the TUN MTU.** A UDP packet over it is dropped when it may not be fragmented (IPv4 with DF set, or IPv6), as a link of that MTU would refuse it, and relayed whole otherwise, so a profile can take a large MTU for TCP, which sbr ends on the device, while apps' own QUIC stays inside one hysteria2 datagram and a nested OpenVPN keeps working. The status line counts the drops as `tun_udp_too_big`. An sbr extension; unset means no cap.
+
+### Changed
+
+- **QUIC and WireGuard batch their datagrams on macOS and iOS.** hysteria2, TUIC, XHTTP over HTTP/3 and WireGuard (as a client of one server) send what they have queued in one `sendmsg_x` and read several datagrams in one `recvmsg_x`, where each datagram was a system call of its own. Each read asks for between 4 and 32, by how many the last one found, since the kernel sets up every slot it is given. On a macOS runner's loopback, uploads over hysteria2 ran 33–70% faster at about a third less CPU per GB, and over WireGuard 40–110% faster at a third less; downloads were unchanged within the noise. A datagram too big for a receive slot (2 KiB, above any Ethernet path's) is lost, and that socket then reads one at a time. tvOS, which has no `syscall(2)`, still sends and receives one at a time (#155).
+- **hysteria2 with Salamander draws its salts 512 at a time.** Each datagram's salt was its own call to the system's random number generator, which asks the kernel for entropy every time: on a macOS profile of an upload that took more CPU than encrypting the packets, and drawing them ahead takes a quarter off an upload's CPU per GB. A salt is sent in the clear, so drawing it early reveals nothing more.
+
+### Fixed
+
+- **hysteria2 with `server_ports` grows its packets past 1200 bytes.** A hopping connection told quinn its socket might fragment, so quinn never ran path MTU discovery and sent every packet at its 1200-byte minimum: about a fifth more packets per byte than a single port, whose packets grow to 1452 bytes on an Ethernet path. Hopping now probes as a single port does.
+
+### Internal
+
+- **The release moves the app's version itself.** The shared release raises `MARKETING_VERSION` with the crates, so the `release:bump` hook that did it is gone.
+- **The tunnel extension and config parser are split into modules.** `tunnel.rs` and `sbr-config`'s `lib.rs` had grown to hold several unrelated jobs each; the duplicate HTTP header parser in `sbr-config` is gone.
+- **Duplicated helpers removed and sbr-dns split into modules.** The HTTP/2 transports share one request-body writer, the benchmarks and integration tests share their helpers, and the DNS router's construction and per-server query path have files of their own.
+- **Benches run on macOS.** `tun_bench` creates utuns there as root and reads CPU from the host's counters, and sbr-tun's `udp_batch` measures `sendmsg_x` and `recvmsg_x` against one call per datagram over loopback. The TUN's `recvmsg_x` read moves into a shared `sbr_tun::mmsg` module beside a `sendmsg_x` for sockets; TUN writes stay one per packet, since `sendmsg_x` on a Network Extension's utun leaks mbufs.
+
 ## 0.9.0
 
 ### Added
