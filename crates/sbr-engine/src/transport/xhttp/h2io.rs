@@ -39,10 +39,17 @@ const MAX_HEADER_LIST: u32 = if crate::MOBILE {
 /// Chrome 158. The Akamai-format fingerprint is
 /// `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p` (on mobile
 /// `4:2097152`, `6:65536` and `4128769`, from the limits above), and every HEADERS
-/// frame carries an exclusive dependency with the weight Chrome gives a
-/// `fetch()` (`Priority: u=1`, weight 220). Chrome makes each new stream
-/// depend on the newest open one; `http2` takes one dependency per
-/// connection, so streams opened while another is open still depend on 0.
+/// frame carries the PRIORITY flag, a dependency on stream 0 and the weight
+/// Chrome gives a `fetch()` (`Priority: u=1`, weight 220).
+///
+/// The dependency is not exclusive, where Chrome's is. `http2` applies one
+/// dependency to every HEADERS, and an exclusive one on stream 0 makes each
+/// new stream the root's only child with every open stream beneath it
+/// (RFC 7540, 5.3.3): a front that honours the tree, as Cloudflare does
+/// without its own prioritisation, would give the newest stream all the
+/// bandwidth on a slow link and freeze older XMUX sessions. Siblings of equal
+/// weight share it. Only the CDN sees the bit, and Chrome's later streams,
+/// exclusive on the newest open one, would not match sbr's anyway.
 fn chrome() -> http2::client::Builder {
     use http2::frame::{PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
     let mut b = http2::client::Builder::new();
@@ -67,7 +74,7 @@ fn chrome() -> http2::client::Builder {
                 .build(),
         )
         // The wire carries weight - 1.
-        .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 219, true));
+        .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 219, false));
     b
 }
 

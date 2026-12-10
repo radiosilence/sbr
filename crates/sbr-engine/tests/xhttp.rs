@@ -732,7 +732,8 @@ async fn chrome_fingerprint(early_settings: bool) {
     assert_eq!(flags & 0x8, 0, "no padding");
     assert_eq!(flags & 0x20, 0x20, "PRIORITY flag");
     let dep = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
-    assert_eq!(dep >> 31, 1, "exclusive");
+    // Chrome's is exclusive; sbr's is not, so older streams keep their share.
+    assert_eq!(dep >> 31, 0, "not exclusive");
     assert_eq!(dep & 0x7fff_ffff, 0, "depends on stream 0");
     assert_eq!(p[4] as u32 + 1, 220, "weight of a fetch() at u=1");
     let fields: Vec<(String, String)> = loona_hpack::Decoder::new()
