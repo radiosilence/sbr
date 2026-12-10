@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use sbr_config::{LogicalMode, Matchers, RejectMethod, Rule, RuleAction, RuleKind};
 
-/// One route rule as dashboards show it.
+/// One route rule as a client shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleInfo {
     /// `default` or `logical`.

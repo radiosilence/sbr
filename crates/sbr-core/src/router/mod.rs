@@ -275,7 +275,6 @@ impl Router {
         self.info.get(index)
     }
 
-
     /// The first rule at or after `from` that matches, with its index.
     /// Callers run non-final actions and continue from `index + 1`.
     pub fn next(&self, meta: &Metadata, from: usize) -> Option<(usize, &Action)> {

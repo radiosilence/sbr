@@ -162,7 +162,9 @@ impl Engine {
             std::fs::read(resolve_path(settings, path))
         })?;
         // The Clash mode is shared by route and DNS `clash_mode` items.
-        rule_sets.clash_mode().configure(options.experimental.clash_mode.as_deref());
+        rule_sets
+            .clash_mode()
+            .configure(options.experimental.clash_mode.as_deref());
         let late = dns::LateOutbounds::default();
         let mut fakeips = Vec::new();
         let dns: Arc<dyn Dns> = match (&settings.dns, &options.dns) {
