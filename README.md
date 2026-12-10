@@ -43,7 +43,7 @@ Lookups are built for large rule-sets: hash sets per label for domains, Aho-Cora
 | endpoints | `wireguard` (userspace: boringtun, sbr's TCP and smoltcp for UDP, as an outbound) | `system: true`, flows opened by the peer, tailscale |
 | route | all default-rule fields above, `clash_mode`, logical and/or, invert, actions `route` / `reject` (default, drop) / `sniff`\*\*, inline / local / remote rule-sets, source and binary (`.srs` v1–5) | `protocol`/sniffing, `process_*`, `wifi_*`, `hijack-dns`, `resolve`, `route-options`, rule-set `http_client` |
 | dns | servers `local`, `hosts`, `udp` (TC→TCP), `tcp` (pipelined), `tls`, `https` (HTTP/2, POST/GET), `fakeip`, legacy `address` URLs incl. `rcode://`; `detour`/`domain_resolver` on servers, outbounds and `route.default_domain_resolver`; rules with all route matchers plus `query_type`, `outbound`, `ip_accept_any` and legacy address filtering; actions `route`, `route-options`, `reject`, `predefined`; cache (TTL, `cache_capacity`, `disable_expire`, `optimistic`, coalescing), `strategy`, `client_subnet`, `reverse_mapping` | servers `quic`, `h3`, `dhcp`, `mdns`, `tailscale`, `resolved`; `evaluate`/`respond`/response matching (1.14); reality/ECH on DNS TLS |
-| experimental | `clash_api`, `cache_file` (`v2ray_api`, `debug` ignored with a warning) | |
+| experimental | `cache_file`, `clash_api.default_mode` (the rest of `clash_api`, `v2ray_api` and `debug` ignored with a warning) | |
 
 \* `urltest` probes like sing-box (`interval`, `tolerance`, `idle_timeout`, nested groups), with one deliberate difference (below) and one addition: it notices members that complete a handshake but stop carrying data, and drops them ([failover](#failover-that-sees-post-handshake-blocking)).
 \*\* `sniff` is a no-op. The current inbounds already carry the requested domain.
@@ -83,8 +83,6 @@ The Initial does not resemble Chrome's: 1200-byte datagrams (Chrome sends 1250),
 sbr only contacts endpoints your config names. Where sing-box has a built-in third-party default, sbr differs:
 
 - **`urltest` without `url`**: sing-box probes `https://www.gstatic.com/generate_204`. sbr instead measures the TCP handshake to each member's *own server* (through that member's dialer and `detour`); `hysteria2` and `tuic` report their QUIC connection's RTT estimate instead, and a `wireguard` endpoint the round trip of its last handshake (one is made if none completed in the last two minutes). This ranks servers by network distance but doesn't prove the proxy protocol works end to end; set `url` to an endpoint you control (any URL answering `HEAD`, e.g. a `204` route on your own server) for that. Members without a server (`direct`, `block`) aren't measured in that mode.
-- **Clash API delay tests** (`/proxies/{name}/delay`, `/group/{name}/delay`): dashboards send `gstatic.com` by default. sbr only fetches a `url` that the config itself names as some `urltest` group's `url`; otherwise it measures the handshake as above.
-- **`external_ui`**: served from the local directory only. sing-box downloads a GitHub-hosted dashboard when the directory is empty; sbr downloads only if `external_ui_download_url` is set.
 
 Remote rule-sets are explicit config, so they are fetched (over HTTPS with the Mozilla root store, through `download_detour` or `route.final`) and cached: in `experimental.cache_file` when enabled, else in `rule-set-cache/` under the working/base directory. A cached copy is used when offline. To own your rule-sets, compile and host them yourself:
 
@@ -99,13 +97,13 @@ scp geosite-mine.srs me@my.host:/var/www/rules/   # any static web server will d
 
 Refreshes send `If-None-Match`, so a server that sets `ETag` (nginx and caddy do for static files) answers with a cheap `304`. `sbr rule-set decompile|match|format` mirror the sing-box subcommands.
 
-## Clash API
+## Clash mode, connections and the cache file
 
-`experimental.clash_api` serves what yacd, metacubexd and zashboard use: `/version`, `/configs` (GET, PATCH `mode`), `/proxies[/{name}[/delay]]` (PUT selects), `/group[/{name}[/delay]]`, `/rules`, `/connections` (GET or WebSocket, DELETE all or one), `/traffic`, `/memory`, `/logs?level=` (WebSocket or streamed), `/dns/query` (A/AAAA), `/cache/fakeip/flush`, and `external_ui` under `/ui/`. `secret` is a bearer token (`?token=` for WebSockets); CORS follows `access_control_allow_origin` and `access_control_allow_private_network`. Without a `secret`, sbr refuses requests from origins not listed in `access_control_allow_origin` (other than the API's own `/ui`) and requests whose `Host` is a domain other than `localhost`, so a web page cannot read connections or switch the proxy through the browser; sing-box allows every origin in that case. Closing a connection aborts its relay. `memory` is the process footprint (`phys_footprint` on Apple, RSS on Linux).
+sbr serves no Clash API: nothing listens for control requests, so nothing on the network or in a browser can read connections or switch the proxy. Of `experimental.clash_api`, only `default_mode` is read. It fixes, for the run, the mode that `clash_mode` rules match (`Rule` unless set), so a sing-box profile routes as sing-box does when left in that mode; the other fields are ignored with a warning.
 
-Connection tracking costs one small allocation per connection and a non-atomic counter update per relayed chunk (each counter has a single writer), so it is always on.
+Connection tracking costs one small allocation per connection and a non-atomic counter update per relayed chunk (each counter has a single writer), so it is always on. The app lists connections from it and closes them through it; closing one aborts its relay.
 
-`cache_file` is a `redb` database (not file-compatible with sing-box's bbolt `cache.db`): selector choices, the Clash mode and remote rule-sets persist across restarts, namespaced by `cache_id`.
+`cache_file` is a `redb` database (not file-compatible with sing-box's bbolt `cache.db`): selector choices and remote rule-sets persist across restarts, namespaced by `cache_id`.
 
 ## Benchmark
 
@@ -360,7 +358,7 @@ Merging it is what releases: CI sees the push change the version to one with no 
 4. ~~**QUIC** (quinn) → hysteria2, tuic.~~ Done; see `outbound/quic/`.
 5. **wireguard** (boringtun or gotatun).
 6. ~~Binary `.srs` rule-sets and remote rule-sets~~ (done).
-7. ~~`urltest` probing, clash API~~ (done).
+7. ~~`urltest` probing~~ (done).
 8. Linux `splice(2)` fast path for raw TCP↔TCP.
 
 What "drop-in compatible" means here: sing-box is about 174k lines of Go before counting its `sing-*` libraries, so sbr is not trying to clone everything. The target is the protocol and config subset that real iOS/macOS client configs use. Everything outside that subset fails loudly at `check`, never at 2 a.m.

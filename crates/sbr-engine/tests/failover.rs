@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use common::{bulk_echo, echo, port, socks_connect, start};
 use sbr_engine::Instance;
 use sbr_engine::fetch::{HttpClient, Target};
-use sbr_engine::health::{PROOF_BYTES, STALL, Verdict};
+use sbr_engine::health::{Degraded, PROOF_BYTES, STALL, Verdict};
 use sbr_engine::sbr_core::Destination;
-use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -253,15 +252,10 @@ async fn bursty() -> SocketAddr {
     addr
 }
 
-async fn api(addr: SocketAddr, path: &str) -> Value {
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out);
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    serde_json::from_str(body).unwrap_or(Value::Null)
+/// The member a group routes through now.
+fn now(i: &Instance, group: &str) -> String {
+    let g = i.engine.outbound(group).unwrap();
+    g.as_group().unwrap().selected().tag().to_owned()
 }
 
 async fn until<F: AsyncFn() -> bool>(limit: Duration, f: F) -> Option<Duration> {
@@ -277,7 +271,7 @@ async fn until<F: AsyncFn() -> bool>(limit: Duration, f: F) -> Option<Duration> 
 
 /// Group `auto` over `a` (behind a censor, fast) and `b` (slower), probing a
 /// local URL; waits until `a` is selected.
-async fn setup() -> (Instance, Censor, SocketAddr) {
+async fn setup() -> (Instance, Censor) {
     let web = web().await;
     let a = censor(connect_proxy(Duration::ZERO).await).await;
     let b = connect_proxy(Duration::from_millis(150)).await;
@@ -287,26 +281,24 @@ async fn setup() -> (Instance, Censor, SocketAddr) {
         "outbounds":[
             {{"type":"urltest","tag":"auto","outbounds":["a","b"],"url":"http://127.0.0.1:{web}/big","interval":"10m"}},
             {{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}},
-            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}],
-        "experimental":{{"clash_api":{{"external_controller":"127.0.0.1:0"}}}}}}"#,
+            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}]}}"#,
         a.port
     );
     let i = start(&cfg).await;
-    let ctl = i.clash_api.unwrap();
     let ready = until(Duration::from_secs(10), async || {
-        let v = api(ctl, "/proxies/auto").await;
-        v["now"] == "a" && api(ctl, "/proxies/b").await["history"][0]["delay"].is_u64()
+        now(&i, "auto") == "a" && i.engine.groups().history("b").is_some()
     })
     .await;
     assert!(ready.is_some(), "a selected at start");
     // Let the start-up data probes finish.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    (i, a, ctl)
+    (i, a)
 }
 
-async fn degraded(ctl: SocketAddr, limit: Duration) -> (Option<Duration>, Value) {
-    let t = until(limit, async || api(ctl, "/proxies/a").await["degraded"] == true).await;
-    (t, api(ctl, "/proxies/a").await)
+/// Waits up to `limit` for `a` to be marked degraded.
+async fn degraded(i: &Instance, limit: Duration) -> (Option<Duration>, Option<Degraded>) {
+    let t = until(limit, async || i.engine.groups().degraded("a").is_some()).await;
+    (t, i.engine.groups().degraded("a"))
 }
 
 /// Reads until EOF or error; returns the byte count.
@@ -322,37 +314,37 @@ async fn drain(mut s: TcpStream) -> usize {
     n
 }
 
-async fn works_through_b(i: &Instance, ctl: SocketAddr) {
+async fn works_through_b(i: &Instance) {
     let target = echo().await;
     let c = socks_connect(port(i, "in"), target).await;
     bulk_echo(c, 1 << 20).await;
     let c = socks_connect(port(i, "in"), target).await;
-    let v = api(ctl, "/connections").await;
-    let chains: Vec<&Value> = v["connections"]
-        .as_array()
-        .unwrap()
+    let chains: Vec<String> = i
+        .engine
+        .tracker
+        .connections()
         .iter()
-        .map(|c| &c["chains"][0])
+        .map(|c| c.chain.first().map(|t| t.to_string()).unwrap_or_default())
         .collect();
-    assert!(chains.iter().all(|c| *c == "b"), "new connections avoid a: {chains:?}");
+    assert!(chains.iter().all(|c| c == "b"), "new connections avoid a: {chains:?}");
     drop(c);
 }
 
 #[tokio::test]
 async fn failed_connect_is_made_through_the_next_member() {
-    let (i, a, ctl) = setup().await;
+    let (i, a) = setup().await;
     a.set(REFUSE);
     // The connect through `a` fails; the same connection goes through `b`,
     // and the group moves there.
     let target = echo().await;
     bulk_echo(socks_connect(port(&i, "in"), target).await, 64 * 1024).await;
-    assert_eq!(api(ctl, "/proxies/auto").await["now"], "b");
-    works_through_b(&i, ctl).await;
+    assert_eq!(now(&i, "auto"), "b");
+    works_through_b(&i).await;
 }
 
 #[tokio::test]
 async fn freeze_mid_transfer_is_detected_and_switched() {
-    let (i, a, ctl) = setup().await;
+    let (i, a) = setup().await;
     a.set(FREEZE);
     let records = tls_records().await;
     let mut c = socks_connect(port(&i, "in"), records).await;
@@ -362,13 +354,16 @@ async fn freeze_mid_transfer_is_detected_and_switched() {
     // Silence mid-record for STALL asks for a data probe; the probe freezes
     // too and gives up after PROBE_GAP.
     let bound = STALL + sbr_engine::fetch::PROBE_GAP + Duration::from_secs(6);
-    let (t, v) = degraded(ctl, bound).await;
-    assert!(t.is_some(), "freeze not detected within {bound:?}: {v}");
+    let (t, d) = degraded(&i, bound).await;
+    assert!(t.is_some(), "freeze not detected within {bound:?}");
     assert!(t.unwrap() >= STALL, "not before the stall threshold");
-    assert_eq!(v["reason"], "frozen", "{v}");
-    assert_eq!(v["alive"], false);
-    assert!(v["retry_in"].as_u64().unwrap() > 100, "{v}");
-    assert_eq!(api(ctl, "/proxies/auto").await["now"], "b");
+    let d = d.unwrap();
+    assert_eq!(d.reason.as_str(), "frozen", "{d:?}");
+    assert!(
+        d.until.saturating_duration_since(Instant::now()) > Duration::from_secs(100),
+        "{d:?}"
+    );
+    assert_eq!(now(&i, "auto"), "b");
 
     // The frozen connection is closed once it has stayed stalled through
     // the grace a WAN stall would need, so the app retries on the new path.
@@ -377,13 +372,13 @@ async fn freeze_mid_transfer_is_detected_and_switched() {
         .expect("frozen connection closed")
         .unwrap();
     assert!(got < FREEZE_AT, "{got}");
-    works_through_b(&i, ctl).await;
+    works_through_b(&i).await;
     i.shutdown();
 }
 
 #[tokio::test]
 async fn reset_after_handshake_is_detected_at_once() {
-    let (i, a, ctl) = setup().await;
+    let (i, a) = setup().await;
     a.set(RESET);
     let target = echo().await;
     let mut c = socks_connect(port(&i, "in"), target).await;
@@ -391,17 +386,17 @@ async fn reset_after_handshake_is_detected_at_once() {
     let mut b = [0u8; 5];
     assert!(c.read_exact(&mut b).await.is_err(), "reset reaches the client");
     // One reset asks for a data probe, which is reset as well.
-    let (t, v) = degraded(ctl, Duration::from_secs(5)).await;
-    assert!(t.is_some(), "{v}");
-    assert_eq!(v["reason"], "reset", "{v}");
-    assert_eq!(api(ctl, "/proxies/auto").await["now"], "b");
-    works_through_b(&i, ctl).await;
+    let (t, d) = degraded(&i, Duration::from_secs(5)).await;
+    assert!(t.is_some());
+    assert_eq!(d.unwrap().reason.as_str(), "reset");
+    assert_eq!(now(&i, "auto"), "b");
+    works_through_b(&i).await;
     i.shutdown();
 }
 
 #[tokio::test]
 async fn blackhole_after_handshake_degrades_on_a_burst() {
-    let (i, a, ctl) = setup().await;
+    let (i, a) = setup().await;
     a.set(BLACKHOLE);
     let mut readers = Vec::new();
     for _ in 0..3 {
@@ -412,10 +407,10 @@ async fn blackhole_after_handshake_degrades_on_a_burst() {
     // The data probe sees nothing at all, which proves nothing; the three
     // unanswered destinations do.
     let bound = STALL + Duration::from_secs(5);
-    let (t, v) = degraded(ctl, bound).await;
-    assert!(t.is_some(), "{v}");
-    assert_eq!(v["reason"], "no_response", "{v}");
-    assert_eq!(api(ctl, "/proxies/auto").await["now"], "b");
+    let (t, d) = degraded(&i, bound).await;
+    assert!(t.is_some());
+    assert_eq!(d.unwrap().reason.as_str(), "no_response");
+    assert_eq!(now(&i, "auto"), "b");
     for r in readers {
         let n = tokio::time::timeout(Duration::from_secs(3), r)
             .await
@@ -423,13 +418,13 @@ async fn blackhole_after_handshake_degrades_on_a_burst() {
             .unwrap();
         assert_eq!(n, 0);
     }
-    works_through_b(&i, ctl).await;
+    works_through_b(&i).await;
     i.shutdown();
 }
 
 #[tokio::test]
 async fn healthy_idle_then_burst_and_long_poll_are_not_flagged() {
-    let (i, _a, ctl) = setup().await;
+    let (i, _a) = setup().await;
     let server = bursty().await;
     let mut c = socks_connect(port(&i, "in"), server).await;
     let mut buf = vec![0u8; 1 << 20];
@@ -444,10 +439,9 @@ async fn healthy_idle_then_burst_and_long_poll_are_not_flagged() {
     c.write_all(b"w").await.unwrap();
     c.read_exact(&mut buf[..100]).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let v = api(ctl, "/proxies/a").await;
-    assert_eq!(v["degraded"], false, "{v}");
-    assert_eq!(v["reason"], Value::Null);
-    assert_eq!(api(ctl, "/proxies/auto").await["now"], "a");
+    let d = i.engine.groups().degraded("a");
+    assert!(d.is_none(), "{d:?}");
+    assert_eq!(now(&i, "auto"), "a");
     i.shutdown();
 }
 
@@ -600,27 +594,19 @@ async fn network_change_reselects_by_member_order() {
         "outbounds":[
             {{"type":"urltest","tag":"auto","outbounds":["a","b"],"url":"http://127.0.0.1:{web}/big","interval":"10m","tolerance":1000}},
             {{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}},
-            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}],
-        "experimental":{{"clash_api":{{"external_controller":"127.0.0.1:0"}}}}}}"#,
+            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}]}}"#,
         a.port
     );
     a.set(REFUSE);
     let i = start(&cfg).await;
-    let ctl = i.clash_api.unwrap();
-    let on_b = until(Duration::from_secs(10), async || {
-        api(ctl, "/proxies/auto").await["now"] == "b"
-    })
-    .await;
+    let on_b = until(Duration::from_secs(10), async || now(&i, "auto") == "b").await;
     assert!(on_b.is_some(), "b selected while a refuses");
 
     a.set(PASS);
     i.engine.network_changed();
     // A use re-probes the group, should the change have found it idle.
     let _c = socks_connect(port(&i, "in"), echo().await).await;
-    let on_a = until(Duration::from_secs(10), async || {
-        api(ctl, "/proxies/auto").await["now"] == "a"
-    })
-    .await;
+    let on_a = until(Duration::from_secs(10), async || now(&i, "auto") == "a").await;
     assert!(on_a.is_some(), "a selected again after the network change");
     i.shutdown();
 }

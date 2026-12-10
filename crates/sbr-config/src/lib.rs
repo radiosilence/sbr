@@ -29,7 +29,7 @@ use obj::{Diag, Obj};
 use serde_json::Value;
 
 pub use dns::*;
-pub use experimental::{CacheFileOptions, ClashApiOptions, Experimental, split_host_port};
+pub use experimental::{CacheFileOptions, Experimental};
 pub use inbound::*;
 pub use outbound::*;
 pub use proxies::{AnyTlsOutbound, ShadowTlsOutbound, SshOutbound, UdpOverTcp};
@@ -68,7 +68,7 @@ pub struct Options {
     pub route: RouteOptions,
     /// The `dns` section; `None` means the system resolver.
     pub dns: Option<DnsOptions>,
-    /// `experimental`: clash API and cache file.
+    /// `experimental`: the Clash mode and the cache file.
     pub experimental: Experimental,
     /// Non-fatal notes about accepted-but-ignored settings.
     pub warnings: Vec<String>,

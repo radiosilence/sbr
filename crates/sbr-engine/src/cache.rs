@@ -1,10 +1,9 @@
-//! `experimental.cache_file`: selector choices, the Clash mode, remote
-//! rule-set contents, and generic tables for other subsystems (FakeIP, RDRC).
+//! `experimental.cache_file`: selector choices, remote rule-set contents, and generic tables for other subsystems (FakeIP, RDRC).
 //!
 //! Stored with `redb` rather than a rewritten JSON file because FakeIP and
 //! RDRC entries are many small, frequent writes: redb updates one key per
 //! transaction with crash safety, where a JSON file would be rewritten whole
-//! each time. Selections and the mode commit durably; the high-churn tables
+//! each time. Selections commit durably; the high-churn tables
 //! can use [`Table::put_lazy`], which skips the fsync (battery) and is made
 //! durable by the next durable commit.
 //!
@@ -160,7 +159,6 @@ impl Table<'_> {
 }
 
 const SELECTED: &str = "selected";
-const MODE: &str = "clash_mode";
 const RULE_SET: &str = "rule_set";
 /// FakeIP mappings, keyed by address, plus `next/<range>` offsets.
 pub(crate) const FAKEIP: &str = "fakeip";
@@ -232,16 +230,6 @@ impl CacheFile {
     pub fn store_selected(&self, group: &str, member: &str) {
         if let Err(e) = self.table(SELECTED).put(group, member.as_bytes()) {
             warn!(group, error = %e, "save selected outbound");
-        }
-    }
-
-    pub fn load_mode(&self) -> Option<String> {
-        String::from_utf8(self.table(MODE).get("mode")?).ok()
-    }
-
-    pub fn store_mode(&self, mode: &str) {
-        if let Err(e) = self.table(MODE).put("mode", mode.as_bytes()) {
-            warn!(error = %e, "save clash mode");
         }
     }
 
@@ -383,14 +371,12 @@ mod tests {
             let c = CacheFile::open(&path, &opts).unwrap();
             assert_eq!(c.load_selected("proxy"), None);
             c.store_selected("proxy", "b");
-            c.store_mode("Global");
             c.store_rule_set("geo", &saved).unwrap();
             c.table("fakeip").put_lazy("198.18.0.1", b"a.com").unwrap();
             c.table("fakeip").put("198.18.0.2", b"b.com").unwrap();
         }
         let c = CacheFile::open(&path, &opts).unwrap();
         assert_eq!(c.load_selected("proxy").as_deref(), Some("b"));
-        assert_eq!(c.load_mode().as_deref(), Some("Global"));
         assert_eq!(c.load_rule_set("geo"), Some(saved));
         assert_eq!(c.table("fakeip").entries().len(), 2);
         c.table("fakeip").clear().unwrap();

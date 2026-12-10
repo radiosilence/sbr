@@ -2,7 +2,6 @@
 //! moves bytes between them.
 
 pub mod cache;
-pub mod clash;
 pub mod dispatch;
 mod dns;
 pub mod fetch;
@@ -30,7 +29,7 @@ use sbr_config::{InboundKind, Options};
 use sbr_core::Metadata;
 use sbr_core::dns::{Dns, SystemDns};
 use sbr_core::relay::{self, Traffic};
-use sbr_core::router::{ClashMode, Router, RuleSets};
+use sbr_core::router::{Router, RuleSets};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -59,7 +58,7 @@ pub enum Error {
     Listen(usize, String, SocketAddr, io::Error),
     #[error("inbounds[{0}] ({1}): {2}")]
     Inbound(usize, String, String),
-    /// Cache file, remote rule-sets, Clash API.
+    /// Cache file, remote rule-sets.
     #[error("{0}")]
     Service(String),
 }
@@ -130,7 +129,7 @@ pub struct Engine {
     pub traffic: Traffic,
     active: AtomicUsize,
     relay_buffer: usize,
-    /// Live connections (Clash API, `interrupt_exist_connections`).
+    /// Live connections (the list a client shows, `interrupt_exist_connections`).
     pub tracker: Arc<track::Tracker>,
     /// `experimental.cache_file`, when enabled and openable.
     pub cache: Option<Arc<cache::CacheFile>>,
@@ -163,18 +162,7 @@ impl Engine {
             std::fs::read(resolve_path(settings, path))
         })?;
         // The Clash mode is shared by route and DNS `clash_mode` items.
-        let dns_rules = options.dns.iter().flat_map(|d| d.rules.iter().map(|r| &r.rule));
-        rule_sets.clash_mode().configure(
-            options
-                .experimental
-                .clash_api
-                .as_ref()
-                .and_then(|c| c.default_mode.as_deref()),
-            ClashMode::modes_in(options.route.rules.iter().chain(dns_rules)),
-        );
-        if let Some(mode) = cache.as_ref().and_then(|c| c.load_mode()) {
-            rule_sets.clash_mode().set(&mode);
-        }
+        rule_sets.clash_mode().configure(options.experimental.clash_mode.as_deref());
         let late = dns::LateOutbounds::default();
         let mut fakeips = Vec::new();
         let dns: Arc<dyn Dns> = match (&settings.dns, &options.dns) {
@@ -289,8 +277,8 @@ impl Engine {
         self.resume.len()
     }
 
-    /// The route rule a tracked connection matched, as dashboards show it:
-    /// `payload => action`, or `final` for `route.final`.
+    /// The route rule a tracked connection matched: `payload => action`, or
+    /// `final` for `route.final`.
     pub fn rule_label(&self, rule: Option<usize>) -> String {
         match rule.and_then(|i| self.router.rule_info(i)) {
             Some(r) => format!("{} => {}", r.payload, r.action),
@@ -444,8 +432,6 @@ pub fn resolve_path(settings: &Settings, path: &str) -> std::path::PathBuf {
 pub struct Instance {
     pub engine: Arc<Engine>,
     pub listening: Vec<(String, SocketAddr)>,
-    /// Where the Clash API listens, if enabled.
-    pub clash_api: Option<SocketAddr>,
     tasks: JoinSet<()>,
     tuns: Vec<Arc<sbr_tun::Stack>>,
 }
@@ -473,15 +459,6 @@ impl Instance {
             tasks.spawn(sets.clone().run(engine.clone()));
         }
         engine.groups.start();
-        let mut clash_api = None;
-        if let Some(api) = &options.experimental.clash_api
-            && let Some((addr, serve)) = clash::start(engine.clone(), api, &settings, options)
-                .await
-                .map_err(Error::Service)?
-        {
-            clash_api = Some(addr);
-            tasks.spawn(serve);
-        }
         let mut listening = Vec::new();
         let mut tuns = Vec::new();
         for (i, ib) in options.inbounds.iter().enumerate() {
@@ -551,7 +528,6 @@ impl Instance {
         Ok(Self {
             engine,
             listening,
-            clash_api,
             tasks,
             tuns,
         })

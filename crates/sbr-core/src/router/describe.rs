@@ -1,5 +1,6 @@
 //! Human-readable rules, in the shape sing-box prints them (`Rule.String()`
-//! and `RuleAction.String()`), for the Clash API.
+//! and `RuleAction.String()`), for the connections a client lists and for
+//! `sbr rule-set`.
 
 use std::fmt::Write;
 

@@ -17,7 +17,7 @@ mod describe;
 mod sets;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use sbr_config::{
@@ -137,7 +137,8 @@ impl RouteOptions {
 
 pub struct Router {
     rules: Vec<(Node, Action)>,
-    /// Parallel to `rules`: what the Clash API shows.
+    /// Parallel to `rules`: how each reads, for the connections a client
+    /// lists.
     info: Vec<RuleInfo>,
     final_outbound: usize,
     sets: RuleSets,
@@ -209,12 +210,11 @@ impl Router {
         load: impl Fn(&str) -> std::io::Result<Vec<u8>>,
     ) -> Result<Self, BuildError> {
         let sets = RuleSets::compile(rule_sets, load)?;
-        sets.clash_mode.configure(None, ClashMode::modes_in(rules));
         Self::with_sets(rules, &sets, final_tag, outbound)
     }
 
-    /// Like [`Router::new`], with rule-sets compiled by the caller. The
-    /// caller configures `sets.clash_mode()` (default mode, mode list).
+    /// Like [`Router::new`], with rule-sets compiled by the caller, who also
+    /// sets their Clash mode.
     pub fn with_sets(
         rules: &[Rule],
         sets: &RuleSets,
@@ -275,9 +275,6 @@ impl Router {
         self.info.get(index)
     }
 
-    pub fn rules_info(&self) -> &[RuleInfo] {
-        &self.info
-    }
 
     /// The first rule at or after `from` that matches, with its index.
     /// Callers run non-final actions and continue from `index + 1`.
@@ -459,10 +456,11 @@ impl CompiledSet {
     }
 }
 
-/// The Clash API mode shared by the API, and the `clash_mode` items of route
-/// and DNS rules. Matching reads it lock-free.
+/// The mode that `clash_mode` items of route and DNS rules match: sing-box's
+/// Clash mode. Nothing switches it while sbr runs; it is set at start from
+/// `experimental.clash_api.default_mode`, `Rule` unless set. Matching reads
+/// it lock-free.
 pub struct ClashMode {
-    list: Mutex<Vec<String>>,
     current: ArcSwap<ModeName>,
 }
 
@@ -474,85 +472,27 @@ struct ModeName {
 impl Default for ClashMode {
     fn default() -> Self {
         let m = Self {
-            list: Mutex::default(),
             current: ArcSwap::from_pointee(ModeName {
                 display: String::new(),
                 lower: String::new(),
             }),
         };
-        m.configure(None, Vec::new());
+        m.configure(None);
         m
     }
 }
 
 impl ClashMode {
-    /// sing-box `clashmode.NewManager`: `list` is every mode the rules use
-    /// ([`ClashMode::modes_in`]); the default (`Rule` unless set) is always
-    /// selectable and becomes current.
-    pub fn configure(&self, default: Option<&str>, mut list: Vec<String>) {
-        let default = default.filter(|d| !d.is_empty()).unwrap_or("Rule").to_owned();
-        if !list.contains(&default) {
-            list.insert(0, default.clone());
-        }
-        *self.list.lock().unwrap() = list;
+    pub fn configure(&self, mode: Option<&str>) {
+        let mode = mode.filter(|m| !m.is_empty()).unwrap_or("Rule").to_owned();
         self.current.store(Arc::new(ModeName {
-            lower: default.to_lowercase(),
-            display: default,
+            lower: mode.to_lowercase(),
+            display: mode,
         }));
-    }
-
-    /// sing-box `CalculateModeList` over rules (route and DNS): custom modes
-    /// sorted, then `Rule`, `Global`, `Direct` in that order when used.
-    pub fn modes_in<'a>(rules: impl IntoIterator<Item = &'a Rule>) -> Vec<String> {
-        fn walk(r: &Rule, out: &mut Vec<String>) {
-            match &r.kind {
-                RuleKind::Default(m) => out.extend(m.clash_mode.iter().cloned()),
-                RuleKind::Logical { rules, .. } => rules.iter().for_each(|r| walk(r, out)),
-            }
-        }
-        let mut found = Vec::new();
-        rules.into_iter().for_each(|r| walk(r, &mut found));
-        const PREDEFINED: [&str; 3] = ["Rule", "Global", "Direct"];
-        let mut list: Vec<String> = found
-            .iter()
-            .filter(|m| !PREDEFINED.contains(&m.as_str()))
-            .cloned()
-            .collect();
-        list.sort();
-        list.dedup();
-        list.extend(
-            PREDEFINED
-                .iter()
-                .filter(|p| found.iter().any(|m| m == *p))
-                .map(|p| p.to_string()),
-        );
-        list
     }
 
     pub fn current(&self) -> String {
         self.current.load().display.clone()
-    }
-
-    pub fn list(&self) -> Vec<String> {
-        self.list.lock().unwrap().clone()
-    }
-
-    /// Switch mode; unknown modes are ignored (exact match first, then
-    /// case-insensitive). Returns the new mode if it changed.
-    pub fn set(&self, mode: &str) -> Option<String> {
-        let list = self.list.lock().unwrap();
-        let found = list
-            .iter()
-            .find(|m| *m == mode)
-            .or_else(|| list.iter().find(|m| m.eq_ignore_ascii_case(mode)))?;
-        if self.current.load().display == *found {
-            return None;
-        }
-        self.current.store(Arc::new(ModeName {
-            display: found.clone(),
-            lower: found.to_lowercase(),
-        }));
-        Some(found.clone())
     }
 }
 

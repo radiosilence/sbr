@@ -484,7 +484,7 @@ impl GroupEnv {
 }
 
 /// Frees a leaf's probe slot if a data probe is dropped before it finishes
-/// (a Clash API delay test that timed out).
+/// (a delay test that timed out).
 struct ProbeSlot<'a> {
     health: &'a Health,
     tag: &'a str,

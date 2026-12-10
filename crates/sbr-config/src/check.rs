@@ -97,14 +97,6 @@ impl Options {
                 need(format!("route.rule_set[{}].download_detour", rs.tag), d)?;
             }
         }
-        if let Some(d) = self
-            .experimental
-            .clash_api
-            .as_ref()
-            .and_then(|c| c.external_ui_download_detour.as_deref())
-        {
-            need("experimental.clash_api.external_ui_download_detour".into(), d)?;
-        }
         let mut stack: Vec<(&Rule, String)> = self
             .route
             .rules
