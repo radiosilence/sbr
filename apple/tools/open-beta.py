@@ -9,15 +9,15 @@ group and submit it for beta review.
 
 Uploading only reaches internal testers. External testers, who join through
 the "open beta" group's public link, get a build only once it is in that group
-and Apple's beta review has passed it, so every upload is handed on here. It
-waits until App Store Connect has processed each build with that number (iOS
-and tvOS share one) and made it available for external testing, sets its
+and Apple's beta review has passed it, so a public upload is handed on here.
+It waits until App Store Connect has processed each build with that number
+(iOS and tvOS share one) and made it available for external testing, sets its
 "What to Test" text and adds it to the group. Run again on the same build,
 it changes nothing. The text defaults to `mise run changelog --notes`, the
 shared task from repo-tools: the changelog entries since the latest release,
-or that release's own when nothing is unreleased. With --internal it only
-waits for processing and sets the text, for builds that stay with internal
-testers. Reads APPLE_API_KEY_PATH, APPLE_API_KEY_ID and
+or that release's own when nothing is unreleased, and the last commit's
+subject if the task fails. With --internal it only waits for processing and
+sets the text, for builds that stay with internal testers. Reads APPLE_API_KEY_PATH, APPLE_API_KEY_ID and
 APPLE_API_ISSUER_ID, as the archive does.
 
 SBR_PLATFORMS (`ios`, `tvos` or `ios,tvos`) names the platforms just
@@ -103,16 +103,19 @@ def main() -> None:
     if not 1 <= len(args) <= 2:
         sys.exit(__doc__)
     build = args[0]
-    notes = (
-        args[1]
-        if len(args) == 2
-        else subprocess.run(
+    if len(args) == 2:
+        notes = args[1].strip()
+    else:
+        changelog = subprocess.run(
             ["mise", "run", "-q", "changelog", "--notes"],
-            check=True,
             stdout=subprocess.PIPE,
             text=True,
-        ).stdout
-    ).strip()
+        )
+        notes = (
+            changelog.stdout
+            if changelog.returncode == 0
+            else subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True)
+        ).strip()
 
     project = (Path(__file__).parent.parent / "App/project.yml").read_text()
     bundle = re.search(r"^ *SBR_BUNDLE_ID: *(\S+)", project, re.MULTILINE)[1]
