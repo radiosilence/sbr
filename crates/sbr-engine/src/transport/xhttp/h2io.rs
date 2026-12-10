@@ -1,11 +1,12 @@
 //! HTTP/2 for XHTTP: one lazily dialed connection per XMUX slot, a response
 //! body reader and a request body writer.
 
+use std::collections::HashMap;
 use std::future::{Future as _, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::{Buf, Bytes};
@@ -174,22 +175,26 @@ impl FramePos {
 /// extension will be assigned. A receiver discards a frame of a type it does
 /// not know (RFC 9113, 5.5), and such a frame is not flow-controlled.
 const GREASE_TYPES: [u8; 8] = [0x21, 0x40, 0x5f, 0x7e, 0x9d, 0xbc, 0xdb, 0xfa];
-/// DATA frames padded at the start of each request body: Vision's
-/// `NumberOfPacketToFilter`.
-const PADDED_FRAMES: u8 = 8;
-/// Streams tracked at once; more means streams that ended without
-/// END_STREAM (reset), and the list starts again.
+/// DATA frames padded at the start of each XHTTP upload: Vision's
+/// `NumberOfPacketToFilter`. packet-up pads its first this many POSTs.
+pub const PADDED_FRAMES: u8 = 8;
+/// Streams tracked at once. Past it, the lowest (oldest) is dropped: an
+/// upload the server reset before all its padded frames were sent.
 const PADDED_STREAMS: usize = 1024;
 const RECORD: usize = 16 * 1024;
 
-/// Hides the sizes of the inner connection's handshake records. Each
-/// request body's first [`PADDED_FRAMES`] DATA frames carry the first
-/// records of a proxied connection (its ClientHello and Finished), and each
-/// is sealed together with a frame of a [`GREASE_TYPES`] type, so the TLS
-/// record holding both no longer gives their size away. The lengths are
-/// Vision's: a frame under 900 bytes grows to a record of 900 to 1399
-/// bytes, a longer one by 9 to 264. Only the server (or the CDN) sees the
-/// extra frame, inside TLS, and discards it.
+/// Uploads to pad, by stream, with the DATA frames padded so far. Marked by
+/// [`H2Conn::request`] and read by the connection's writer.
+type PadStreams = Arc<Mutex<HashMap<u32, u8>>>;
+
+/// Hides the sizes of the inner connection's handshake records. The first
+/// [`PADDED_FRAMES`] DATA frames of an upload carry the first records of a
+/// proxied connection (its ClientHello and Finished), and each is sealed
+/// together with a frame of a [`GREASE_TYPES`] type, so the TLS record
+/// holding both no longer gives their size away. The lengths are Vision's:
+/// for a frame under 900 bytes the DATA and padding payloads come to 900 to
+/// 1399 bytes, and a longer frame grows by 9 to 264. Only the server (or the
+/// CDN) sees the extra frame, inside TLS, and discards it.
 #[derive(Default)]
 struct Padding {
     /// The frame to write ahead of the current one, and how much of it is
@@ -198,8 +203,7 @@ struct Padding {
     sent: usize,
     /// Whether the current frame has been looked at.
     decided: bool,
-    /// DATA frames padded so far, per request body still being padded.
-    streams: std::collections::HashMap<u32, u8>,
+    streams: PadStreams,
 }
 
 impl Padding {
@@ -210,32 +214,31 @@ impl Padding {
         let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
         let (ty, end_stream) = (head[3], head[4] & 1 == 1);
         let sid = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
-        match ty {
-            // A request with a body.
-            1 if !end_stream => {
-                if self.streams.len() >= PADDED_STREAMS {
-                    self.streams.clear();
+        {
+            let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            match ty {
+                0 => {}
+                // RST_STREAM: the upload ends here.
+                3 => {
+                    streams.remove(&sid);
+                    return;
                 }
-                self.streams.entry(sid).or_insert(0);
-                return;
+                _ => return,
             }
-            0 => {}
-            _ => return,
+            let Some(count) = streams.get_mut(&sid) else {
+                return;
+            };
+            *count += 1;
+            if end_stream || *count == PADDED_FRAMES {
+                streams.remove(&sid);
+            }
         }
-        let Some(count) = self.streams.get_mut(&sid) else {
-            return;
-        };
-        *count += 1;
-        if end_stream || *count == PADDED_FRAMES {
-            self.streams.remove(&sid);
-        }
-        let record = 9 + len;
         let pad = if len < 900 {
-            (900 + fastrand::usize(..500)).saturating_sub(record + 9)
+            900 + fastrand::usize(..500) - len
         } else {
             fastrand::usize(..256)
         };
-        if record + 9 + pad > RECORD {
+        if 9 + len + 9 + pad > RECORD {
             return;
         }
         self.frame.clear();
@@ -398,6 +401,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
 pub struct H2Conn {
     send: OnceCell<SendRequest<Bytes>>,
     dead: Arc<AtomicBool>,
+    pad: PadStreams,
 }
 
 impl H2Conn {
@@ -421,7 +425,10 @@ impl H2Conn {
             flushed: Some(flushed),
             reader: None,
             frame: FramePos::default(),
-            pad: Padding::default(),
+            pad: Padding {
+                streams: self.pad.clone(),
+                ..Padding::default()
+            },
         };
         let (send, mut conn) = chrome().handshake::<_, Bytes>(s).await.map_err(|e| {
             self.dead.store(true, Ordering::Relaxed);
@@ -461,13 +468,16 @@ impl H2Conn {
     }
 
     /// Send request headers (dialing first if this slot has no connection
-    /// yet). With `end`, the request has no body.
+    /// yet). With `end`, the request has no body. With `pad`, the body's
+    /// first DATA frames are padded ([`Padding`]): set for the requests that
+    /// carry the start of a proxied connection.
     pub async fn request(
         &self,
         dialer: &ServerDialer,
         keepalive: Option<std::time::Duration>,
         req: http::Request<()>,
         end: bool,
+        pad: bool,
     ) -> io::Result<(ResponseFuture, SendStream<Bytes>)> {
         let send = self
             .send
@@ -479,10 +489,22 @@ impl H2Conn {
             send.send_request(req, end)
         }
         .await;
-        r.map_err(|e| {
+        let (resp, send) = r.map_err(|e| {
             self.dead.store(true, Ordering::Relaxed);
             h2_err(e)
-        })
+        })?;
+        // Marked before the caller can send DATA, so its first frame is
+        // padded.
+        if pad && !end {
+            let mut streams = self.pad.lock().unwrap_or_else(PoisonError::into_inner);
+            if streams.len() >= PADDED_STREAMS
+                && let Some(&oldest) = streams.keys().min()
+            {
+                streams.remove(&oldest);
+            }
+            streams.insert(send.stream_id().into(), 0);
+        }
+        Ok((resp, send))
     }
 }
 
@@ -628,17 +650,20 @@ mod tests {
         v
     }
 
+    fn mark(p: &Padding, sid: u32) {
+        p.streams.lock().unwrap().insert(sid, 0);
+    }
+
     #[test]
-    fn a_request_bodys_first_frames_are_padded() {
+    fn a_marked_uploads_first_frames_are_padded() {
         let mut p = Padding::default();
-        // DATA on a stream whose HEADERS were not seen.
         p.next_frame(&head(0, 0, 1, 80));
-        assert!(p.frame.is_empty());
-        p.next_frame(&head(1, 4, 3, 200));
+        assert!(p.frame.is_empty(), "stream 1 is not marked");
+        mark(&p, 3);
         for _ in 0..PADDED_FRAMES {
             p.next_frame(&head(0, 0, 3, 80));
-            let record = 9 + 80 + p.frame.len();
-            assert!((900..1400).contains(&record), "record {record}");
+            let payloads = 80 + p.frame.len() - 9;
+            assert!((900..1400).contains(&payloads), "payloads {payloads}");
             assert!(GREASE_TYPES.contains(&p.frame[3]));
             assert_eq!(p.frame[4..9], [0; 5], "no flags, stream 0");
             assert_eq!(frames(&p.frame), [(p.frame[3], p.frame.len() - 9)]);
@@ -646,12 +671,13 @@ mod tests {
         }
         p.next_frame(&head(0, 0, 3, 80));
         assert!(p.frame.is_empty(), "past the padded frames");
+        assert!(p.streams.lock().unwrap().is_empty());
     }
 
     #[test]
     fn long_frames_get_less_and_full_ones_none() {
         let mut p = Padding::default();
-        p.next_frame(&head(1, 4, 1, 200));
+        mark(&p, 1);
         p.next_frame(&head(0, 0, 1, 2000));
         assert!((9..9 + 256).contains(&p.frame.len()), "{}", p.frame.len());
         p.frame.clear();
@@ -660,19 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn requests_without_a_body_or_after_end_stream_are_not_padded() {
+    fn end_stream_and_reset_end_an_uploads_padding() {
         let mut p = Padding::default();
-        // A GET: HEADERS with END_STREAM.
-        p.next_frame(&head(1, 5, 1, 200));
-        p.next_frame(&head(0, 0, 1, 80));
-        assert!(p.frame.is_empty());
-        p.next_frame(&head(1, 4, 3, 200));
+        mark(&p, 3);
         p.next_frame(&head(0, 1, 3, 80));
         assert!(!p.frame.is_empty(), "the last frame is padded");
         p.frame.clear();
         p.next_frame(&head(0, 0, 3, 80));
         assert!(p.frame.is_empty());
-        assert!(p.streams.is_empty());
+        mark(&p, 5);
+        p.next_frame(&head(3, 0, 5, 4));
+        assert!(p.frame.is_empty(), "RST_STREAM is not padded");
+        p.next_frame(&head(0, 0, 5, 80));
+        assert!(p.frame.is_empty());
+        assert!(p.streams.lock().unwrap().is_empty());
     }
 
     /// Records each write, taking at most `max` bytes of it.
@@ -728,6 +755,7 @@ mod tests {
     #[tokio::test]
     async fn padding_shares_the_data_frames_write() {
         let mut w = writer(usize::MAX);
+        mark(&w.pad, 1);
         let headers = frame_of(1, 4, 1, 20);
         let data = frame_of(0, 0, 1, 100);
         w.write_all(&headers).await.unwrap();
@@ -743,12 +771,13 @@ mod tests {
         assert_eq!(f.len(), 2);
         assert!(GREASE_TYPES.contains(&f[0].0));
         assert!(writes[1].ends_with(&data));
-        assert!((900..1400).contains(&writes[1].len()));
+        assert!((900..1400).contains(&(f[0].1 + f[1].1)));
     }
 
     #[tokio::test]
     async fn partial_writes_finish_the_padding_before_the_frame() {
         let mut w = writer(7);
+        mark(&w.pad, 1);
         let headers = frame_of(1, 4, 1, 20);
         let data = frame_of(0, 0, 1, 100);
         w.write_all(&headers).await.unwrap();

@@ -837,6 +837,49 @@ async fn chrome_fingerprint(early_settings: bool) {
     assert_eq!(sealed[1], 24 + 9 + 24 + 9 + 4 + 17, "records: {sealed:?}");
 }
 
+/// A frame type reserved for greasing HTTP/2 (`0x1f * N + 0x21`), which
+/// XHTTP uploads use for padding.
+fn is_grease(ty: u8) -> bool {
+    ty >= 0x21 && (ty - 0x21).is_multiple_of(0x1f)
+}
+
+/// packet-up pads the POSTs that carry the start of the proxied connection,
+/// the session's first eight, and not every packet after them.
+#[tokio::test]
+async fn xhttp_h2_packet_up_pads_only_the_first_posts() {
+    const POSTS: usize = 12;
+    let (mut s, _seen, client) = raw_h2_server("packet-up", false, |mut s| async move {
+        // Further apart than the 30 ms between POSTs, so each write is one.
+        for _ in 0..POSTS {
+            s.write_all(&[0x55; 60]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        std::future::pending::<()>().await;
+    })
+    .await;
+
+    let mut preface = [0u8; 24];
+    s.read_exact(&mut preface).await.unwrap();
+    // Whether each DATA frame came after a padding frame.
+    let padded = tokio::time::timeout(Duration::from_secs(20), async {
+        let (mut padded, mut pad) = (Vec::new(), false);
+        while padded.len() < POSTS {
+            let (ty, ..) = read_frame(&mut s).await;
+            if is_grease(ty) {
+                pad = true;
+            } else if ty == 0 {
+                padded.push(pad);
+                pad = false;
+            }
+        }
+        padded
+    })
+    .await
+    .expect("uploads incomplete");
+    client.abort();
+    assert_eq!(padded, [[true; 8].as_slice(), &[false; POSTS - 8]].concat());
+}
+
 /// XHTTP uploads are framed as Chrome 158's (captured from a `fetch()` POST
 /// and a streaming upload): DATA payloads of at most 16375 bytes, and each
 /// frame after the first flight in TLS records of its own, so a full DATA
@@ -892,15 +935,14 @@ async fn xhttp_h2_upload_records_are_chromes() {
     // WINDOW_UPDATE), one record per frame: its header and payload plus the
     // content type and tag, and a padding frame shares the record of the
     // frame after it.
-    let grease = |ty: u8| ty >= 0x21 && (ty - 0x21).is_multiple_of(0x1f);
     assert!(
-        frames.iter().any(|f| grease(f.0)),
+        frames.iter().any(|f| is_grease(f.0)),
         "the first DATA frame is padded: {frames:?}"
     );
     let mut expected = Vec::new();
     let mut pad = 0;
     for &(ty, len) in &frames[2..] {
-        if grease(ty) {
+        if is_grease(ty) {
             pad = 9 + len;
             continue;
         }
