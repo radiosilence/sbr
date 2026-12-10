@@ -339,8 +339,8 @@ in flight or a back-off on an error path:
 - XHTTP over HTTP/2 advertises 2 MiB per stream and 4 MiB per connection on iOS/tvOS
   (desktop uses Chrome's 6 MiB and 15 MiB), so with the default three XMUX connections a
   stalled app lets the server park at most 12 MiB per outbound. Response headers are
-  accepted up to 256 KiB, Chrome's advertised limit. `xhttp/h2io.rs` in `sbr-engine` holds
-  the values.
+  capped at 64 KiB there (256 KiB, Chrome's limit, on desktop). `xhttp/h2io.rs` in
+  `sbr-engine` holds the values.
 - `sbr_runtime_stats` reports `phys_footprint` (`TASK_VM_INFO`, the figure jetsam uses)
   and `os_proc_available_memory()` (headroom before the kill) so the app can show them.
 - **Reported:** each UDP session's reader allocates a 64 KiB receive buffer

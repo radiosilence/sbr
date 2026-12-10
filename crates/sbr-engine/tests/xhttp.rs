@@ -609,6 +609,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tap<S> {
 /// sends; no Xray needed.
 #[tokio::test]
 async fn xhttp_h2_chrome_fingerprint() {
+    chrome_fingerprint(false).await;
+}
+
+/// The same, with the server's SETTINGS sent in TLS 1.3 0.5-RTT data, so it
+/// is readable before the client's first write: the SETTINGS ACK must not
+/// join the first record.
+#[tokio::test]
+async fn xhttp_h2_chrome_fingerprint_early_server_settings() {
+    chrome_fingerprint(true).await;
+}
+
+async fn chrome_fingerprint(early_settings: bool) {
+    use std::io::Write as _;
+
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -626,7 +640,8 @@ async fn xhttp_h2_chrome_fingerprint() {
         )
         .unwrap();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    cfg.send_half_rtt_data = early_settings;
+    let cfg = Arc::new(cfg);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
 
@@ -651,10 +666,19 @@ async fn xhttp_h2_chrome_fingerprint() {
         .expect("no connection")
         .unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut s = acceptor
-        .accept(Tap {
-            io: tcp,
-            seen: seen.clone(),
+    let tap = Tap {
+        io: tcp,
+        seen: seen.clone(),
+    };
+    let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tap)
+        .await
+        .unwrap();
+    let mut s = start
+        .into_stream_with(cfg, |conn| {
+            if early_settings {
+                // An empty SETTINGS frame, queued before the handshake runs.
+                conn.writer().write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+            }
         })
         .await
         .unwrap();
@@ -681,6 +705,9 @@ async fn xhttp_h2_chrome_fingerprint() {
     }
     client.abort();
 
+    // A SETTINGS ACK may come before the HEADERS when the server's SETTINGS
+    // arrived early; Chrome's ACK goes wherever its read loop puts it too.
+    frames.retain(|f| !(f.0 == 4 && f.1 & 1 == 1));
     let types: Vec<u8> = frames.iter().map(|f| f.0).collect();
     assert_eq!(types, [4, 8, 1], "SETTINGS, WINDOW_UPDATE, then HEADERS");
     let settings = frames[0]
@@ -721,9 +748,10 @@ async fn xhttp_h2_chrome_fingerprint() {
         .collect::<Vec<_>>()
         .join(",");
 
-    // iOS, tvOS and visionOS keep smaller windows for the extension's memory.
+    // iOS, tvOS and visionOS keep smaller windows and header limit for the
+    // extension's memory.
     let expected = if cfg!(any(target_os = "ios", target_os = "tvos", target_os = "visionos")) {
-        "1:65536;2:0;4:2097152;6:262144|4128769|0|m,a,s,p"
+        "1:65536;2:0;4:2097152;6:65536|4128769|0|m,a,s,p"
     } else {
         "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
     };

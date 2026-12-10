@@ -6,7 +6,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 use bytes::{Buf, Bytes};
 use http2::client::{ResponseFuture, SendRequest};
@@ -25,13 +25,20 @@ use super::super::h2::h2_err;
 /// the server see these values, inside TLS; the frames' sizes are the same.
 const STREAM_WINDOW: u32 = if crate::MOBILE { 2 } else { 6 } * 1024 * 1024;
 const CONN_WINDOW: u32 = if crate::MOBILE { 4 } else { 15 } * 1024 * 1024;
+/// Advertised and enforced on responses: Chrome's 256 KiB, or on mobile
+/// the 64 KiB every other HTTP/2 and HTTP/3 client in sbr accepts.
+const MAX_HEADER_LIST: u32 = if crate::MOBILE {
+    crate::transport::MAX_RESPONSE_HEADERS
+} else {
+    256 * 1024
+};
 
 /// Chrome's HTTP/2 connection as the CDN, a TLS-terminating middlebox or
 /// (through the first records' sizes) a passive observer sees it: Chromium's
 /// `net/http/http_network_session.cc` and `net/spdy`, checked against
 /// Chrome 158. The Akamai-format fingerprint is
 /// `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p` (on mobile
-/// `4:2097152` and `4128769`, from the windows above), and every HEADERS
+/// `4:2097152`, `6:65536` and `4128769`, from the limits above), and every HEADERS
 /// frame carries an exclusive dependency with the weight Chrome gives a
 /// `fetch()` (`Priority: u=1`, weight 220). Chrome makes each new stream
 /// depend on the newest open one; `http2` takes one dependency per
@@ -42,7 +49,7 @@ fn chrome() -> http2::client::Builder {
     b.header_table_size(64 * 1024)
         .enable_push(false)
         .initial_window_size(STREAM_WINDOW)
-        .max_header_list_size(256 * 1024)
+        .max_header_list_size(MAX_HEADER_LIST)
         .initial_connection_window_size(CONN_WINDOW)
         .settings_order(
             SettingsOrder::builder()
@@ -68,15 +75,23 @@ fn chrome() -> http2::client::Builder {
 /// stream as one write, so the preface, SETTINGS and WINDOW_UPDATE share a
 /// TLS record as Chrome's do (`SpdySession::SendInitialData`); `http2`
 /// writes the preface on its own. `flushed` fires once that write is out.
+/// Reads wait for it too: a server SETTINGS already readable (TLS 1.3
+/// 0.5-RTT data) would otherwise put its ACK into that first write.
 struct FirstFlight<S> {
     io: S,
     buf: Option<Vec<u8>>,
     flushed: Option<oneshot::Sender<()>>,
+    reader: Option<Waker>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FirstFlight<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, out)
+        let this = self.get_mut();
+        if this.buf.is_some() {
+            this.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.io).poll_read(cx, out)
     }
 }
 
@@ -126,6 +141,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FirstFlight<S> {
                 b.drain(..n);
             }
             this.buf = None;
+            if let Some(w) = this.reader.take() {
+                w.wake();
+            }
         }
         ready!(Pin::new(&mut this.io).poll_flush(cx))?;
         if let Some(tx) = this.flushed.take() {
@@ -165,6 +183,7 @@ impl H2Conn {
             io: s,
             buf: Some(Vec::with_capacity(128)),
             flushed: Some(flushed),
+            reader: None,
         };
         let (send, mut conn) = chrome().handshake::<_, Bytes>(s).await.map_err(|e| {
             self.dead.store(true, Ordering::Relaxed);
