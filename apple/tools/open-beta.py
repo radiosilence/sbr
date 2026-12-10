@@ -2,18 +2,22 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyjwt[crypto]>=2.8"]
 # ///
-"""Give an uploaded build to the public TestFlight group and submit it for beta review.
+"""Set an uploaded build's "What to Test", give it to the public TestFlight
+group and submit it for beta review.
 
-    uv run apple/tools/open-beta.py <build-number> [what-to-test]
+    uv run apple/tools/open-beta.py [--internal] <build-number> [what-to-test]
 
 Uploading only reaches internal testers. External testers, who join through
 the "open beta" group's public link, get a build only once it is in that group
 and Apple's beta review has passed it, so every upload is handed on here. It
 waits until App Store Connect has processed each build with that number (iOS
 and tvOS share one) and made it available for external testing, sets its
-"What to Test" text (default: the subject of the last commit) and adds it to
-the group. Run again on the same build, it
-changes nothing. Reads APPLE_API_KEY_PATH, APPLE_API_KEY_ID and
+"What to Test" text and adds it to the group. Run again on the same build,
+it changes nothing. The text defaults to `mise run changelog --notes`, the
+shared task from repo-tools: the changelog entries since the latest release,
+or that release's own when nothing is unreleased. With --internal it only
+waits for processing and sets the text, for builds that stay with internal
+testers. Reads APPLE_API_KEY_PATH, APPLE_API_KEY_ID and
 APPLE_API_ISSUER_ID, as the archive does.
 
 SBR_PLATFORMS (`ios`, `tvos` or `ios,tvos`) names the platforms just
@@ -93,15 +97,22 @@ def get(path: str, **query: str) -> list:
 
 
 def main() -> None:
-    if not 2 <= len(sys.argv) <= 3:
+    args = sys.argv[1:]
+    internal = "--internal" in args
+    args = [a for a in args if a != "--internal"]
+    if not 1 <= len(args) <= 2:
         sys.exit(__doc__)
-    build = sys.argv[1]
+    build = args[0]
     notes = (
-        sys.argv[2]
-        if len(sys.argv) == 3
-        else subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True)
-    )
-    notes = re.sub(r"\s*\(#\d+\)$", "", notes.strip())
+        args[1]
+        if len(args) == 2
+        else subprocess.run(
+            ["mise", "run", "-q", "changelog", "--notes"],
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        ).stdout
+    ).strip()
 
     project = (Path(__file__).parent.parent / "App/project.yml").read_text()
     bundle = re.search(r"^ *SBR_BUNDLE_ID: *(\S+)", project, re.MULTILINE)[1]
@@ -160,7 +171,9 @@ def main() -> None:
         if (
             builds
             and not missing
-            and all(p == "VALID" and e in READY for p, e in states.values())
+            and all(
+                p == "VALID" and (internal or e in READY) for p, e in states.values()
+            )
         ):
             break
         waited = time.monotonic() - start
@@ -203,6 +216,9 @@ def main() -> None:
                     }
                 },
             )
+        if internal:
+            print(f"{platform} {build}: What to Test set")
+            continue
         call(
             "POST",
             f"/betaGroups/{group}/relationships/builds",

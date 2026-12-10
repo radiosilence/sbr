@@ -398,15 +398,23 @@ UTC time as `YYYYMMDDHHMM`, because App Store Connect accepts only rising build
 numbers within a version. The export runs with the system `PATH`, since
 Homebrew's `rsync` breaks its copy step.
 
+Every upload's "What to Test" comes from the changelog: `mise run changelog
+--notes`, the shared task from repo-tools, gives the entries since the latest
+release, or that release's own when nothing is unreleased, and says so when
+only internal changes are waiting. CI sets it with `tools/open-beta.py
+--internal <build>` after each upload to internal testers.
+
 An upload reaches internal testers only. `tools/open-beta.py <build>` waits
 until App Store Connect has made that build number available for external
 testing (processing can finish first, and the group refuses a build until
-then), sets its "What to Test" text (the last commit's subject unless given),
-adds it to the "open beta" group, whose public link is how external testers
-join, and submits it for beta review. CI runs it after a release's uploads,
-with `SBR_PLATFORMS=ios,tvos` so it waits for App Store Connect to list both
-before handing either on; after any other upload, run it by hand. The first build of each version waits for Apple's review, usually under
-a day; later builds of the same version are normally approved at once.
+then), sets its "What to Test" text (the changelog's unless given), adds it to
+the "open beta" group, whose public link is how external testers join, and
+submits it for beta review. CI runs it after a release's uploads, with
+`SBR_PLATFORMS=ios,tvos` so it waits for App Store Connect to list both before
+handing either on; after any other upload, run it by hand or run the TestFlight
+workflow with `public` ticked. The first build of each version waits for
+Apple's review, usually under a day; later builds of the same version are
+normally approved at once.
 
 ## App Store
 
