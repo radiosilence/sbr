@@ -45,7 +45,7 @@ wget -O /etc/apk/keys/sbr.pem https://sbr.blit.cc/openwrt/sbr.pem
 echo "https://sbr.blit.cc/openwrt/apk/$cpu/packages.adb" &gt;&gt; /etc/apk/repositories.d/customfeeds.list
 apk update
 apk add sbr</pre>
-<p>The feeds hold only the latest release, so <code>opkg update &amp;&amp; opkg upgrade sbr</code> or <code>apk update &amp;&amp; apk upgrade sbr</code> moves to it. The package pulls in <code>kmod-tun</code> and installs <code>/usr/bin/sbr</code> and the service <code>/etc/init.d/sbr</code>, enabled. A router that cannot reach the feed can install the <code>sbr-openwrt-*</code> package from the <a href="https://github.com/radiosilence/sbr/releases/latest">latest release</a> instead.</p>
+<p>The feeds hold only the latest release, so <code>opkg update &amp;&amp; opkg upgrade sbr</code> or <code>apk update &amp;&amp; apk upgrade sbr</code> moves to it. The package pulls in <code>kmod-tun</code> and installs <code>/usr/bin/sbr</code> and the service <code>/etc/init.d/sbr</code>, enabled. A router that cannot reach the feed can install the <code>sbr-openwrt-*</code> package from the <a href="https://github.com/radiosilence/sbr/releases/latest">latest release</a> instead; apk wants <code>--allow-untrusted</code> for it unless the key above is installed.</p>
 
 <h2>configure</h2>
 <p>The configuration is a sing-box profile at <code>/etc/sbr/config.json</code>, and the service starts once it exists:</p>
