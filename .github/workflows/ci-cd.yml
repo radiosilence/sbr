@@ -511,8 +511,10 @@ jobs:
 
   # Installs from the feeds as docs/openwrt.md does, in OpenWrt's own images
   # on a runner of the feed's CPU: from the opkg feed into 24.10 and the apk
-  # one into 25.12, pulling `kmod-tun` from OpenWrt's feeds. There are no
-  # 32-bit ARM runners, so the ARMv7 feed is only built.
+  # one into 25.12, pulling `kmod-tun` from OpenWrt's feeds. arm64 also
+  # installs into 21.02, which GL.iNet's firmware is built on, with its
+  # feeds pointed at OpenWrt's archive, where the release has moved. There
+  # are no 32-bit ARM runners, so the ARMv7 feed is only built.
   openwrt-install:
     name: OpenWrt install (${{ matrix.cpu }})
     runs-on: ${{ matrix.runner }}
@@ -528,9 +530,11 @@ jobs:
           - cpu: arm64
             runner: ubuntu-24.04-arm
             image: aarch64_generic
+            legacy: aarch64_cortex-a53
     env:
       CPU: ${{ matrix.cpu }}
       IMAGE: openwrt/rootfs:${{ matrix.image }}
+      LEGACY: ${{ matrix.legacy && format('openwrt/rootfs:{0}-openwrt-21.02', matrix.legacy) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -544,6 +548,12 @@ jobs:
             "$IMAGE-openwrt-24.10" sh /openwrt/test-feed.sh opkg "http://127.0.0.1:8000/opkg/$CPU" /feed/sbr.pub
           docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" \
             "$IMAGE-openwrt-25.12" sh /openwrt/test-feed.sh apk "http://127.0.0.1:8000/apk/$CPU" /feed/sbr.pem
+          if [ -n "$LEGACY" ]; then
+            docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" "$LEGACY" sh -euc '
+              sed -i "s#https://downloads.openwrt.org/releases/21.02-SNAPSHOT#https://archive.openwrt.org/releases/21.02.7#" /etc/opkg/distfeeds.conf
+              sh /openwrt/test-feed.sh opkg "http://127.0.0.1:8000/opkg/$0" /feed/sbr.pub
+            ' "$CPU"
+          fi
 
   # The one status a ruleset needs to require.
   checks:
