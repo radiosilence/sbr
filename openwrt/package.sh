@@ -43,19 +43,32 @@ for tarball in "$dist"/sbr-linux-*.tar.gz; do
 	cp "$here/sbr.init" "$stage/data/etc/init.d/sbr"
 	chmod 755 "$stage/data/usr/bin/sbr" "$stage/data/etc/init.d/sbr"
 
+	# IPKG_INSTROOT is set when installing into an image rather than onto
+	# the running router, where uname names the machine building the image;
+	# PKG_UPGRADE when opkg replaces the package. An upgrade leaves the
+	# service as it was, restarting sbr only if it is running.
 	cat > "$stage/preinst" << EOF
 #!/bin/sh
+[ -n "\${IPKG_INSTROOT:-}" ] && exit 0
 case "\$(uname -m)" in
 $machines) exit 0 ;;
 esac
 echo "this sbr package is for $cpu, not \$(uname -m)" >&2
 exit 1
 EOF
-	# IPKG_INSTROOT is set when installing into an image rather than onto
-	# the running router; PKG_UPGRADE when opkg replaces the package.
+	cat > "$stage/postupgrade" << 'EOF'
+#!/bin/sh
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+pidof sbr > /dev/null && /etc/init.d/sbr restart
+exit 0
+EOF
 	cat > "$stage/postinst" << 'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
+if [ "${PKG_UPGRADE:-}" = 1 ]; then
+	pidof sbr > /dev/null && /etc/init.d/sbr restart
+	exit 0
+fi
 /etc/init.d/sbr enable
 /etc/init.d/sbr restart
 exit 0
@@ -68,7 +81,7 @@ EOF
 /etc/init.d/sbr disable
 exit 0
 EOF
-	chmod 755 "$stage/preinst" "$stage/postinst" "$stage/prerm"
+	chmod 755 "$stage/preinst" "$stage/postinst" "$stage/postupgrade" "$stage/prerm"
 
 	dir=$out/$format/$cpu
 	mkdir -p "$dir"
@@ -106,7 +119,7 @@ Installed-Size: $(($(cat "$stage/data/usr/bin/sbr" "$stage/data/etc/init.d/sbr" 
 			--info "description:$description" --info "license:MIT OR Apache-2.0" \
 			--info url:https://sbr.blit.cc --info depends:kmod-tun \
 			--script "pre-install:$stage/preinst" --script "pre-upgrade:$stage/preinst" \
-			--script "post-install:$stage/postinst" --script "post-upgrade:$stage/postinst" \
+			--script "post-install:$stage/postinst" --script "post-upgrade:$stage/postupgrade" \
 			--script "pre-deinstall:$stage/prerm" \
 			--files "$stage/data" --output "$dir/sbr-$version.apk"
 		# The package was signed a moment ago with a key this machine does

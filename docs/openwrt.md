@@ -35,7 +35,7 @@ apk update
 apk add sbr
 ```
 
-The feeds' indexes are signed, with the keys in this repository's `openwrt/keys/`, and hold only the latest release, so `opkg update && opkg upgrade sbr` or `apk update && apk upgrade sbr` moves to it. The package depends on `kmod-tun` and installs `/usr/bin/sbr` and the procd service `/etc/init.d/sbr`, enabled. Each release also carries the packages as `sbr-openwrt-<cpu>.ipk` and `.apk`, for a router that cannot reach the feed (apk wants `--allow-untrusted` for one unless the key above is installed), and the bare binary as `sbr-linux-<cpu>.tar.gz`.
+The feeds' indexes are signed, with the keys in this repository's `openwrt/keys/`, and hold only the latest release, so `opkg update && opkg upgrade sbr` or `apk update && apk upgrade sbr` moves to it. The package depends on `kmod-tun` and installs `/usr/bin/sbr` and the procd service `/etc/init.d/sbr`, enabled. An upgrade leaves the service enabled or disabled as it was, and restarts sbr only if it was running. Each release also carries the packages as `sbr-openwrt-<cpu>.ipk` and `.apk`, for a router that cannot reach the feed (apk wants `--allow-untrusted` for one unless the key above is installed), and the bare binary as `sbr-linux-<cpu>.tar.gz`.
 
 The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.json` validates it, and the service starts once it exists:
 
@@ -44,7 +44,7 @@ The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.
 logread -e sbr
 ```
 
-procd starts sbr again if it exits, and `/etc/init.d/sbr reload` restarts it only when the configuration has changed. Relative paths in the configuration, such as `cache_file`, resolve against `/etc/sbr`, which is on flash. With `store_fakeip`, sbr rewrites the cache file as new names are looked up; on a router with raw flash rather than eMMC, put `cache_file` under `/tmp`, which is RAM, at the cost of forgetting selections and fake addresses at reboot.
+procd starts sbr again five seconds after it exits, however often it does, and `/etc/init.d/sbr reload` restarts it only when the configuration has changed. Relative paths in the configuration, such as `cache_file`, resolve against `/etc/sbr`, which is on flash. With `store_fakeip`, sbr rewrites the cache file as new names are looked up; on a router with raw flash rather than eMMC, put `cache_file` under `/tmp`, which is RAM, at the cost of forgetting selections and fake addresses at reboot.
 
 ## A proxy for devices that choose it
 
