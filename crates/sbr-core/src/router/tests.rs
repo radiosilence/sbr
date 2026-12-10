@@ -237,7 +237,7 @@ fn local_binary_rule_set() {
     assert_eq!(r.route(&meta("www.bin.test", 443)), go(2));
     assert_eq!(r.route(&meta("203.0.113.9", 443)), go(2));
     assert_eq!(r.route(&meta("x.test", 443)), go(0));
-    assert_eq!(r.rules_info()[0].payload, "rule_set=b");
+    assert_eq!(r.rule_info(0).unwrap().payload, "rule_set=b");
 }
 
 /// DNS rules compiled through `Matcher` (what sbr-dns does).

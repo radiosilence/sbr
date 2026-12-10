@@ -128,7 +128,7 @@ impl FakeIp {
         let _ = self.observer.set(Box::new(f));
     }
 
-    /// Drop every mapping and start the ranges again (`/cache/fakeip/flush`).
+    /// Drop every mapping and start the ranges again.
     pub fn reset(&self) {
         let mut s = self.state.write().unwrap();
         *s = State::default();
