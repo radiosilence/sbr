@@ -90,7 +90,7 @@ impl Https {
         if alpn.as_deref() != Some(b"h2") {
             return Err(io::Error::other("DoH server did not negotiate HTTP/2"));
         }
-        // h2's default header limit is 16 MiB; a DNS answer's headers are tiny.
+        // http2's default header limit is 16 MiB; a DNS answer's headers are tiny.
         let (send, conn) = http2::client::Builder::new()
             .max_header_list_size(16 * 1024)
             .handshake(stream)

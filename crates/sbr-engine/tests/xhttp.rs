@@ -708,7 +708,7 @@ async fn xhttp_h2_chrome_fingerprint() {
     assert_eq!(dep >> 31, 1, "exclusive");
     assert_eq!(dep & 0x7fff_ffff, 0, "depends on stream 0");
     assert_eq!(p[4] as u32 + 1, 220, "weight of a fetch() at u=1");
-    let fields: Vec<(String, String)> = hpack::Decoder::new()
+    let fields: Vec<(String, String)> = loona_hpack::Decoder::new()
         .decode(&p[5..])
         .unwrap()
         .into_iter()
@@ -721,10 +721,13 @@ async fn xhttp_h2_chrome_fingerprint() {
         .collect::<Vec<_>>()
         .join(",");
 
-    assert_eq!(
-        format!("{settings}|{window}|0|{pseudo}"),
+    // iOS, tvOS and visionOS keep smaller windows for the extension's memory.
+    let expected = if cfg!(any(target_os = "ios", target_os = "tvos", target_os = "visionos")) {
+        "1:65536;2:0;4:2097152;6:262144|4128769|0|m,a,s,p"
+    } else {
         "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
-    );
+    };
+    assert_eq!(format!("{settings}|{window}|0|{pseudo}"), expected);
     let names: Vec<&str> = fields
         .iter()
         .map(|(k, _)| k.as_str())

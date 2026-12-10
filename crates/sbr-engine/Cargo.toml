@@ -62,7 +62,7 @@ libc = "0.2"
 
 [dev-dependencies]
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
-hpack = "0.3"
+loona-hpack = "0.4.3"
 serde_json.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["full", "test-util"] }

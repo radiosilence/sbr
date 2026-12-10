@@ -18,27 +18,32 @@ use tracing::debug;
 use super::super::ServerDialer;
 use super::super::h2::h2_err;
 
+/// Chrome's windows: 6 MiB per stream and 15 MiB per connection. iOS, tvOS
+/// and visionOS keep 2 MiB and 4 MiB, because a server can park a whole
+/// connection window unread while the app stalls, XMUX opens several
+/// connections, and the extension is killed at about 50 MB. Only the CDN and
+/// the server see these values, inside TLS; the frames' sizes are the same.
+const STREAM_WINDOW: u32 = if crate::MOBILE { 2 } else { 6 } * 1024 * 1024;
+const CONN_WINDOW: u32 = if crate::MOBILE { 4 } else { 15 } * 1024 * 1024;
+
 /// Chrome's HTTP/2 connection as the CDN, a TLS-terminating middlebox or
 /// (through the first records' sizes) a passive observer sees it: Chromium's
 /// `net/http/http_network_session.cc` and `net/spdy`, checked against
 /// Chrome 158. The Akamai-format fingerprint is
-/// `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`, and every HEADERS
+/// `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p` (on mobile
+/// `4:2097152` and `4128769`, from the windows above), and every HEADERS
 /// frame carries an exclusive dependency with the weight Chrome gives a
 /// `fetch()` (`Priority: u=1`, weight 220). Chrome makes each new stream
 /// depend on the newest open one; `http2` takes one dependency per
 /// connection, so streams opened while another is open still depend on 0.
-///
-/// The windows are Chrome's too, on iOS as well: a smaller window there
-/// would set the extension's connections apart from Chrome's. A server can
-/// park up to 15 MiB unread per connection while the app stalls.
 fn chrome() -> http2::client::Builder {
     use http2::frame::{PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
     let mut b = http2::client::Builder::new();
     b.header_table_size(64 * 1024)
         .enable_push(false)
-        .initial_window_size(6 * 1024 * 1024)
+        .initial_window_size(STREAM_WINDOW)
         .max_header_list_size(256 * 1024)
-        .initial_connection_window_size(15 * 1024 * 1024)
+        .initial_connection_window_size(CONN_WINDOW)
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -85,6 +90,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FirstFlight<S> {
             }
             None => Pin::new(&mut this.io).poll_write(cx, data),
         }
+    }
+
+    // Vectored, so a DATA frame's header and payload share a TLS record.
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match &mut this.buf {
+            Some(b) => {
+                let n = bufs.iter().map(|s| s.len()).sum();
+                for s in bufs {
+                    b.extend_from_slice(s);
+                }
+                Poll::Ready(Ok(n))
+            }
+            None => Pin::new(&mut this.io).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
