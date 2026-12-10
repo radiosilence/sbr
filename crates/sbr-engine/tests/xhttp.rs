@@ -731,7 +731,8 @@ fn sealed_records(raw: &[u8]) -> Vec<usize> {
 }
 
 async fn chrome_fingerprint(early_settings: bool) {
-    let (mut s, seen, client) = raw_h2_server("packet-up", early_settings, |_| async {}).await;
+    // The client keeps its stream, and the engine with it, until the end.
+    let (mut s, seen, client) = raw_h2_server("packet-up", early_settings, |_s| std::future::pending()).await;
 
     let mut preface = [0u8; 24];
     s.read_exact(&mut preface).await.unwrap();
@@ -839,20 +840,20 @@ async fn chrome_fingerprint(early_settings: bool) {
 /// XHTTP uploads are framed as Chrome 158's (captured from a `fetch()` POST
 /// and a streaming upload): DATA payloads of at most 16375 bytes, and each
 /// frame after the first flight in TLS records of its own, so a full DATA
-/// frame is one 16 KiB record with its header. Writes smaller than a frame
-/// fill frames until a flush.
+/// frame is one 16 KiB record with its header. Bulk writes fill frames
+/// across write boundaries; a short write is sent without a flush.
 #[tokio::test]
 async fn xhttp_h2_upload_records_are_chromes() {
     const BULK: usize = 40_000;
     let (mut s, seen, client) = raw_h2_server("stream-one", false, |mut s| async move {
+        // No flushes: a short write goes out by itself.
         s.write_all(&[0x55; 3000]).await.unwrap();
-        s.flush().await.unwrap();
         // Relay-sized writes, as iOS reads them: full frames, no small
-        // frame after each write.
+        // frame after each write, and the last short write carries the
+        // held tail.
         for chunk in [0x66u8; BULK].chunks(16 * 1024) {
             s.write_all(chunk).await.unwrap();
         }
-        s.flush().await.unwrap();
         std::future::pending::<()>().await;
     })
     .await;
@@ -877,7 +878,14 @@ async fn xhttp_h2_upload_records_are_chromes() {
 
     let data: Vec<usize> = frames.iter().filter(|f| f.0 == 0).map(|f| f.1).collect();
     assert!(data.iter().all(|&n| n <= 16375), "DATA frames: {data:?}");
-    assert_eq!(data[1..], [16375, 16375, BULK - 2 * 16375], "DATA frames: {data:?}");
+    // Every frame but the last is full, however the writes were timed
+    // against the stream's flow-control grants.
+    let (last, full) = data.split_last().unwrap();
+    assert!(
+        full.iter().all(|&n| n == 16375) && *last <= 16375,
+        "DATA frames: {data:?}"
+    );
+    assert!(full.len() >= 2, "DATA frames: {data:?}");
     // After the encrypted Finished and the first flight (SETTINGS and
     // WINDOW_UPDATE), one record per frame: its header and payload plus the
     // content type and tag.

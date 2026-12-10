@@ -323,9 +323,9 @@ impl H2Send {
     }
 
     /// Sends what `pending` holds as the window allows. With a DATA cap and
-    /// without `all`, a tail shorter than one frame waits for more bytes or a
-    /// flush, so a run of writes goes out as full frames, as a browser sends
-    /// a request body, rather than each write ending in a small frame.
+    /// without `all`, a tail shorter than one frame stays for the next write,
+    /// so a run of bulk writes goes out as full frames, as a browser sends a
+    /// request body, rather than each write ending in a small frame.
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>, all: bool) -> Poll<io::Result<()>> {
         while !self.pending.is_empty() {
             if !all && self.max_data != usize::MAX && self.pending.len() < self.max_data {
@@ -361,7 +361,11 @@ impl AsyncWrite for H2Send {
         }
         let n = buf.len().min(MAX_WRITE);
         this.pending.extend_from_slice(&buf[..n]);
-        if let Poll::Ready(Err(e)) = this.poll_flush_pending(cx, false) {
+        // Only a write of at least one frame (a bulk upload) leaves its tail
+        // for the next one; anything shorter goes out whole, held tail
+        // included, so a writer that then waits for a reply without
+        // flushing is not stranded.
+        if let Poll::Ready(Err(e)) = this.poll_flush_pending(cx, n < this.max_data) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
