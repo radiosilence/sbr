@@ -837,10 +837,10 @@ async fn chrome_fingerprint(early_settings: bool) {
     assert_eq!(sealed[1], 24 + 9 + 24 + 9 + 4 + 17, "records: {sealed:?}");
 }
 
-/// A frame type reserved for greasing HTTP/2 (`0x1f * N + 0x21`), which
+/// A frame type set aside for greasing HTTP/2 (`0x0b + 0x1f * N`), which
 /// XHTTP uploads use for padding.
 fn is_grease(ty: u8) -> bool {
-    ty >= 0x21 && (ty - 0x21).is_multiple_of(0x1f)
+    ty >= 0x0b && (ty - 0x0b).is_multiple_of(0x1f)
 }
 
 /// packet-up pads the POSTs that carry the start of the proxied connection,
@@ -848,11 +848,13 @@ fn is_grease(ty: u8) -> bool {
 #[tokio::test]
 async fn xhttp_h2_packet_up_pads_only_the_first_posts() {
     const POSTS: usize = 12;
+    // Each write waits for the previous POST's answer, so each is a POST.
+    let answered = Arc::new(tokio::sync::Notify::new());
+    let next = answered.clone();
     let (mut s, _seen, client) = raw_h2_server("packet-up", false, |mut s| async move {
-        // Further apart than the 30 ms between POSTs, so each write is one.
         for _ in 0..POSTS {
             s.write_all(&[0x55; 60]).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            next.notified().await;
         }
         std::future::pending::<()>().await;
     })
@@ -880,6 +882,7 @@ async fn xhttp_h2_packet_up_pads_only_the_first_posts() {
                     f.push(0x88);
                     s.write_all(&f).await.unwrap();
                     s.flush().await.unwrap();
+                    answered.notify_one();
                 }
             }
         }

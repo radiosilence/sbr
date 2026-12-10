@@ -171,10 +171,12 @@ impl FramePos {
     }
 }
 
-/// HTTP/2 frame types reserved for greasing (`0x1f * N + 0x21`), which no
-/// extension will be assigned. A receiver discards a frame of a type it does
-/// not know (RFC 9113, 5.5), and such a frame is not flow-controlled.
-const GREASE_TYPES: [u8; 8] = [0x21, 0x40, 0x5f, 0x7e, 0x9d, 0xbc, 0xdb, 0xfa];
+/// The HTTP/2 frame types draft-bishop-httpbis-grease sets aside for
+/// greasing (`0x0b + 0x1f * N`), the values Chromium picks its own GREASE
+/// frames from. No RFC reserves them, but none is assigned. A receiver
+/// discards a frame of a type it does not know (RFC 9113, 5.5), and such a
+/// frame is not flow-controlled.
+const GREASE_TYPES: [u8; 8] = [0x0b, 0x2a, 0x49, 0x68, 0x87, 0xa6, 0xc5, 0xe4];
 /// DATA frames padded at the start of each XHTTP upload: Vision's
 /// `NumberOfPacketToFilter`. packet-up pads its first this many POSTs.
 pub const PADDED_FRAMES: u8 = 8;
@@ -195,6 +197,10 @@ type PadStreams = Arc<Mutex<HashMap<u32, u8>>>;
 /// for a frame under 900 bytes the DATA and padding payloads come to 900 to
 /// 1399 bytes, and a longer frame grows by 9 to 264. Only the server (or the
 /// CDN) sees the extra frame, inside TLS, and discards it.
+///
+/// The padding hides a frame only when the TLS stream takes both in one
+/// write. Under backpressure it may take part of them, and the rest of the
+/// frame is then sealed in a record of its own.
 #[derive(Default)]
 struct Padding {
     /// The frame to write ahead of the current one, and how much of it is
@@ -208,22 +214,23 @@ struct Padding {
 
 impl Padding {
     /// Looks at the header of the frame about to be written, and queues the
-    /// padding frame for it if it gets one.
-    fn next_frame(&mut self, head: &[u8; 9]) {
+    /// padding frame for it if it gets one. Without `vectored` the padding
+    /// could not share the frame's record, so none is queued, but the
+    /// streams are still counted down.
+    fn next_frame(&mut self, head: &[u8; 9], vectored: bool) {
         self.decided = true;
         let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
         let (ty, end_stream) = (head[3], head[4] & 1 == 1);
         let sid = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+        // DATA, or RST_STREAM ending an upload early.
+        if ty != 0 && ty != 3 {
+            return;
+        }
         {
             let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-            match ty {
-                0 => {}
-                // RST_STREAM: the upload ends here.
-                3 => {
-                    streams.remove(&sid);
-                    return;
-                }
-                _ => return,
+            if ty == 3 {
+                streams.remove(&sid);
+                return;
             }
             let Some(count) = streams.get_mut(&sid) else {
                 return;
@@ -232,6 +239,9 @@ impl Padding {
             if end_stream || *count == PADDED_FRAMES {
                 streams.remove(&sid);
             }
+        }
+        if !vectored {
+            return;
         }
         let pad = if len < 900 {
             900 + fastrand::usize(..500) - len
@@ -306,13 +316,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
             }
             return Poll::Ready(Ok(n));
         }
-        // Padding is only worth it when it shares the frame's record.
         if !this.pad.decided
             && this.frame.is_start()
-            && this.io.is_write_vectored()
             && let Some(head) = frame_head(bufs)
         {
-            this.pad.next_frame(&head);
+            this.pad.next_frame(&head, this.io.is_write_vectored());
         }
         let mut left = this.frame.limit(bufs);
         let mut frame = [io::IoSlice::new(&[]); 64];
@@ -372,12 +380,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
                 w.wake();
             }
         }
-        // Padding not yet started is dropped; part of one is finished, so
-        // the stream stays at a frame boundary.
-        if this.pad.sent == 0 {
-            this.pad.frame.clear();
-        }
-        while !this.pad.pending().is_empty() {
+        // Part of a padding frame is finished, so the stream stays at a frame
+        // boundary. One not yet started waits for its DATA frame's write.
+        while this.pad.sent > 0 {
             let n = ready!(Pin::new(&mut this.io).poll_write(cx, this.pad.pending()))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
@@ -657,11 +662,11 @@ mod tests {
     #[test]
     fn a_marked_uploads_first_frames_are_padded() {
         let mut p = Padding::default();
-        p.next_frame(&head(0, 0, 1, 80));
+        p.next_frame(&head(0, 0, 1, 80), true);
         assert!(p.frame.is_empty(), "stream 1 is not marked");
         mark(&p, 3);
         for _ in 0..PADDED_FRAMES {
-            p.next_frame(&head(0, 0, 3, 80));
+            p.next_frame(&head(0, 0, 3, 80), true);
             let payloads = 80 + p.frame.len() - 9;
             assert!((900..1400).contains(&payloads), "payloads {payloads}");
             assert!(GREASE_TYPES.contains(&p.frame[3]));
@@ -669,8 +674,19 @@ mod tests {
             assert_eq!(frames(&p.frame), [(p.frame[3], p.frame.len() - 9)]);
             p.frame.clear();
         }
-        p.next_frame(&head(0, 0, 3, 80));
+        p.next_frame(&head(0, 0, 3, 80), true);
         assert!(p.frame.is_empty(), "past the padded frames");
+        assert!(p.streams.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_vectored_writes_nothing_is_padded_but_streams_count_down() {
+        let mut p = Padding::default();
+        mark(&p, 1);
+        for _ in 0..PADDED_FRAMES {
+            p.next_frame(&head(0, 0, 1, 80), false);
+            assert!(p.frame.is_empty());
+        }
         assert!(p.streams.lock().unwrap().is_empty());
     }
 
@@ -678,10 +694,10 @@ mod tests {
     fn long_frames_get_less_and_full_ones_none() {
         let mut p = Padding::default();
         mark(&p, 1);
-        p.next_frame(&head(0, 0, 1, 2000));
+        p.next_frame(&head(0, 0, 1, 2000), true);
         assert!((9..9 + 256).contains(&p.frame.len()), "{}", p.frame.len());
         p.frame.clear();
-        p.next_frame(&head(0, 0, 1, MAX_DATA));
+        p.next_frame(&head(0, 0, 1, MAX_DATA), true);
         assert!(p.frame.is_empty(), "a full frame fills its record");
     }
 
@@ -689,15 +705,15 @@ mod tests {
     fn end_stream_and_reset_end_an_uploads_padding() {
         let mut p = Padding::default();
         mark(&p, 3);
-        p.next_frame(&head(0, 1, 3, 80));
+        p.next_frame(&head(0, 1, 3, 80), true);
         assert!(!p.frame.is_empty(), "the last frame is padded");
         p.frame.clear();
-        p.next_frame(&head(0, 0, 3, 80));
+        p.next_frame(&head(0, 0, 3, 80), true);
         assert!(p.frame.is_empty());
         mark(&p, 5);
-        p.next_frame(&head(3, 0, 5, 4));
+        p.next_frame(&head(3, 0, 5, 4), true);
         assert!(p.frame.is_empty(), "RST_STREAM is not padded");
-        p.next_frame(&head(0, 0, 5, 80));
+        p.next_frame(&head(0, 0, 5, 80), true);
         assert!(p.frame.is_empty());
         assert!(p.streams.lock().unwrap().is_empty());
     }
