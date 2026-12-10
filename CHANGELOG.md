@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.2
+
+### Security
+
+- **XHTTP pads the start of each upload.** Over HTTP/2, the first eight DATA frames of each upload (in packet-up, the session's first eight POSTs) share their TLS record with a frame of an unassigned HTTP/2 type, which the server or CDN discards, so the outer records no longer give away the sizes of the proxied connection's TLS handshake records. Lengths follow Vision's. Only uploads are padded; the server's replies are not, because Xray does not pad them.
+
 ## 0.12.1
 
 ### Security
