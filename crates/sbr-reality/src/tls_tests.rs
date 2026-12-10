@@ -505,3 +505,141 @@ async fn ja3_ja4_match_the_real_browsers() {
     assert_eq!(ja4(&ff), "t13d1715h2_5b57614c22b0_a54fffd0eb61");
     assert_eq!(ja3(&ff, false), "7704a11cf87dfcf33080b90ce11d5527");
 }
+
+// ---- ECH ---------------------------------------------------------------------
+
+/// The first ClientHello [`connect_tls_ech`] sends.
+async fn ech_hello_of(cfg: &TlsConfig, ech: &EchConfigList) -> Vec<u8> {
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let (cfg, ech) = (cfg.clone(), ech.clone());
+    let task = tokio::spawn(async move { connect_tls_ech(client_io, &cfg, &ech).await.err() });
+    let mut hdr = [0u8; 5];
+    server_io.read_exact(&mut hdr).await.unwrap();
+    let mut msg = vec![0u8; u16::from_be_bytes([hdr[3], hdr[4]]) as usize];
+    server_io.read_exact(&mut msg).await.unwrap();
+    drop(server_io);
+    assert!(task.await.unwrap().is_some());
+    msg
+}
+
+fn sni(exts: &[(u16, Vec<u8>)]) -> Option<String> {
+    let (_, b) = exts.iter().find(|e| e.0 == 0)?;
+    Some(String::from_utf8(b[5..].to_vec()).unwrap())
+}
+
+/// With a real ECH config the outer ClientHello is the profile's own hello
+/// with the public name as SNI: the JA4 pins of
+/// `ja3_ja4_match_the_real_browsers` hold. The payload decrypts (as a
+/// client-facing server would, with the AAD of RFC 9849 §5.2) to an
+/// EncodedClientHelloInner carrying the real name, padded as the browser
+/// pads it, whose compressed extensions are all in the outer hello in order.
+#[tokio::test]
+async fn ech_outer_hello_is_the_browser_hello() {
+    use rustls::crypto::hpke::{EncapsulatedSecret, Hpke};
+    let suite: &dyn Hpke = rustls::crypto::aws_lc_rs::hpke::DH_KEM_X25519_HKDF_SHA256_AES_128;
+    let (pk, sk) = suite.generate_key_pair().unwrap();
+    let config = crate::ech::tests::config(0x42, 0x0020, &pk.0, &[(1, 1)], 0, "public.test", &[]);
+    let ech_list = crate::ech::tests::list(std::slice::from_ref(&config));
+    let pki = pki();
+    let mut cfg = client(Fingerprint::Chrome, &pki);
+    cfg.server_name = ServerName::try_from("inner.test").unwrap();
+
+    for (fp, pin) in [
+        (Fingerprint::Chrome, "t13d1517h2_8daaf6152771_cb7bf5808d99"),
+        (Fingerprint::Firefox, "t13d1715h2_5b57614c22b0_a54fffd0eb61"),
+    ] {
+        cfg.fingerprint = fp;
+        let ech = EchConfigList::parse(&ech_list, fp).unwrap();
+        let outer = ech_hello_of(&cfg, &ech).await;
+        assert_eq!(ja4(&outer), pin, "{fp:?}");
+        let grease = hello_of(&cfg).await;
+        assert_eq!(ja3(&outer, true), ja3(&grease, true), "{fp:?}");
+        let (_, exts) = parse(&outer);
+        assert_eq!(sni(&exts).as_deref(), Some("public.test"), "{fp:?}");
+        assert!(
+            !outer.windows(10).any(|w| w == b"inner.test"),
+            "{fp:?}: real name in the clear"
+        );
+
+        // ECHClientHello (outer): type, suite, config_id, enc, payload.
+        let (_, body) = exts.iter().find(|e| e.0 == 0xfe0d).unwrap();
+        assert_eq!(&body[..6], &[0, 0, 1, 0, 1, 0x42]);
+        let enc_len = u16::from_be_bytes([body[6], body[7]]) as usize;
+        assert_eq!(enc_len, 32);
+        let enc = &body[8..8 + enc_len];
+        let payload = &body[8 + enc_len + 2..];
+        let range = crate::ech::extension_range(&outer, 0xfe0d).unwrap();
+        let mut aad = outer.clone();
+        aad[range.end - payload.len()..range.end].fill(0);
+        let mut info = b"tls ech\0".to_vec();
+        info.extend_from_slice(&config);
+        let encoded = suite
+            .open(&EncapsulatedSecret(enc.to_vec()), &info, &aad[4..], payload, &sk)
+            .unwrap();
+
+        match fp {
+            Fingerprint::Firefox => assert_eq!(encoded.len() % 32, 31),
+            _ => {
+                assert_eq!(encoded.len() % 32, 0);
+                // Within the payload lengths Chrome's own GREASE ECH uses.
+                assert!([128, 160, 192, 224].contains(&encoded.len()), "{}", encoded.len());
+            }
+        }
+        // EncodedClientHelloInner: an empty session id, then zeros after the hello.
+        let mut m = vec![1, 0, 0, 0];
+        m.extend_from_slice(&encoded);
+        let p = 2 + 32;
+        assert_eq!(encoded[p], 0, "session id must be empty");
+        let (suites, inner_exts) = {
+            let n = u16::from_be_bytes([encoded[p + 1], encoded[p + 2]]) as usize;
+            let mut q = p + 3 + n + 2;
+            let ext_len = u16::from_be_bytes([encoded[q], encoded[q + 1]]) as usize;
+            q += 2 + ext_len;
+            assert!(encoded[q..].iter().all(|&b| b == 0), "padding must be zeros");
+            let hello_len = q as u32;
+            m[1..4].copy_from_slice(&hello_len.to_be_bytes()[1..]);
+            m.truncate(4 + q);
+            parse(&m)
+        };
+        assert_eq!(sni(&inner_exts).as_deref(), Some("inner.test"));
+        assert_eq!(inner_exts.iter().find(|e| e.0 == 0xfe0d).unwrap().1, [1]);
+        let versions = &inner_exts.iter().find(|e| e.0 == 0x002b).unwrap().1;
+        assert!(
+            !u16s(&versions[1..]).contains(&0x0303),
+            "inner hello offers TLS 1.3 only"
+        );
+        let compressed = u16s(&inner_exts.iter().find(|e| e.0 == 0xfd00).unwrap().1[1..]);
+        for tls12_only in [0x0017, 0xff01, 0x000b, 0x0023] {
+            assert!(
+                inner_exts.iter().all(|e| e.0 != tls12_only) && !compressed.contains(&tls12_only),
+                "{fp:?}: {tls12_only:#06x} in the inner hello"
+            );
+        }
+        if fp == Fingerprint::Chrome {
+            assert!(suites.iter().all(|&s| is_grease(s) || s >> 8 == 0x13));
+            // BoringSSL compresses both GREASE extensions.
+            assert_eq!(compressed.iter().filter(|&&t| is_grease(t)).count(), 2);
+        } else {
+            // NSS keeps the outer suites and puts the inner ECH extension first.
+            assert!(suites.iter().any(|&s| s >> 8 == 0xc0));
+            assert_eq!(inner_exts[0].0, 0xfe0d);
+        }
+        let refs = &inner_exts.iter().find(|e| e.0 == 0xfd00).unwrap().1;
+        let refs = u16s(&refs[1..]);
+        assert!(refs.contains(&0x0033) && !refs.contains(&0xfe0d));
+        let outer_order: Vec<u16> = exts.iter().map(|e| e.0).filter(|t| refs.contains(t)).collect();
+        assert_eq!(outer_order, refs, "compressed extensions follow the outer order");
+    }
+
+    let chrome = EchConfigList::parse(&ech_list, Fingerprint::Chrome).unwrap();
+    cfg.fingerprint = Fingerprint::Firefox;
+    let (io, _server) = tokio::io::duplex(1024);
+    let err = connect_tls_ech(io, &cfg, &chrome).await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    cfg.fingerprint = Fingerprint::Safari;
+    let ech = EchConfigList::parse(&ech_list, Fingerprint::Safari).unwrap();
+    let (io, _server) = tokio::io::duplex(1024);
+    let err = connect_tls_ech(io, &cfg, &ech).await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+}

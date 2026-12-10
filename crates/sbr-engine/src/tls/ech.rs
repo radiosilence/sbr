@@ -1,4 +1,4 @@
-//! Where a rustls client's ECHConfigList comes from (sing-box
+//! Where an outbound's ECHConfigList comes from (sing-box
 //! `common/tls/ech.go`): `config` / `config_path`, else the `ech` SvcParam
 //! of the HTTPS record for `query_server_name` (or the TLS server name),
 //! asked of the DNS router so it follows the config's DNS servers and rules,
@@ -158,11 +158,16 @@ pub fn config_list_pem(pem: &[u8]) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| bad())
 }
 
-/// The `retry_configs` of a handshake error, encoded as an ECHConfigList.
+/// The `retry_configs` of a handshake error from rustls or the browser
+/// client, encoded as an ECHConfigList.
 pub fn retry_configs(e: &io::Error) -> Option<Vec<u8>> {
     use rustls::internal::msgs::codec::Codec as _;
+    let inner = e.get_ref()?;
+    if let Some(r) = inner.downcast_ref::<sbr_reality::EchRejected>() {
+        return r.retry_configs.clone();
+    }
     let rustls::Error::PeerIncompatible(rustls::PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs))) =
-        e.get_ref()?.downcast_ref::<rustls::Error>()?
+        inner.downcast_ref::<rustls::Error>()?
     else {
         return None;
     };

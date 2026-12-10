@@ -77,7 +77,8 @@ impl ServerDialer {
     /// TCP + TLS, keeping the concrete TLS type (XTLS Vision needs it). A
     /// handshake cut before the server answered is retried on a fresh
     /// connection once per automatic fragmentation level it raised, and an
-    /// ECH rejection carrying `retry_configs` once.
+    /// ECH rejection carrying `retry_configs` once. The ECH config list is
+    /// fetched before each dial.
     pub async fn tls(&self) -> io::Result<TlsConn> {
         let tls = self
             .tls
@@ -85,8 +86,9 @@ impl ServerDialer {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TLS required"))?;
         let mut ech_retried = false;
         loop {
+            let ech_list = tls.ech_list().await?;
             let (s, fd) = self.tcp().await?;
-            match tls.connect(s, fd).await {
+            match tls.connect(s, fd, ech_list).await {
                 Err(e) if Retry::is(&e) => continue,
                 Err(e) if EchRetry::is(&e) && !ech_retried => ech_retried = true,
                 r => return r,

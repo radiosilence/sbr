@@ -14,6 +14,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::RealityConfig;
+use crate::ech::{ALERT_ECH_REQUIRED, EchConfigList, EchOffer, message_hash};
 use crate::fallback;
 use crate::hello::{
     CERT_COMPRESSION_BROTLI, CERT_COMPRESSION_ZLIB, CERT_COMPRESSION_ZSTD, GROUP_X25519, GROUP_X25519_MLKEM768, Hello,
@@ -39,7 +40,6 @@ const HS_CERTIFICATE_REQUEST: u8 = 13;
 const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
 const HS_COMPRESSED_CERTIFICATE: u8 = 25;
-const HS_MESSAGE_HASH: u8 = 254;
 
 const SCHEME_ED25519: u16 = 0x0807;
 
@@ -48,6 +48,12 @@ const MAX_CERT_CHAIN: usize = 1 << 17;
 
 /// The ChangeCipherSpec record a middlebox-compatible client sends once.
 const CCS_RECORD: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
+
+const ALERT_DECODE_ERROR: u8 = 50;
+
+fn rejected(retry_configs: Option<Vec<u8>>) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionRefused, crate::EchRejected { retry_configs })
+}
 
 /// How the server is authenticated.
 pub(crate) enum Auth<'a> {
@@ -125,6 +131,8 @@ struct ServerHello<'a> {
     /// ServerHello: (group, key_exchange). HelloRetryRequest: (selected group, empty).
     key_share: Option<(u16, &'a [u8])>,
     cookie: Option<&'a [u8]>,
+    /// HelloRetryRequest: the ECH acceptance confirmation (RFC 9849 §5).
+    ech: Option<&'a [u8]>,
 }
 
 fn parse_server_hello(body: &[u8]) -> io::Result<ServerHello<'_>> {
@@ -144,6 +152,7 @@ fn parse_server_hello(body: &[u8]) -> io::Result<ServerHello<'_>> {
         version: None,
         key_share: None,
         cookie: None,
+        ech: None,
     };
     if r.0.is_empty() {
         return Ok(sh);
@@ -160,6 +169,7 @@ fn parse_server_hello(body: &[u8]) -> io::Result<ServerHello<'_>> {
                 sh.key_share = Some((group, data.vec16()?));
             }
             0x002c => sh.cookie = Some(data.vec16()?),
+            0xfe0d if hrr => sh.ech = Some(data.0),
             _ => {}
         }
     }
@@ -202,6 +212,8 @@ struct Negotiated {
     /// The server sent ALPS: we owe it our (empty) application settings.
     alps: bool,
     record_size_limit: Option<u16>,
+    /// The ECHConfigList a server that rejected ECH offers instead.
+    ech_retry_configs: Option<Vec<u8>>,
 }
 
 fn parse_encrypted_extensions(ee_body: &[u8], hello: &Hello) -> io::Result<Negotiated> {
@@ -233,6 +245,7 @@ fn parse_encrypted_extensions(ee_body: &[u8], hello: &Hello) -> io::Result<Negot
                 }
                 n.record_size_limit = Some(l);
             }
+            0xfe0d => n.ech_retry_configs = Some(data.to_vec()),
             _ => {}
         }
     }
@@ -355,11 +368,26 @@ fn check_version(sh: &ServerHello<'_>, hs: &HandshakeBuf) -> io::Result<()> {
     }
 }
 
-pub(crate) async fn handshake<S>(mut io: S, p: &HelloParams<'_>, auth: Auth<'_>) -> io::Result<TlsStream<S>>
+/// Runs the handshake. With `ech`, the ClientHello sent is ClientHelloOuter
+/// (`p` names the config's public_name) and the real one travels encrypted
+/// inside it; a server that does not accept it is authenticated as the
+/// public name and the connection then fails with [`crate::EchRejected`].
+pub(crate) async fn handshake<S>(
+    mut io: S,
+    p: &HelloParams<'_>,
+    auth: Auth<'_>,
+    mut ech: Option<EchOffer>,
+) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut hello = Hello::new(p)?;
+    if ech.is_some() && !hello.has_ech() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this browser profile sends no ECH extension",
+        ));
+    }
     let mut keys = KeyShares::generate(
         &hello.initial_share_groups(),
         hello.grease_group(),
@@ -373,10 +401,20 @@ where
                 ..
             }
     );
+    if fill_session_id && ech.is_some() {
+        return Err(io::Error::other("ECH cannot be combined with a chosen session id"));
+    }
     if fill_session_id {
         hello.session_id = [0; 32];
     }
-    let mut ch = hello.encode(&keys.public, None);
+    // With ECH, `ch` is ClientHelloOuter and `inner` ClientHelloInner.
+    let (mut ch, mut inner) = match ech.as_mut() {
+        Some(e) => {
+            let (inner, outer) = e.seal(&mut hello, &keys.public, None)?;
+            (outer, Some(inner))
+        }
+        None => (hello.encode(&keys.public, None), None),
+    };
     let reality_auth = match &auth {
         Auth::Reality { cfg, .. } => {
             let x25519 = keys
@@ -415,8 +453,11 @@ where
     let mut sh_msg = read_server_hello(&mut io, &mut rb, &mut hs, false).await?;
     let mut sh = parse_server_hello(&sh_msg[4..])?;
     let mut sent_ccs = false;
-    // (transcript prefix, first suite) after a HelloRetryRequest.
-    let mut retried: Option<(Vec<u8>, u16)> = None;
+    // After a HelloRetryRequest: the transcript prefixes for the outer and
+    // the inner hello, and the first suite.
+    let mut retried: Option<(Vec<u8>, Vec<u8>, u16)> = None;
+    // Whether the HelloRetryRequest accepted ECH, when ECH was offered.
+    let mut hrr_accepted: Option<bool> = None;
     if sh.random == HRR_RANDOM {
         if reality_auth.is_some() {
             // A REALITY server never asks for a retry: every profile offers X25519.
@@ -429,6 +470,17 @@ where
         let suite = CipherSuite::from_id(sh.suite)
             .filter(|_| hello.offers_suite(sh.suite))
             .ok_or_else(|| invalid("server chose an unsupported cipher suite"))?;
+        if let (Some(e), Some(inner)) = (&ech, &inner) {
+            // RFC 9849 §6.1.4: no extension means the server rejected ECH.
+            hrr_accepted = Some(match sh.ech {
+                Some(conf) if conf.len() != 8 => return Err(invalid("malformed ECH HelloRetryRequest extension")),
+                Some(conf) => {
+                    let at = conf.as_ptr().addr() - sh_msg.as_ptr().addr();
+                    e.accepted_by_hrr(suite, inner, &sh_msg, at)
+                }
+                None => false,
+            });
+        }
         match sh.key_share {
             Some((g, _)) => {
                 if !hello.supports_group(g) || keys.public.iter().any(|s| s.0 == g) {
@@ -441,11 +493,24 @@ where
             None => return Err(invalid("HelloRetryRequest without key_share or cookie")),
         }
         // RFC 8446 §4.4.1: the first ClientHello is replaced by its hash.
-        let h = digest::digest(suite.hash(), &ch);
-        let mut prefix = handshake_msg(HS_MESSAGE_HASH, h.as_ref());
+        let mut prefix = message_hash(suite, &ch);
         prefix.extend_from_slice(&sh_msg);
-        ch = hello.encode(&keys.public, sh.cookie);
-        retried = Some((prefix, sh.suite));
+        let mut inner_prefix = Vec::new();
+        if let Some(inner) = &inner {
+            inner_prefix = message_hash(suite, inner);
+            inner_prefix.extend_from_slice(&sh_msg);
+        }
+        // RFC 9849 §6.1.5: the second ClientHelloOuter reuses the HPKE
+        // context. It carries ECH whether or not the server accepted it,
+        // so the retried hello looks the same either way.
+        (ch, inner) = match ech.as_mut() {
+            Some(e) => {
+                let (inner, outer) = e.seal(&mut hello, &keys.public, sh.cookie)?;
+                (outer, Some(inner))
+            }
+            None => (hello.encode(&keys.public, sh.cookie), None),
+        };
+        retried = Some((prefix, inner_prefix, sh.suite));
         // BoringSSL sends its one compatibility CCS before the second ClientHello.
         out.extend_from_slice(&CCS_RECORD);
         plaintext_record(&mut out, [3, 3], &ch);
@@ -463,7 +528,7 @@ where
     if sh.session_id != hello.session_id {
         return Err(invalid("ServerHello session_id mismatch"));
     }
-    if retried.as_ref().is_some_and(|r| r.1 != sh.suite) {
+    if retried.as_ref().is_some_and(|r| r.2 != sh.suite) {
         return Err(invalid("ServerHello cipher suite differs from HelloRetryRequest"));
     }
     let suite = CipherSuite::from_id(sh.suite)
@@ -473,11 +538,32 @@ where
     let shared = shared_secret(&keys, group, peer_share)?;
     drop(keys);
 
+    // RFC 9849 §6.1.4: ECH is accepted if the ServerHello says so; after a
+    // HelloRetryRequest, the ServerHello must agree with it (§6.1.5).
+    let ech_accepted = match (&ech, &inner) {
+        (Some(e), Some(inner)) => {
+            let prefix = retried.as_ref().map_or(&[][..], |r| &r.1[..]);
+            let confirmed = e.accepted_by_server_hello(suite, prefix, inner, &sh_msg);
+            match hrr_accepted {
+                Some(hrr) if hrr != confirmed => {
+                    return Err(invalid("ServerHello and HelloRetryRequest disagree on ECH acceptance"));
+                }
+                _ => confirmed,
+            }
+        }
+        _ => false,
+    };
+    // The handshake continues with whichever hello the server used.
+    let first = match &inner {
+        Some(inner) if ech_accepted => inner,
+        _ => &ch,
+    };
+
     let mut transcript = digest::Context::new(suite.hash());
-    if let Some((prefix, _)) = &retried {
-        transcript.update(prefix);
+    if let Some((prefix, inner_prefix, _)) = &retried {
+        transcript.update(if ech_accepted { inner_prefix } else { prefix });
     }
-    transcript.update(&ch);
+    transcript.update(first);
     transcript.update(&sh_msg);
     let schedule = KeySchedule::handshake(suite, &shared);
     let (c_hs, s_hs) = schedule.traffic_secrets(b"c hs traffic", b"s hs traffic", transcript.clone().finish().as_ref());
@@ -521,6 +607,10 @@ where
         match (&expect, msg[0]) {
             (Expect::EncryptedExtensions, HS_ENCRYPTED_EXTENSIONS) => {
                 negotiated = parse_encrypted_extensions(body, &hello)?;
+                if ech_accepted && negotiated.ech_retry_configs.is_some() {
+                    // RFC 9849 §5: retry_configs answer only a rejected offer.
+                    return Err(invalid("server sent ECH retry_configs after accepting ECH"));
+                }
                 expect = Expect::Certificate;
             }
             (Expect::Certificate, HS_CERTIFICATE_REQUEST) if !cert_requested => {
@@ -546,6 +636,12 @@ where
                     // either way; keep the transcript going to finish the handshake.
                     Auth::Reality { .. } => {}
                     Auth::Verify { verifier, name, .. } => {
+                        // RFC 9849 §6.1.7: a server that did not accept ECH
+                        // is authenticated as the config's public name.
+                        let name = match &ech {
+                            Some(e) if !ech_accepted => &e.public_name,
+                            _ => *name,
+                        };
                         let decompressed;
                         let cert_body = if msg[0] == HS_COMPRESSED_CERTIFICATE {
                             decompressed = decompress_certificate(body, &hello)?;
@@ -641,6 +737,31 @@ where
         CT_HANDSHAKE,
         &handshake_msg(HS_FINISHED, fin.as_ref()),
     );
+    if ech.is_some() && !ech_accepted {
+        // RFC 9849 §6.1.6: the handshake with the public name only proves
+        // the retry_configs genuine; end it with ech_required, or with
+        // decode_error if they do not parse.
+        let retry_configs =
+            negotiated
+                .ech_retry_configs
+                .map(|list| match EchConfigList::choose(&list, p.fingerprint) {
+                    Ok(Some(_)) => Ok(Some(list)),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                });
+        let alert = match retry_configs {
+            Some(Err(_)) => ALERT_DECODE_ERROR,
+            _ => ALERT_ECH_REQUIRED,
+        };
+        seal_record(&mut RecordKey::new(suite, c_ap), &mut out, CT_ALERT, &[2, alert]);
+        let _ = io.write_all(&out).await;
+        let _ = io.flush().await;
+        return match retry_configs {
+            Some(Err(_)) => Err(invalid("malformed ECH retry_configs")),
+            Some(Ok(retry_configs)) => Err(rejected(retry_configs)),
+            None => Err(rejected(None)),
+        };
+    }
     io.write_all(&out).await?;
     io.flush().await?;
     out.clear();

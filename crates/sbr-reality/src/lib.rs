@@ -10,6 +10,10 @@
 //! - [`connect_tls`]: ordinary TLS; the server certificate goes through a
 //!   rustls [`ServerCertVerifier`], so WebPKI, custom roots and pins work as
 //!   with rustls.
+//! - [`connect_tls_ech`]: the same with Encrypted Client Hello (RFC 9849):
+//!   the browser's ClientHello, with the ECH config's public name as SNI and
+//!   a real ECH extension where the browser sends GREASE ECH, carries the
+//!   real ClientHello encrypted.
 //! - [`connect`]: REALITY (XTLS/Xray, as in sing-box
 //!   `common/tls/reality_client.go`), a TLS 1.3 handshake that authenticates
 //!   to the server with an X25519 public key and a short_id hidden in the
@@ -33,6 +37,7 @@
 //! # let _ = tls; Ok(()) }
 //! ```
 
+mod ech;
 mod fallback;
 mod handshake;
 mod hello;
@@ -55,6 +60,7 @@ pub use rustls::client::danger::ServerCertVerifier;
 pub use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub use ech::EchConfigList;
 pub use hello::Fingerprint;
 pub use keys::CipherSuite;
 pub use stream::TlsStream;
@@ -121,8 +127,66 @@ where
         name: &cfg.server_name,
         session_id,
     };
-    handshake::handshake(stream, &params, auth).await
+    handshake::handshake(stream, &params, auth, None).await
 }
+
+/// As [`connect_tls`], with Encrypted Client Hello. The ClientHello on the
+/// wire names `ech`'s public name; the configured server name is sent only
+/// inside the encrypted inner hello. Needs a profile that sends GREASE ECH
+/// (Chrome, Firefox) and a DNS server name with SNI on.
+///
+/// A server that does not accept the offer is authenticated as the public
+/// name and the connection fails with [`EchRejected`] (as the error's inner
+/// value), carrying the server's `retry_configs` for a fresh connection.
+pub async fn connect_tls_ech<S>(stream: S, cfg: &TlsConfig, ech: &EchConfigList) -> io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let inner_name = cfg.hello_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ECH needs a server name to hide: a DNS name, with SNI enabled",
+        )
+    })?;
+    if ech.fingerprint() != cfg.fingerprint {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ECH config chosen for another fingerprint than the connection's",
+        ));
+    }
+    let offer = ech::EchOffer::new(ech, inner_name)?;
+    let params = hello::HelloParams {
+        fingerprint: cfg.fingerprint,
+        server_name: Some(ech.public_name()),
+        alpn: &cfg.alpn,
+        post_quantum: cfg.post_quantum,
+    };
+    let auth = handshake::Auth::Verify {
+        verifier: cfg.verifier.as_ref(),
+        name: &cfg.server_name,
+        session_id: None,
+    };
+    handshake::handshake(stream, &params, auth, Some(offer)).await
+}
+
+/// The server did not accept ECH (RFC 9849 §6.1.6). The handshake with its
+/// public name completed and was abandoned with an `ech_required` alert.
+#[derive(Debug)]
+pub struct EchRejected {
+    /// The server's replacement ECHConfigList, if it sent one sbr can use.
+    pub retry_configs: Option<Vec<u8>>,
+}
+
+impl std::fmt::Display for EchRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.retry_configs {
+            Some(_) => write!(f, "server rejected ECH and sent retry_configs"),
+            None => write!(f, "server rejected ECH"),
+        }
+    }
+}
+
+impl std::error::Error for EchRejected {}
 
 #[cfg(fuzzing)]
 #[doc(hidden)]
@@ -210,5 +274,5 @@ where
         alpn: &cfg.alpn,
         post_quantum: cfg.post_quantum,
     };
-    handshake::handshake(stream, &params, handshake::Auth::Reality { cfg, skip_verify }).await
+    handshake::handshake(stream, &params, handshake::Auth::Reality { cfg, skip_verify }, None).await
 }

@@ -45,7 +45,7 @@ impl TlsOutbound {
     /// for rustls. sbr imitates a browser (`""`, Chrome) when `utls` is
     /// absent and `browser_by_default`, and uses rustls when `utls.enabled`
     /// is explicitly false or the options need what only rustls does here
-    /// (TLS 1.2, client certificates, ECH); with `utls` enabled those are
+    /// (TLS 1.2, client certificates); with `utls` enabled those are
     /// errors, naming the field.
     pub fn browser_fingerprint(&self, browser_by_default: bool) -> std::result::Result<Option<&str>, String> {
         let explicit = match &self.utls {
@@ -61,10 +61,6 @@ impl TlsOutbound {
             (
                 self.client_certificate.is_some() || self.client_certificate_path.is_some(),
                 "tls.client_certificate: not supported with a browser fingerprint",
-            ),
-            (
-                self.ech.as_ref().is_some_and(|e| e.enabled),
-                "tls.ech: not supported with a browser fingerprint",
             ),
         ];
         if let Some((_, why)) = needs_rustls.iter().find(|(hit, _)| *hit) {
