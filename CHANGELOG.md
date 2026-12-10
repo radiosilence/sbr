@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.0
+
+### Changed
+
+- **XHTTP looks like Chrome at the HTTP/2 layer.** XHTTP's HTTP/2 connections send Chrome's SETTINGS, connection window, first-flight layout, pseudo-header order, HEADERS priority and request header order (Akamai fingerprint `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`), which CDNs score and TLS-terminating middleboxes and passive observers can see. On desktop their windows are now Chrome's 6 MiB per stream and 15 MiB per connection; iOS, tvOS and visionOS keep 2 MiB and 4 MiB, and a 64 KiB response header limit. sbr's HTTP/2 clients move from `h2` to its fork `http2`.
+- **ECH keeps the browser ClientHello.** With `tls.ech`, the outer hello is the Chrome or Firefox profile's own (its GREASE ECH form, the same JA4) with the config's public name as SNI, instead of rustls' distinguishable one; the real hello travels encrypted inside it, padded as the browser pads it. A profile with `ech` and no `utls` now uses the browser handshake too; `utls.enabled: false` keeps rustls. `safari` and `ios` are refused with `ech`, since Apple's stack sends no ECH extension.
+
+### Internal
+
+- **Releases reach the open beta again.** The release job waits until App Store Connect has made each build available for external testing before adding it to the public TestFlight group. Processing reports VALID first, and adding a build then had failed with 404 since v0.9.0.
+
 ## 0.11.0
 
 ### Added
