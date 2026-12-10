@@ -1,0 +1,1 @@
+- **Release workflow.** A `Release` workflow opens the release pull request from GitHub, as `mise run release` does at a terminal, so a release can be started without a checkout.
