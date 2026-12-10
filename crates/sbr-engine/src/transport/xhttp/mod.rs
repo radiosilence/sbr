@@ -443,7 +443,7 @@ impl Endpoint {
         match self.version {
             Version::H2 => {
                 let (resp, _) = Self::h2(slot)
-                    .request(&self.dialer, self.keepalive, self.h2_request(&req, None)?, true)
+                    .request(&self.dialer, self.keepalive, self.h2_request(&req, None)?, true, false)
                     .await
                     .inspect_err(|_| slot.mark_closed())?;
                 Ok(Down::H2(h2io::H2Down::new(resp)))
@@ -475,7 +475,7 @@ impl Endpoint {
         match self.version {
             Version::H2 => {
                 let (resp, send) = Self::h2(slot)
-                    .request(&self.dialer, self.keepalive, self.h2_request(&req, None)?, false)
+                    .request(&self.dialer, self.keepalive, self.h2_request(&req, None)?, false, true)
                     .await
                     .inspect_err(|_| slot.mark_closed())?;
                 Ok((
@@ -789,6 +789,7 @@ async fn packet_uploader(ep: Arc<Endpoint>, mut slot: SlotRef, session: String, 
             slot = ep.slot();
         }
         let (req, body) = ep.packet_request(&session, seq, chunk);
+        let pad = seq < u64::from(h2io::PADDED_FRAMES);
         seq += 1;
         let r = match &slot.conn {
             Conn::H2(c) => {
@@ -798,7 +799,7 @@ async fn packet_uploader(ep: Arc<Endpoint>, mut slot: SlotRef, session: String, 
                     let hreq = ep.h2_request(&req, has_len.then_some(len))?;
                     let (resp, mut send) = progress(
                         "upload request",
-                        c.request(&ep.dialer, ep.keepalive, hreq, body.is_empty()),
+                        c.request(&ep.dialer, ep.keepalive, hreq, body.is_empty(), pad),
                     )
                     .await?;
                     if !body.is_empty() {

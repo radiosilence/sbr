@@ -837,11 +837,70 @@ async fn chrome_fingerprint(early_settings: bool) {
     assert_eq!(sealed[1], 24 + 9 + 24 + 9 + 4 + 17, "records: {sealed:?}");
 }
 
+/// A frame type set aside for greasing HTTP/2 (`0x0b + 0x1f * N`), which
+/// XHTTP uploads use for padding.
+fn is_grease(ty: u8) -> bool {
+    ty >= 0x0b && (ty - 0x0b).is_multiple_of(0x1f)
+}
+
+/// packet-up pads the POSTs that carry the start of the proxied connection,
+/// the session's first eight, and not every packet after them.
+#[tokio::test]
+async fn xhttp_h2_packet_up_pads_only_the_first_posts() {
+    const POSTS: usize = 12;
+    // Each write waits for the previous POST's answer, so each is a POST.
+    let answered = Arc::new(tokio::sync::Notify::new());
+    let next = answered.clone();
+    let (mut s, _seen, client) = raw_h2_server("packet-up", false, |mut s| async move {
+        for _ in 0..POSTS {
+            s.write_all(&[0x55; 60]).await.unwrap();
+            next.notified().await;
+        }
+        std::future::pending::<()>().await;
+    })
+    .await;
+
+    let mut preface = [0u8; 24];
+    s.read_exact(&mut preface).await.unwrap();
+    // An empty SETTINGS, so the client takes responses.
+    s.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+    // Whether each DATA frame came after a padding frame. Each POST is
+    // answered, as at most eight are in flight.
+    let padded = tokio::time::timeout(Duration::from_secs(20), async {
+        let (mut padded, mut pad) = (Vec::new(), false);
+        while padded.len() < POSTS {
+            let (ty, flags, sid, _) = read_frame(&mut s).await;
+            if is_grease(ty) {
+                pad = true;
+            } else if ty == 0 {
+                padded.push(pad);
+                pad = false;
+                if flags & 1 == 1 {
+                    // HEADERS, END_STREAM and END_HEADERS: `:status: 200`.
+                    let mut f = vec![0, 0, 1, 1, 5];
+                    f.extend(sid.to_be_bytes());
+                    f.push(0x88);
+                    s.write_all(&f).await.unwrap();
+                    s.flush().await.unwrap();
+                    answered.notify_one();
+                }
+            }
+        }
+        padded
+    })
+    .await
+    .expect("uploads incomplete");
+    client.abort();
+    assert_eq!(padded, [[true; 8].as_slice(), &[false; POSTS - 8]].concat());
+}
+
 /// XHTTP uploads are framed as Chrome 158's (captured from a `fetch()` POST
 /// and a streaming upload): DATA payloads of at most 16375 bytes, and each
 /// frame after the first flight in TLS records of its own, so a full DATA
 /// frame is one 16 KiB record with its header. Bulk writes fill frames
-/// across write boundaries; a short write is sent without a flush.
+/// across write boundaries; a short write is sent without a flush. The
+/// body's first DATA frames share their records with a padding frame of a
+/// reserved (GREASE) type.
 #[tokio::test]
 async fn xhttp_h2_upload_records_are_chromes() {
     const BULK: usize = 40_000;
@@ -888,9 +947,23 @@ async fn xhttp_h2_upload_records_are_chromes() {
     assert!(full.len() >= 2, "DATA frames: {data:?}");
     // After the encrypted Finished and the first flight (SETTINGS and
     // WINDOW_UPDATE), one record per frame: its header and payload plus the
-    // content type and tag.
+    // content type and tag, and a padding frame shares the record of the
+    // frame after it.
+    assert!(
+        frames.iter().any(|f| is_grease(f.0)),
+        "the first DATA frame is padded: {frames:?}"
+    );
+    let mut expected = Vec::new();
+    let mut pad = 0;
+    for &(ty, len) in &frames[2..] {
+        if is_grease(ty) {
+            pad = 9 + len;
+            continue;
+        }
+        expected.push(pad + 9 + len + 17);
+        pad = 0;
+    }
     let sealed = sealed_records(&seen.lock().unwrap());
-    let expected: Vec<usize> = frames[2..].iter().map(|f| 9 + f.1 + 17).collect();
     assert_eq!(sealed[2..], expected[..], "frames {frames:?}");
     assert!(sealed.contains(&(16 * 1024 + 17)));
 }
