@@ -3168,6 +3168,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "http2"
+version = "0.5.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d3114be2f413b2e491e686b93a28cda30c355cffc8d091a57f8be4b1342896"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "smallvec",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "http_client"
 version = "0.1.0"
 source = "git+https://github.com/radiosilence/zed?rev=5503f2420b127de55620308593f0c5aebeafdddb#5503f2420b127de55620308593f0c5aebeafdddb"
@@ -3846,6 +3865,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "loona-hpack"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ce904bae9ecfd9b658b0be156ad278d4b2432f171472f1f0289aed75eed02a3"
+dependencies = [
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -6258,10 +6287,10 @@ version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "h2",
  "hickory-proto",
  "http",
  "http-body-util",
+ "http2",
  "hyper",
  "hyper-util",
  "ipnet",
@@ -6293,17 +6322,18 @@ dependencies = [
  "fastrand",
  "flate2",
  "futures-util",
- "h2",
  "h3",
  "h3-quinn",
  "hickory-proto",
  "http",
  "http-body-util",
+ "http2",
  "httparse",
  "hyper",
  "hyper-util",
  "ipnet",
  "libc",
+ "loona-hpack",
  "md-5 0.10.6",
  "quinn",
  "quinn-proto",

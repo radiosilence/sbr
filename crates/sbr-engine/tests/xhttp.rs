@@ -558,3 +558,245 @@ async fn xray_xhttp_wrong_path() {
         .expect("refused connection hung");
     assert!(r.is_err(), "wrong path should fail");
 }
+
+/// Bytes read from the client before TLS, kept for their record boundaries.
+struct Tap<S> {
+    io: S,
+    seen: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tap<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut this.io).poll_read(cx, buf);
+        this.seen.lock().unwrap().extend_from_slice(&buf.filled()[before..]);
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tap<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+/// XHTTP's HTTP/2 connection is Chrome's (Chrome 158, Chromium `net/spdy`):
+/// SETTINGS, the connection WINDOW_UPDATE and pseudo-header order as the
+/// Akamai fingerprint, the HEADERS priority fields of a `fetch()`, Chrome's
+/// header order, and the preface, SETTINGS and WINDOW_UPDATE in one TLS
+/// record ahead of the HEADERS. A raw TLS listener reads what the client
+/// sends; no Xray needed.
+#[tokio::test]
+async fn xhttp_h2_chrome_fingerprint() {
+    chrome_fingerprint(false).await;
+}
+
+/// The same, with the server's SETTINGS sent in TLS 1.3 0.5-RTT data, so it
+/// is readable before the client's first write: the SETTINGS ACK must not
+/// join the first record.
+#[tokio::test]
+async fn xhttp_h2_chrome_fingerprint_early_server_settings() {
+    chrome_fingerprint(true).await;
+}
+
+async fn chrome_fingerprint(early_settings: bool) {
+    use std::io::Write as _;
+
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let ck = rcgen::generate_simple_self_signed(vec![SNI.into()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            PrivateKeyDer::from_pem_slice(ck.signing_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.send_half_rtt_data = early_settings;
+    let cfg = Arc::new(cfg);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+
+    let engine = engine(vec![json!({
+        "type": "vless",
+        "tag": "x",
+        "server": "127.0.0.1",
+        "server_port": port,
+        "uuid": UUID,
+        "tls": {"enabled": true, "server_name": SNI, "certificate": cert_pem},
+        "transport": {"type": "xhttp", "path": "/xh", "mode": "packet-up"},
+    })]);
+    let out = engine.outbound("x").unwrap().clone();
+    let client = tokio::spawn(async move {
+        let _ = out
+            .connect(&Destination::from(SocketAddr::from(([127, 0, 0, 1], 9))))
+            .await;
+    });
+
+    let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), l.accept())
+        .await
+        .expect("no connection")
+        .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tap = Tap {
+        io: tcp,
+        seen: seen.clone(),
+    };
+    let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tap)
+        .await
+        .unwrap();
+    let mut s = start
+        .into_stream_with(cfg, |conn| {
+            if early_settings {
+                // An empty SETTINGS frame, queued before the handshake runs.
+                conn.writer().write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(s.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+    let mut preface = [0u8; 24];
+    s.read_exact(&mut preface).await.unwrap();
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+    // Frames up to and including the first HEADERS: (type, flags, stream, payload).
+    let mut frames = Vec::new();
+    loop {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h).await.unwrap();
+        let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+        let mut p = vec![0u8; len];
+        s.read_exact(&mut p).await.unwrap();
+        let sid = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+        let headers = h[3] == 1;
+        frames.push((h[3], h[4], sid, p));
+        if headers {
+            break;
+        }
+    }
+    client.abort();
+
+    // A SETTINGS ACK may come before the HEADERS when the server's SETTINGS
+    // arrived early; Chrome's ACK goes wherever its read loop puts it too.
+    frames.retain(|f| !(f.0 == 4 && f.1 & 1 == 1));
+    let types: Vec<u8> = frames.iter().map(|f| f.0).collect();
+    assert_eq!(types, [4, 8, 1], "SETTINGS, WINDOW_UPDATE, then HEADERS");
+    let settings = frames[0]
+        .3
+        .chunks(6)
+        .map(|c| {
+            format!(
+                "{}:{}",
+                u16::from_be_bytes([c[0], c[1]]),
+                u32::from_be_bytes([c[2], c[3], c[4], c[5]])
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let (_, _, wu_sid, wu) = &frames[1];
+    assert_eq!(*wu_sid, 0);
+    let window = u32::from_be_bytes([wu[0], wu[1], wu[2], wu[3]]) & 0x7fff_ffff;
+
+    let (_, flags, sid, p) = &frames[2];
+    assert_eq!(*sid, 1);
+    assert_eq!(flags & 0x4, 0x4, "END_HEADERS");
+    assert_eq!(flags & 0x8, 0, "no padding");
+    assert_eq!(flags & 0x20, 0x20, "PRIORITY flag");
+    let dep = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+    // Chrome's is exclusive; sbr's is not, so older streams keep their share.
+    assert_eq!(dep >> 31, 0, "not exclusive");
+    assert_eq!(dep & 0x7fff_ffff, 0, "depends on stream 0");
+    assert_eq!(p[4] as u32 + 1, 220, "weight of a fetch() at u=1");
+    let fields: Vec<(String, String)> = loona_hpack::Decoder::new()
+        .decode(&p[5..])
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap()))
+        .collect();
+    let pseudo: String = fields
+        .iter()
+        .filter_map(|(k, _)| k.strip_prefix(':').and_then(|k| k.chars().next()))
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // iOS, tvOS and visionOS keep smaller windows and header limit for the
+    // extension's memory.
+    let expected = if cfg!(any(target_os = "ios", target_os = "tvos", target_os = "visionos")) {
+        "1:65536;2:0;4:2097152;6:65536|4128769|0|m,a,s,p"
+    } else {
+        "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
+    };
+    assert_eq!(format!("{settings}|{window}|0|{pseudo}"), expected);
+    let names: Vec<&str> = fields
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| !k.starts_with(':'))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "pragma",
+            "cache-control",
+            "sec-ch-ua-platform",
+            "user-agent",
+            "sec-ch-ua",
+            "dnt",
+            "sec-ch-ua-mobile",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "referer",
+            "accept-language",
+            "priority",
+        ]
+    );
+    let priority = fields.iter().find(|(k, _)| k == "priority").map(|(_, v)| v.as_str());
+    assert_eq!(priority, Some("u=1, i"));
+
+    // The client's TLS 1.3 records: after its encrypted Finished, the first
+    // application record holds exactly the preface, SETTINGS and
+    // WINDOW_UPDATE (70 bytes, plus the content type and a 16-byte tag).
+    let raw = seen.lock().unwrap().clone();
+    let mut sealed = Vec::new();
+    let mut i = 0;
+    while i + 5 <= raw.len() {
+        let len = u16::from_be_bytes([raw[i + 3], raw[i + 4]]) as usize;
+        if raw[i] == 23 {
+            sealed.push(len);
+        }
+        i += 5 + len;
+    }
+    assert!(sealed.len() >= 3, "records: {sealed:?}");
+    assert_eq!(sealed[1], 24 + 9 + 24 + 9 + 4 + 17, "records: {sealed:?}");
+}

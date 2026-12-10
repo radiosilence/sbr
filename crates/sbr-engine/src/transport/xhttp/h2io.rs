@@ -6,24 +6,164 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 use bytes::{Buf, Bytes};
-use h2::client::{ResponseFuture, SendRequest};
-use h2::{RecvStream, SendStream};
-use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::OnceCell;
+use http2::client::{ResponseFuture, SendRequest};
+use http2::{RecvStream, SendStream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OnceCell, oneshot};
 use tracing::debug;
 
 use super::super::ServerDialer;
 use super::super::h2::h2_err;
 
-/// Go's `http2.Transport` defaults are 4 MiB per stream and 1 GiB per
-/// connection. The connection window is what the server may park unread
-/// across all streams; with XMUX opening several connections it is kept to
-/// 4 MiB where memory is capped (the iOS extension's ~50 MB).
-const STREAM_WINDOW: u32 = if crate::MOBILE { 2 } else { 4 } * 1024 * 1024;
-const CONN_WINDOW: u32 = if crate::MOBILE { 4 } else { 16 } * 1024 * 1024;
+/// Chrome's windows: 6 MiB per stream and 15 MiB per connection. iOS, tvOS
+/// and visionOS keep 2 MiB and 4 MiB, because a server can park a whole
+/// connection window unread while the app stalls, XMUX opens several
+/// connections, and the extension is killed at about 50 MB. Only the CDN and
+/// the server see these values, inside TLS; the frames' sizes are the same.
+const STREAM_WINDOW: u32 = if crate::MOBILE { 2 } else { 6 } * 1024 * 1024;
+const CONN_WINDOW: u32 = if crate::MOBILE { 4 } else { 15 } * 1024 * 1024;
+/// Advertised and enforced on responses: Chrome's 256 KiB, or on mobile
+/// the 64 KiB every other HTTP/2 and HTTP/3 client in sbr accepts.
+const MAX_HEADER_LIST: u32 = if crate::MOBILE {
+    crate::transport::MAX_RESPONSE_HEADERS
+} else {
+    256 * 1024
+};
+
+/// Chrome's HTTP/2 connection as the CDN, a TLS-terminating middlebox or
+/// (through the first records' sizes) a passive observer sees it: Chromium's
+/// `net/http/http_network_session.cc` and `net/spdy`, checked against
+/// Chrome 158. The Akamai-format fingerprint is
+/// `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p` (on mobile
+/// `4:2097152`, `6:65536` and `4128769`, from the limits above), and every HEADERS
+/// frame carries the PRIORITY flag, a dependency on stream 0 and the weight
+/// Chrome gives a `fetch()` (`Priority: u=1`, weight 220).
+///
+/// The dependency is not exclusive, where Chrome's is. `http2` applies one
+/// dependency to every HEADERS, and an exclusive one on stream 0 makes each
+/// new stream the root's only child with every open stream beneath it
+/// (RFC 7540, 5.3.3): a front that honours the tree, as Cloudflare does
+/// without its own prioritisation, would give the newest stream all the
+/// bandwidth on a slow link and freeze older XMUX sessions. Siblings of equal
+/// weight share it. Only the CDN sees the bit, and Chrome's later streams,
+/// exclusive on the newest open one, would not match sbr's anyway.
+fn chrome() -> http2::client::Builder {
+    use http2::frame::{PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
+    let mut b = http2::client::Builder::new();
+    b.header_table_size(64 * 1024)
+        .enable_push(false)
+        .initial_window_size(STREAM_WINDOW)
+        .max_header_list_size(MAX_HEADER_LIST)
+        .initial_connection_window_size(CONN_WINDOW)
+        .settings_order(
+            SettingsOrder::builder()
+                .extend([
+                    SettingId::HeaderTableSize,
+                    SettingId::EnablePush,
+                    SettingId::InitialWindowSize,
+                    SettingId::MaxHeaderListSize,
+                ])
+                .build(),
+        )
+        .headers_pseudo_order(
+            PseudoOrder::builder()
+                .extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path])
+                .build(),
+        )
+        // The wire carries weight - 1.
+        .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 219, false));
+    b
+}
+
+/// Holds the client's writes until its first flush and hands them to the
+/// stream as one write, so the preface, SETTINGS and WINDOW_UPDATE share a
+/// TLS record as Chrome's do (`SpdySession::SendInitialData`); `http2`
+/// writes the preface on its own. `flushed` fires once that write is out.
+/// Reads wait for it too: a server SETTINGS already readable (TLS 1.3
+/// 0.5-RTT data) would otherwise put its ACK into that first write.
+struct FirstFlight<S> {
+    io: S,
+    buf: Option<Vec<u8>>,
+    flushed: Option<oneshot::Sender<()>>,
+    reader: Option<Waker>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for FirstFlight<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.buf.is_some() {
+            this.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.io).poll_read(cx, out)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FirstFlight<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match &mut this.buf {
+            Some(b) => {
+                b.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+            None => Pin::new(&mut this.io).poll_write(cx, data),
+        }
+    }
+
+    // Vectored, so a DATA frame's header and payload share a TLS record.
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match &mut this.buf {
+            Some(b) => {
+                let n = bufs.iter().map(|s| s.len()).sum();
+                for s in bufs {
+                    b.extend_from_slice(s);
+                }
+                Poll::Ready(Ok(n))
+            }
+            None => Pin::new(&mut this.io).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(b) = &mut this.buf {
+            while !b.is_empty() {
+                let n = ready!(Pin::new(&mut this.io).poll_write(cx, b))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                b.drain(..n);
+            }
+            this.buf = None;
+            if let Some(w) = this.reader.take() {
+                w.wake();
+            }
+        }
+        ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+        if let Some(tx) = this.flushed.take() {
+            let _ = tx.send(());
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
 
 #[derive(Default)]
 pub struct H2Conn {
@@ -45,18 +185,17 @@ impl H2Conn {
             .connect()
             .await
             .inspect_err(|_| self.dead.store(true, Ordering::Relaxed))?;
-        let (send, mut conn) = h2::client::Builder::new()
-            .initial_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONN_WINDOW)
-            .max_frame_size(64 * 1024)
-            .max_header_list_size(crate::transport::MAX_RESPONSE_HEADERS)
-            .enable_push(false)
-            .handshake::<_, Bytes>(s)
-            .await
-            .map_err(|e| {
-                self.dead.store(true, Ordering::Relaxed);
-                h2_err(e)
-            })?;
+        let (flushed, first_flight) = oneshot::channel();
+        let s = FirstFlight {
+            io: s,
+            buf: Some(Vec::with_capacity(128)),
+            flushed: Some(flushed),
+            reader: None,
+        };
+        let (send, mut conn) = chrome().handshake::<_, Bytes>(s).await.map_err(|e| {
+            self.dead.store(true, Ordering::Relaxed);
+            h2_err(e)
+        })?;
         let dead = self.dead.clone();
         let ping = keepalive.and_then(|p| conn.ping_pong().map(|pp| (pp, p)));
         tokio::spawn(async move {
@@ -67,7 +206,7 @@ impl H2Conn {
                     let pinger = async move {
                         loop {
                             tokio::time::sleep(period).await;
-                            if pp.ping(h2::Ping::opaque()).await.is_err() {
+                            if pp.ping(http2::Ping::opaque()).await.is_err() {
                                 break;
                             }
                         }
@@ -84,6 +223,9 @@ impl H2Conn {
             }
             dead.store(true, Ordering::Relaxed);
         });
+        // The first HEADERS start a record of their own, as Chrome's do. An
+        // error means the connection ended first, which the request reports.
+        let _ = first_flight.await;
         Ok(send)
     }
 
@@ -200,7 +342,7 @@ impl AsyncRead for H2Down {
                         let _ = b.flow_control().release_capacity(d.len());
                         this.cur = d;
                     }
-                    Some(Err(e)) if e.reason() == Some(h2::Reason::NO_ERROR) => this.recv = Recv::Done,
+                    Some(Err(e)) if e.reason() == Some(http2::Reason::NO_ERROR) => this.recv = Recv::Done,
                     Some(Err(e)) => return Poll::Ready(Err(h2_err(e))),
                     None => this.recv = Recv::Done,
                 },
