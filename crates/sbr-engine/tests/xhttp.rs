@@ -836,15 +836,18 @@ async fn chrome_fingerprint(early_settings: bool) {
     assert_eq!(sealed[1], 24 + 9 + 24 + 9 + 4 + 17, "records: {sealed:?}");
 }
 
-/// An upload DATA frame over http2's 1024-byte copy threshold goes out as
-/// one TLS record with its 9-byte frame header: http2 hands the header and
-/// payload to one vectored write, and the TLS stream seals them together. A
-/// lone 26-byte record (9 bytes of plaintext) ahead of every payload would be
-/// a size pattern no browser makes.
+/// Upload DATA frames go out with their 9-byte headers in the same TLS
+/// record, and no record is left holding a few bytes. http2 hands a frame's
+/// header and payload to one vectored write; without vectored writes it sent
+/// the first 1024 bytes as a record of their own, and a full-size frame
+/// (16393 bytes) sealed whole would leave a 9-byte tail.
 #[tokio::test]
-async fn xhttp_h2_data_frame_header_shares_its_record() {
+async fn xhttp_h2_data_frames_share_records_with_their_headers() {
+    const BULK: usize = 40_000;
     let (mut s, seen, client) = raw_h2_server("stream-one", false, |mut s| async move {
         s.write_all(&[0x55; 3000]).await.unwrap();
+        s.flush().await.unwrap();
+        s.write_all(&[0x66; BULK]).await.unwrap();
         s.flush().await.unwrap();
         std::future::pending::<()>().await;
     })
@@ -852,23 +855,33 @@ async fn xhttp_h2_data_frame_header_shares_its_record() {
 
     let mut preface = [0u8; 24];
     s.read_exact(&mut preface).await.unwrap();
-    let data = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
+    let frames = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut frames = Vec::new();
+        let mut total = 0;
+        while total < 3000 + BULK {
             let (ty, _, _, p) = read_frame(&mut s).await;
-            if ty == 0 && p.len() > 1024 {
-                return p.len();
+            if ty == 0 {
+                total += p.len();
+                frames.push(p.len());
             }
         }
+        frames
     })
     .await
-    .expect("no large DATA frame");
+    .expect("upload incomplete");
     client.abort();
 
+    let first = *frames.iter().find(|&&n| n >= 3000).unwrap();
+    assert!(frames.contains(&16384), "no full-size frame: {frames:?}");
     let sealed = sealed_records(&seen.lock().unwrap());
-    // Skip the encrypted Finished; 26 is a record holding 9 bytes.
-    assert!(!sealed[1..].contains(&(9 + 17)), "a lone frame header: {sealed:?}");
+    // Past the encrypted Finished, every record holds at least 32 bytes of
+    // plaintext (a record's length is its plaintext plus 17).
     assert!(
-        sealed.iter().any(|&r| r >= 9 + data + 17),
-        "no record holds the {data}-byte DATA frame whole: {sealed:?}"
+        sealed[1..].iter().all(|&r| r >= 32 + 17),
+        "a small record: {sealed:?} (frames {frames:?})"
+    );
+    assert!(
+        sealed.contains(&(9 + first + 17)),
+        "the {first}-byte DATA frame is not one record: {sealed:?}"
     );
 }
