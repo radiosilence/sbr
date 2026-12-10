@@ -1,0 +1,1 @@
+- **TestFlight builds say what changed.** Every upload's What to Test is the changelog since the latest release, or the release's own entries for a release build, where it was the last commit's title and was set only on releases.
