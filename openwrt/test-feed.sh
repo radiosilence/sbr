@@ -1,0 +1,41 @@
+#!/bin/sh
+# Installs sbr from a feed the way docs/openwrt.md does, inside an OpenWrt
+# image (24.10 for opkg, 25.12 for apk), checks the binary runs and the
+# service is enabled, then removes it.
+#
+#   test-feed.sh opkg|apk FEED_URL PUBLIC_KEY
+set -eu
+
+format=$1
+feed=$2
+public_key=$3
+
+# The image has not booted, so nothing has created the runtime directories.
+mkdir -p /var/lock /var/run
+
+case $format in
+opkg)
+	opkg-key add "$public_key"
+	echo "src/gz sbr $feed" >> /etc/opkg/customfeeds.conf
+	opkg update
+	opkg install sbr
+	;;
+apk)
+	cp "$public_key" /etc/apk/keys/sbr.pem
+	echo "$feed/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
+	apk update
+	apk add sbr
+	;;
+esac
+
+sbr version
+[ -x /etc/init.d/sbr ]
+ls /etc/rc.d/S*sbr > /dev/null
+
+case $format in
+opkg) opkg remove sbr ;;
+apk) apk del sbr ;;
+esac
+[ ! -e /usr/bin/sbr ]
+! ls /etc/rc.d/S*sbr > /dev/null 2>&1
+echo "sbr installed from the $format feed and removed"

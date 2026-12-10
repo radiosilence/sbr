@@ -1,12 +1,12 @@
 # OpenWrt
 
-Each release carries statically linked Linux binaries. They depend on no C library on the system, so they run on any OpenWrt release; pick the one matching `uname -m`:
+sbr installs from its own package feeds, one for each CPU. The binary in them is statically linked, so it depends on nothing on the router and runs on any OpenWrt release; pick the feed matching `uname -m`:
 
-| `uname -m` | file | routers |
+| `uname -m` | feed | routers |
 |---|---|---|
-| `aarch64` | `sbr-linux-arm64-musl.tar.gz` | MediaTek Filogic boards such as GL.iNet's Puli AX, Spitz AX and Flint 2; Raspberry Pi 4 and 5 |
-| `armv7l` | `sbr-linux-armv7-musl.tar.gz` | 32-bit ARM with hardware floating point, such as Qualcomm IPQ40xx and Marvell Armada boards |
-| `x86_64` | `sbr-linux-x86_64-musl.tar.gz` | x86 machines |
+| `aarch64` | `arm64` | MediaTek Filogic boards such as GL.iNet's Puli AX, Spitz AX and Flint 2; Raspberry Pi 4 and 5 |
+| `armv7l` | `armv7` | 32-bit ARM with hardware floating point, such as Qualcomm IPQ40xx and Marvell Armada boards |
+| `x86_64` | `x86_64` | x86 machines |
 
 There are no builds for MIPS routers. MIPS has been a tier 3 Rust target since Rust 1.72, and its 32-bit cores have no 64-bit atomics, which sbr uses throughout.
 
@@ -14,42 +14,37 @@ The binary is about 20 MB. On a router with little flash, check the free space w
 
 ## Installing
 
+OpenWrt 24.10 and earlier, GL.iNet's firmware among them, use opkg:
+
 ```sh
-wget -O /tmp/sbr.tar.gz https://github.com/radiosilence/sbr/releases/latest/download/sbr-linux-arm64-musl.tar.gz
-tar xzf /tmp/sbr.tar.gz -C /usr/bin && rm /tmp/sbr.tar.gz
-sbr version
-mkdir -p /etc/sbr
+cpu=arm64
+wget -O /tmp/sbr.pub https://radiosilence.github.io/sbr/openwrt/sbr.pub
+opkg-key add /tmp/sbr.pub
+echo "src/gz sbr https://radiosilence.github.io/sbr/openwrt/opkg/$cpu" >> /etc/opkg/customfeeds.conf
+opkg update
+opkg install sbr
 ```
 
-The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.json` validates it. Relative paths in it, such as `cache_file`, resolve against `/etc/sbr`, which is on flash. With `store_fakeip`, sbr rewrites the cache file as new names are looked up; on a router with raw flash rather than eMMC, put `cache_file` under `/tmp`, which is RAM, at the cost of forgetting selections and fake addresses at reboot.
-
-The service is a procd script, `/etc/init.d/sbr`:
+OpenWrt 25.12 and later use apk:
 
 ```sh
-#!/bin/sh /etc/rc.common
-
-USE_PROCD=1
-START=99
-
-start_service() {
-	procd_open_instance
-	procd_set_param command /usr/bin/sbr run -c /etc/sbr/config.json -D /etc/sbr --disable-color
-	procd_set_param file /etc/sbr/config.json
-	procd_set_param respawn
-	procd_set_param stdout 1
-	procd_set_param stderr 1
-	procd_close_instance
-}
+cpu=arm64
+wget -O /etc/apk/keys/sbr.pem https://radiosilence.github.io/sbr/openwrt/sbr.pem
+echo "https://radiosilence.github.io/sbr/openwrt/apk/$cpu/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
+apk update
+apk add sbr
 ```
 
+The feeds' indexes are signed, with the keys in this repository's `openwrt/keys/`, and hold only the latest release, so `opkg update && opkg upgrade sbr` or `apk update && apk upgrade sbr` moves to it. The package depends on `kmod-tun` and installs `/usr/bin/sbr` and the procd service `/etc/init.d/sbr`, enabled. Each release also carries the packages as `sbr-openwrt-<cpu>.ipk` and `.apk`, for a router that cannot reach the feed (apk wants `--allow-untrusted` for one unless the key above is installed), and the bare binary as `sbr-linux-<cpu>-musl.tar.gz`.
+
+The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.json` validates it, and the service starts once it exists:
+
 ```sh
-chmod +x /etc/init.d/sbr
-/etc/init.d/sbr enable
 /etc/init.d/sbr start
 logread -e sbr
 ```
 
-procd starts sbr again if it exits, and `/etc/init.d/sbr reload` restarts it only when the configuration has changed.
+procd starts sbr again if it exits, and `/etc/init.d/sbr reload` restarts it only when the configuration has changed. Relative paths in the configuration, such as `cache_file`, resolve against `/etc/sbr`, which is on flash. With `store_fakeip`, sbr rewrites the cache file as new names are looked up; on a router with raw flash rather than eMMC, put `cache_file` under `/tmp`, which is RAM, at the cost of forgetting selections and fake addresses at reboot.
 
 ## A proxy for devices that choose it
 
@@ -68,8 +63,6 @@ A `mixed` inbound on the router's LAN address serves HTTP and SOCKS5 to devices 
 This mode has not yet been tested on a router.
 
 With a `tun` inbound and `auto_route`, sbr creates the TUN device, routes `0.0.0.0/1` and `128.0.0.0/1` through it in the main routing table, and binds its own outbound sockets to the interface that held the default route when it started. Traffic the router forwards for LAN devices follows the main table, so it enters the TUN, and so does the router's own traffic, dnsmasq's upstream queries included.
-
-The TUN device needs `kmod-tun` (`opkg install kmod-tun`, or `apk add kmod-tun` on releases that use apk). GL.iNet's firmware already has it for its OpenVPN client.
 
 ```json
 "inbounds": [

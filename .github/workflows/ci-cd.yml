@@ -9,8 +9,9 @@ name: CI/CD
 # CD runs after `Checks` has passed on main. A push that changes the workspace version to one not yet released (a merged
 # `mise run release` pull request) also releases: the iOS and tvOS builds to
 # TestFlight's public group, from `Release (macOS)`'s xcframework, the
-# Developer ID macOS disk image, the command-line binaries and the GitHub
-# release, whose tag CI creates, then the Homebrew formula for the command line. The Mac app's
+# Developer ID macOS disk image, the command-line binaries, the OpenWrt
+# packages and the GitHub release, whose tag CI creates, then the Homebrew
+# formula for the command line and the OpenWrt feeds. The Mac app's
 # release build is the longest job and publishes nothing, so it starts
 # alongside the checks rather than after them; the release waits for both.
 # Apple's notary comes last, after the release is out, so its queue holds up
@@ -433,12 +434,101 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
 
+  # The OpenWrt packages, built from the musl tarballs, and a feed for each
+  # CPU: an .ipk with a usign-signed index for opkg (OpenWrt 24.10 and
+  # earlier, GL.iNet's firmware), and a signed .apk with a signed index for
+  # apk (25.12 and later). Each format is installed from its feed, as
+  # docs/openwrt.md does it, into an OpenWrt image that uses it. A pull
+  # request without the signing secrets (one from a fork) signs with
+  # throwaway keys. A release attaches the packages and publishes the feeds
+  # to GitHub Pages (`openwrt-feed`).
+  openwrt:
+    name: OpenWrt packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [changes, cli]
+    if: ${{ !cancelled() && needs.cli.result == 'success' }}
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+      RELEASE: ${{ needs.changes.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sbr-cli-linux-*-musl
+          merge-multiple: true
+          path: dist
+      - name: Signing keys
+        env:
+          USIGN_KEY: ${{ secrets.OPENWRT_USIGN_KEY }}
+          APK_KEY: ${{ secrets.OPENWRT_APK_KEY }}
+        run: |
+          keys="$RUNNER_TEMP/keys"
+          mkdir -m 700 "$keys"
+          if [ -n "$USIGN_KEY" ] && [ -n "$APK_KEY" ]; then
+            printf '%s\n' "$USIGN_KEY" > "$keys/usign.sec"
+            printf '%s\n' "$APK_KEY" > "$keys/apk.key"
+            cp openwrt/keys/sbr.pub "$keys/usign.pub"
+            cp openwrt/keys/sbr.pem "$keys/apk.pem"
+          elif [ "$RELEASE" = true ]; then
+            echo "::error::OPENWRT_USIGN_KEY and OPENWRT_APK_KEY are not set; the feeds cannot be signed"
+            exit 1
+          else
+            docker run --rm -v "$keys:/keys" openwrt/rootfs:x86_64-openwrt-24.10 \
+              usign -G -c "throwaway" -s /keys/usign.sec -p /keys/usign.pub
+            docker run --rm -v "$keys:/keys" alpine:3.24 sh -euc '
+              apk add -q openssl
+              openssl ecparam -name prime256v1 -genkey -noout -out /keys/apk.key
+              openssl ec -in /keys/apk.key -pubout -out /keys/apk.pem
+            '
+          fi
+      - name: Build the packages and feeds
+        run: |
+          feed=pages/openwrt
+          mkdir -p "$feed"
+          docker run --rm -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/dist:/dist:ro" \
+            -v "$RUNNER_TEMP/keys:/keys:ro" -v "$PWD/$feed:/feed" openwrt/rootfs:x86_64-openwrt-24.10 \
+            sh /openwrt/package.sh opkg "$VERSION" /dist /feed /keys/usign.sec
+          docker run --rm -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/dist:/dist:ro" \
+            -v "$RUNNER_TEMP/keys:/keys:ro" -v "$PWD/$feed:/feed" alpine:3.24 \
+            sh /openwrt/package.sh apk "$VERSION" /dist /feed /keys/apk.key
+          cp "$RUNNER_TEMP/keys/usign.pub" "$feed/sbr.pub"
+          cp "$RUNNER_TEMP/keys/apk.pem" "$feed/sbr.pem"
+          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=https://sbr.blit.cc/">\n' > pages/index.html
+          mkdir release
+          for dir in "$feed"/opkg/*/; do
+            cpu=$(basename "$dir")
+            cp "$feed"/opkg/"$cpu"/*.ipk "release/sbr-openwrt-$cpu.ipk"
+            cp "$feed"/apk/"$cpu"/*.apk "release/sbr-openwrt-$cpu.apk"
+          done
+          find pages release -type f | sort
+      - name: Install from the feeds
+        run: |
+          python3 -m http.server 8000 --directory pages/openwrt > /dev/null 2>&1 &
+          until curl -fs http://127.0.0.1:8000/sbr.pub > /dev/null; do sleep 0.2; done
+          docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$RUNNER_TEMP/keys:/keys:ro" \
+            openwrt/rootfs:x86_64-openwrt-24.10 \
+            sh /openwrt/test-feed.sh opkg http://127.0.0.1:8000/opkg/x86_64 /keys/usign.pub
+          docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$RUNNER_TEMP/keys:/keys:ro" \
+            openwrt/rootfs:x86_64-openwrt-25.12 \
+            sh /openwrt/test-feed.sh apk http://127.0.0.1:8000/apk/x86_64 /keys/apk.pem
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbr-openwrt
+          path: release
+          if-no-files-found: error
+          retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
+      - if: ${{ needs.changes.outputs.release == 'true' }}
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: pages
+
   # The one status a ruleset needs to require.
   checks:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, actionlint, fmt, linux, apple, changelog, audit, cli]
+    needs: [changes, actionlint, fmt, linux, apple, changelog, audit, cli, openwrt]
     if: always()
     steps:
       - env:
@@ -585,8 +675,8 @@ jobs:
     name: Publish GitHub release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [changes, checks, macos-release, cli, cli-macos]
-    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.cli.result == 'success' && needs.cli-macos.result == 'success' }}
+    needs: [changes, checks, macos-release, cli, cli-macos, openwrt]
+    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.cli.result == 'success' && needs.cli-macos.result == 'success' && needs.openwrt.result == 'success' }}
     env:
       VERSION: ${{ needs.changes.outputs.version }}
     steps:
@@ -599,6 +689,10 @@ jobs:
         with:
           pattern: sbr-cli-*
           merge-multiple: true
+          path: artifacts
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sbr-openwrt
           path: artifacts
       # Release writes go through RELEASE_TOKEN: GitHub refuses the workflow
       # token's tag creation for a commit that changes a workflow ("refusing to
@@ -625,8 +719,9 @@ jobs:
           The command line installs with \`brew install radiosilence/tap/sbr\`
           on macOS (Apple silicon) and Linux; the sbr-*.tar.gz files hold the
           same binary. The -musl ones are linked statically, for Linux without
-          glibc such as OpenWrt ([docs/openwrt.md](https://github.com/radiosilence/sbr/blob/v$VERSION/docs/openwrt.md))
-          and Alpine.
+          glibc such as Alpine. OpenWrt routers install sbr from its package
+          feed, or from the sbr-openwrt-* packages
+          ([docs/openwrt.md](https://github.com/radiosilence/sbr/blob/v$VERSION/docs/openwrt.md)).
           $section
           NOTES
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
@@ -643,7 +738,27 @@ jobs:
           files: |
             artifacts/sbr-${{ needs.changes.outputs.version }}.dmg
             artifacts/sbr-*.tar.gz
+            artifacts/sbr-openwrt-*.ipk
+            artifacts/sbr-openwrt-*.apk
           fail_on_unmatched_files: true
+
+  # The OpenWrt feeds on GitHub Pages, once the release is out. The feed holds
+  # only the latest version, so a router upgrades from it to that release.
+  openwrt-feed:
+    name: OpenWrt feed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' }}
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}openwrt/
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # The command line's Homebrew formula (radiosilence/homebrew-tap), once the
   # release holds its tarballs, so the formula never names a download that
