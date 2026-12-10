@@ -839,14 +839,19 @@ async fn chrome_fingerprint(early_settings: bool) {
 /// XHTTP uploads are framed as Chrome 158's (captured from a `fetch()` POST
 /// and a streaming upload): DATA payloads of at most 16375 bytes, and each
 /// frame after the first flight in TLS records of its own, so a full DATA
-/// frame is one 16 KiB record with its header.
+/// frame is one 16 KiB record with its header. Writes smaller than a frame
+/// fill frames until a flush.
 #[tokio::test]
 async fn xhttp_h2_upload_records_are_chromes() {
     const BULK: usize = 40_000;
     let (mut s, seen, client) = raw_h2_server("stream-one", false, |mut s| async move {
         s.write_all(&[0x55; 3000]).await.unwrap();
         s.flush().await.unwrap();
-        s.write_all(&[0x66; BULK]).await.unwrap();
+        // Relay-sized writes, as iOS reads them: full frames, no small
+        // frame after each write.
+        for chunk in [0x66u8; BULK].chunks(16 * 1024) {
+            s.write_all(chunk).await.unwrap();
+        }
         s.flush().await.unwrap();
         std::future::pending::<()>().await;
     })
@@ -872,7 +877,7 @@ async fn xhttp_h2_upload_records_are_chromes() {
 
     let data: Vec<usize> = frames.iter().filter(|f| f.0 == 0).map(|f| f.1).collect();
     assert!(data.iter().all(|&n| n <= 16375), "DATA frames: {data:?}");
-    assert_eq!(data.iter().filter(|&&n| n == 16375).count(), 2, "DATA frames: {data:?}");
+    assert_eq!(data[1..], [16375, 16375, BULK - 2 * 16375], "DATA frames: {data:?}");
     // After the encrypted Finished and the first flight (SETTINGS and
     // WINDOW_UPDATE), one record per frame: its header and payload plus the
     // content type and tag.

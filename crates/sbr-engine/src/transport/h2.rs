@@ -254,7 +254,7 @@ impl AsyncRead for H2Stream {
 impl AsyncWrite for H2Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        ready!(this.tx.poll_flush_pending(cx))?;
+        ready!(this.tx.poll_flush_pending(cx, false))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -283,7 +283,7 @@ impl AsyncWrite for H2Stream {
             this.tx.pending.reserve(n);
         }
         this.tx.pending.put_slice(&buf[..n]);
-        if let Poll::Ready(Err(e)) = this.tx.poll_flush_pending(cx) {
+        if let Poll::Ready(Err(e)) = this.tx.poll_flush_pending(cx, false) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
@@ -322,8 +322,15 @@ impl H2Send {
         }
     }
 
-    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Sends what `pending` holds as the window allows. With a DATA cap and
+    /// without `all`, a tail shorter than one frame waits for more bytes or a
+    /// flush, so a run of writes goes out as full frames, as a browser sends
+    /// a request body, rather than each write ending in a small frame.
+    fn poll_flush_pending(&mut self, cx: &mut Context<'_>, all: bool) -> Poll<io::Result<()>> {
         while !self.pending.is_empty() {
+            if !all && self.max_data != usize::MAX && self.pending.len() < self.max_data {
+                break;
+            }
             let cap = self.send.capacity();
             if cap == 0 {
                 self.send.reserve_capacity(self.pending.len());
@@ -346,25 +353,25 @@ impl H2Send {
 impl AsyncWrite for H2Send {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_pending(cx))?;
+        ready!(this.poll_flush_pending(cx, false))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(MAX_WRITE);
         this.pending.extend_from_slice(&buf[..n]);
-        if let Poll::Ready(Err(e)) = this.poll_flush_pending(cx) {
+        if let Poll::Ready(Err(e)) = this.poll_flush_pending(cx, false) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_flush_pending(cx)
+        self.get_mut().poll_flush_pending(cx, true)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_pending(cx))?;
+        ready!(this.poll_flush_pending(cx, true))?;
         if !this.closed {
             this.closed = true;
             this.send.send_data(Bytes::new(), true).map_err(h2_err)?;

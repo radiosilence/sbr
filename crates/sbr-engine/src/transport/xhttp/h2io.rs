@@ -195,17 +195,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
             return Poll::Ready(Ok(n));
         }
         let mut left = this.frame.limit(bufs);
-        let frame: Vec<io::IoSlice<'_>> = bufs
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map_while(|s| {
-                let k = s.len().min(left);
-                left -= k;
-                (k > 0).then(|| io::IoSlice::new(&s[..k]))
-            })
-            .collect();
-        let n = ready!(Pin::new(&mut this.io).poll_write_vectored(cx, &frame))?;
-        this.frame.consume(&frame, n);
+        let mut frame = [io::IoSlice::new(&[]); 64];
+        let mut k = 0;
+        for s in bufs.iter().filter(|s| !s.is_empty()) {
+            if left == 0 || k == frame.len() {
+                break;
+            }
+            let take = s.len().min(left);
+            frame[k] = io::IoSlice::new(&s[..take]);
+            left -= take;
+            k += 1;
+        }
+        let frame = &frame[..k];
+        let n = ready!(Pin::new(&mut this.io).poll_write_vectored(cx, frame))?;
+        this.frame.consume(frame, n);
         Poll::Ready(Ok(n))
     }
 
