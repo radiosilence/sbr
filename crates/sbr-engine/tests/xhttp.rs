@@ -892,7 +892,7 @@ async fn xhttp_h2_upload_records_are_chromes() {
     // WINDOW_UPDATE), one record per frame: its header and payload plus the
     // content type and tag, and a padding frame shares the record of the
     // frame after it.
-    let grease = |ty: u8| ty >= 0x21 && (ty - 0x21) % 0x1f == 0;
+    let grease = |ty: u8| ty >= 0x21 && (ty - 0x21).is_multiple_of(0x1f);
     assert!(
         frames.iter().any(|f| grease(f.0)),
         "the first DATA frame is padded: {frames:?}"
