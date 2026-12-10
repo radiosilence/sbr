@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.1
+
+### Security
+
+- **XHTTP uploads have Chrome's TLS record sizes.** XHTTP's HTTP/2 connections now cap DATA payloads at Chrome's 16375 bytes and write one frame per TLS record, as Chrome 158 does, so a full upload frame is a single 16 KiB record. Before, `http2` wrote each DATA frame over 1 KiB as a 1041-byte record followed by the rest of the frame, and filled frames up to whatever size the server allowed (1 MiB for Xray). A passive observer could see that pattern in the sizes of the records. The TLS client behind REALITY and the browser fingerprint also accepts vectored writes now, so a frame header and its payload written together share a record whenever they fit in one, on the `grpc`, `http` and h2mux transports too.
+
 ## 0.12.0
 
 ### Changed
