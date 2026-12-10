@@ -82,7 +82,9 @@ async fn measure(out: &Arc<dyn Outbound>, n: usize, secs: u64, dir: Dir) -> (f64
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0xa5u8; 256 * 1024];
             // Dir::Down: the target only writes once it has the VLESS request.
-            if dir == Dir::Down && s.write_all(b"go").await.is_err() {
+            // Flushed, since this task only reads afterwards and a write the
+            // transport is still holding would never go out.
+            if dir == Dir::Down && (s.write_all(b"go").await.is_err() || s.flush().await.is_err()) {
                 return;
             }
             while Instant::now() < deadline {
