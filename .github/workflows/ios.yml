@@ -205,5 +205,5 @@ jobs:
         run: |
           export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$APPLE_API_KEY_PATH"
-          uv run apple/tools/open-beta.py $SBR_INTERNAL "$SBR_BUILD" "$(cat "$RUNNER_TEMP/notes.txt")"
+          uv run apple/tools/open-beta.py ${SBR_INTERNAL:+"$SBR_INTERNAL"} "$SBR_BUILD" "$(cat "$RUNNER_TEMP/notes.txt")"
           rm -f "$APPLE_API_KEY_PATH"
