@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0
+
+### Added
+
+- **OpenWrt packages and feeds.** sbr installs on OpenWrt from signed package feeds, one for each CPU (arm64, 32-bit ARMv7 and x86_64): opkg feeds for OpenWrt 24.10 and earlier, GL.iNet's firmware among them, and apk feeds for 25.12 and later. The package pulls in `kmod-tun` and installs a procd service; each release also carries the packages. docs/openwrt.md covers installing, serving a proxy to the LAN, and routing the whole LAN through a TUN, which has not yet been tested on a router.
+
+### Changed
+
+- **Linux binaries are static.** The Linux command line is linked statically against musl, so it runs on any distribution: the glibc 2.35 minimum is gone, and Alpine and OpenWrt run the same binary. Throughput is unchanged (BENCHMARKS.md, "glibc and musl"). There is a 32-bit ARMv7 build as well, `sbr-linux-armv7.tar.gz`. The TUN device's ioctls take libc's request type, which musl requires.
+
 ## 0.12.2
 
 ### Security
