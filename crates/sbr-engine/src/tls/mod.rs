@@ -124,10 +124,17 @@ impl BrowserClient {
                     ServerName::DnsName(d) if !t.disable_sni => d.as_ref().to_owned(),
                     _ => {
                         return Err(invalid(
-                            "tls.ech: needs a server name to hide (a domain, with SNI enabled)",
+                            "tls.ech: the browser handshake needs a server name to hide (a domain, with SNI \
+                             enabled); set tls.utls.enabled to false to use rustls",
                         ));
                     }
                 };
+                // Checked here as the browser client reads it, so a config it
+                // cannot use fails at load rather than on every connection.
+                if let Some(pem) = inline_or_file(&e.config, &e.config_path, base)? {
+                    sbr_reality::EchConfigList::parse(&ech::config_list_pem(&pem)?)
+                        .map_err(|err| invalid(format!("tls.ech.config: {err}")))?;
+                }
                 (fingerprint, Some(Arc::new(ech::EchSource::new(e, &name, base, dns)?)))
             }
             _ => (fingerprint, None),
@@ -450,6 +457,13 @@ impl TlsClient {
     ) -> Result<Self, String> {
         if t.reality.as_ref().is_some_and(|r| r.enabled) {
             return Ok(Self::Reality(Arc::new(RealityClient::new(t, server)?)));
+        }
+        // A profile without `utls` keeps rustls' ECH where the browser
+        // client cannot offer it: there is no server name to hide.
+        let ech_without_name = t.ech.as_ref().is_some_and(|e| e.enabled)
+            && (t.disable_sni || !matches!(parse_server_name(t, server)?, ServerName::DnsName(_)));
+        if t.utls.is_none() && ech_without_name {
+            return Ok(Self::Rustls(Arc::new(RustlsClient::new(t, server, base, dns)?)));
         }
         if let Some(fp) = browser_fingerprint(t)? {
             return Ok(Self::Browser(Arc::new(BrowserClient::new(t, server, base, fp, dns)?)));

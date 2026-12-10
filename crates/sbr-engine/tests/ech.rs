@@ -470,25 +470,33 @@ fn go_server(hrr: bool) -> Option<GoServer> {
     use base64::Engine as _;
     use std::io::BufRead as _;
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/go/echserver.go");
+    // Built first and run directly: `go run` would leave the server running
+    // as its child when the test kills it.
+    let bin = std::env::temp_dir().join(format!("sbr-ech-go-{}", std::process::id()));
     let mut go_cmds = [Command::new("go"), Command::new("mise")];
     go_cmds[1].args(["exec", "go", "--", "go"]);
-    let mut child = None;
-    for mut cmd in go_cmds {
-        cmd.arg("run")
+    let built = go_cmds.into_iter().any(|mut cmd| {
+        cmd.arg("build")
+            .arg("-o")
+            .arg(&bin)
             .arg(&src)
-            .args(hrr.then_some("-hrr"))
             .env("GOTOOLCHAIN", "local")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Ok(c) = cmd.spawn() {
-            child = Some(c);
-            break;
-        }
-    }
-    let Some(mut child) = child else {
-        eprintln!("note: no Go toolchain found; skipping the Go ECH tests");
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !built {
+        eprintln!("note: could not build the Go ECH server (no Go 1.25 or later); skipping");
         return None;
-    };
+    }
+    let mut child = Command::new(&bin)
+        .args(hrr.then_some("-hrr"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _ = std::fs::remove_file(&bin);
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     let mut field = |name: &str| -> Option<String> {
         let line = lines.next()?.ok()?;
@@ -498,8 +506,8 @@ fn go_server(hrr: bool) -> Option<GoServer> {
     let (Some(addr), Some(ca), Some(current), Some(stale)) = (field("addr"), field("ca"), field("ech"), field("stale"))
     else {
         let _ = child.kill();
-        eprintln!("note: the Go ECH server did not start (Go older than 1.25?); skipping");
-        return None;
+        let _ = child.wait();
+        panic!("the Go ECH server did not start");
     };
     let ca_pem = format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----\n");
     Some(GoServer {

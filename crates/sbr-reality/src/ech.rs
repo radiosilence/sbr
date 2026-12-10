@@ -133,6 +133,9 @@ impl EchConfigList {
 /// RFC 9849 §6.1.7: LDH labels of at most 63 octets, not starting or
 /// ending with a dot, and not something an IPv4 parser would accept.
 fn valid_public_name(name: &str) -> bool {
+    if !name.is_ascii() {
+        return false;
+    }
     let labels: Vec<&str> = name.split('.').collect();
     let ldh = |l: &&str| {
         !l.is_empty()
@@ -477,6 +480,7 @@ pub(crate) mod tests {
             x25519(6, &[(1, 1)], "192.0.2.1", &[]),
             x25519(7, &[(1, 1)], "a.0x1f", &[]),
             x25519(8, &[(1, 1)], "-bad-.test", &[]),
+            x25519(11, &[(1, 1)], "x.a\u{e9}", &[]),
         ];
         for c in &skipped {
             assert!(EchConfigList::choose(&list(std::slice::from_ref(c))).unwrap().is_none());

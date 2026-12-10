@@ -49,6 +49,12 @@ const MAX_CERT_CHAIN: usize = 1 << 17;
 /// The ChangeCipherSpec record a middlebox-compatible client sends once.
 const CCS_RECORD: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 
+const ALERT_DECODE_ERROR: u8 = 50;
+
+fn rejected(retry_configs: Option<Vec<u8>>) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionRefused, crate::EchRejected { retry_configs })
+}
+
 /// How the server is authenticated.
 pub(crate) enum Auth<'a> {
     Reality {
@@ -733,27 +739,27 @@ where
     );
     if ech.is_some() && !ech_accepted {
         // RFC 9849 §6.1.6: the handshake with the public name only proves
-        // the retry_configs genuine; end it with ech_required.
-        let retry_configs = match negotiated.ech_retry_configs {
-            Some(list) => match EchConfigList::choose(&list) {
-                Ok(Some(_)) => Some(list),
-                Ok(None) => None,
-                Err(_) => return Err(invalid("malformed ECH retry_configs")),
-            },
-            None => None,
+        // the retry_configs genuine; end it with ech_required, or with
+        // decode_error if they do not parse.
+        let retry_configs = negotiated
+            .ech_retry_configs
+            .map(|list| match EchConfigList::choose(&list) {
+                Ok(Some(_)) => Ok(Some(list)),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            });
+        let alert = match retry_configs {
+            Some(Err(_)) => ALERT_DECODE_ERROR,
+            _ => ALERT_ECH_REQUIRED,
         };
-        seal_record(
-            &mut RecordKey::new(suite, c_ap),
-            &mut out,
-            CT_ALERT,
-            &[2, ALERT_ECH_REQUIRED],
-        );
+        seal_record(&mut RecordKey::new(suite, c_ap), &mut out, CT_ALERT, &[2, alert]);
         let _ = io.write_all(&out).await;
         let _ = io.flush().await;
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            crate::EchRejected { retry_configs },
-        ));
+        return match retry_configs {
+            Some(Err(_)) => Err(invalid("malformed ECH retry_configs")),
+            Some(Ok(retry_configs)) => Err(rejected(retry_configs)),
+            None => Err(rejected(None)),
+        };
     }
     io.write_all(&out).await?;
     io.flush().await?;
