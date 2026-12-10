@@ -608,8 +608,21 @@ async fn ech_outer_hello_is_the_browser_hello() {
             !u16s(&versions[1..]).contains(&0x0303),
             "inner hello offers TLS 1.3 only"
         );
+        let compressed = u16s(&inner_exts.iter().find(|e| e.0 == 0xfd00).unwrap().1[1..]);
+        for tls12_only in [0x0017, 0xff01, 0x000b, 0x0023] {
+            assert!(
+                inner_exts.iter().all(|e| e.0 != tls12_only) && !compressed.contains(&tls12_only),
+                "{fp:?}: {tls12_only:#06x} in the inner hello"
+            );
+        }
         if fp == Fingerprint::Chrome {
             assert!(suites.iter().all(|&s| is_grease(s) || s >> 8 == 0x13));
+            // BoringSSL compresses both GREASE extensions.
+            assert_eq!(compressed.iter().filter(|&&t| is_grease(t)).count(), 2);
+        } else {
+            // NSS keeps the outer suites and puts the inner ECH extension first.
+            assert!(suites.iter().any(|&s| s >> 8 == 0xc0));
+            assert_eq!(inner_exts[0].0, 0xfe0d);
         }
         let refs = &inner_exts.iter().find(|e| e.0 == 0xfd00).unwrap().1;
         let refs = u16s(&refs[1..]);

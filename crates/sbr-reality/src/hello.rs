@@ -126,9 +126,12 @@ struct Spec {
     /// The X25519 share repeats the X25519 half of the hybrid share
     /// (NSS; uTLS `ReuseHybridAndClassicalKeyShares`).
     reuse_x25519: bool,
-    /// ECH's ClientHelloInner drops the TLS 1.2 cipher suites and
-    /// extensions (BoringSSL); NSS keeps them, compressed.
-    inner_tls13_only: bool,
+    /// ECH's ClientHelloInner drops the TLS 1.2 cipher suites (BoringSSL);
+    /// NSS keeps the outer list. Both drop the TLS 1.2-only extensions.
+    inner_tls13_suites_only: bool,
+    /// ECH's ClientHelloInner starts with the inner ECH extension (NSS);
+    /// BoringSSL keeps it in its outer position.
+    inner_ech_first: bool,
 }
 
 // Cipher suites.
@@ -224,7 +227,8 @@ const CHROME: Spec = Spec {
     ],
     shuffle: true,
     reuse_x25519: false,
-    inner_tls13_only: true,
+    inner_tls13_suites_only: true,
+    inner_ech_first: false,
 };
 
 const FIREFOX: Spec = Spec {
@@ -248,7 +252,8 @@ const FIREFOX: Spec = Spec {
     ],
     shuffle: false,
     reuse_x25519: true,
-    inner_tls13_only: false,
+    inner_tls13_suites_only: false,
+    inner_ech_first: true,
 };
 
 const APPLE: Spec = Spec {
@@ -272,7 +277,8 @@ const APPLE: Spec = Spec {
     ],
     shuffle: false,
     reuse_x25519: false,
-    inner_tls13_only: false,
+    inner_tls13_suites_only: false,
+    inner_ech_first: false,
 };
 
 fn spec(fp: Fingerprint) -> &'static Spec {
@@ -581,7 +587,9 @@ impl Hello {
     /// handshake message for the transcript, and the EncodedClientHelloInner
     /// (no header, empty session id, no padding yet) to encrypt. Extensions
     /// equal to the outer ones go last, in outer order, and are compressed
-    /// into one ech_outer_extensions in the encoded form, as BoringSSL does.
+    /// into one ech_outer_extensions in the encoded form, as BoringSSL
+    /// (`ssl_add_clienthello_tlsext_inner`) and NSS
+    /// (`tls13_ConstructInnerExtensionsFromOuter`) do.
     pub(crate) fn encode_inner(
         &self,
         name: Option<&str>,
@@ -593,7 +601,13 @@ impl Hello {
             .extensions(shares, cookie, Part::Inner(name))
             .into_iter()
             .partition(|(_, _, copied)| *copied);
-        let own: Vec<(u16, Vec<u8>)> = own.into_iter().map(|(ty, body, _)| (ty, body)).collect();
+        let mut own: Vec<(u16, Vec<u8>)> = own.into_iter().map(|(ty, body, _)| (ty, body)).collect();
+        if self.spec.inner_ech_first
+            && let Some(i) = own.iter().position(|e| e.0 == EXT_ECH)
+        {
+            let ech = own.remove(i);
+            own.insert(0, ech);
+        }
         let copied: Vec<(u16, Vec<u8>)> = copied.into_iter().map(|(ty, body, _)| (ty, body)).collect();
         // The inner hello negotiates TLS 1.3 only (RFC 9849 §6.1).
         let suites: Vec<u16> = self
@@ -601,7 +615,7 @@ impl Hello {
             .suites
             .iter()
             .copied()
-            .filter(|&s| !self.spec.inner_tls13_only || s == GREASE || s >> 8 == 0x13)
+            .filter(|&s| !self.spec.inner_tls13_suites_only || s == GREASE || s >> 8 == 0x13)
             .collect();
 
         let mut full_exts = own.clone();
@@ -666,8 +680,9 @@ impl Hello {
         };
         for e in &self.exts {
             match *e {
-                Ext::Grease1 => push(g.ext1, false, &|_| {}),
-                Ext::Grease2 => push(g.ext2, false, &|b| b.push(0)),
+                // BoringSSL compresses both GREASE extensions into the inner hello.
+                Ext::Grease1 => push(g.ext1, true, &|_| {}),
+                Ext::Grease2 => push(g.ext2, true, &|b| b.push(0)),
                 Ext::Sni => {
                     let name = match part {
                         Part::Outer => self.server_name.as_deref().unwrap_or_default(),
@@ -681,8 +696,10 @@ impl Hello {
                         })
                     })
                 }
+                // The inner hello negotiates TLS 1.3 only, so neither browser
+                // sends it the TLS 1.2-only extensions.
                 Ext::ExtendedMasterSecret | Ext::RenegotiationInfo | Ext::PointFormats | Ext::SessionTicket
-                    if inner && self.spec.inner_tls13_only => {}
+                    if inner => {}
                 Ext::ExtendedMasterSecret => push(0x0017, true, &|_| {}),
                 Ext::RenegotiationInfo => push(0xff01, true, &|b| b.push(0)),
                 Ext::Groups(groups) => push(0x000a, true, &|b| {
