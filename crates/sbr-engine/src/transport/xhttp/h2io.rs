@@ -78,20 +78,93 @@ fn chrome() -> http2::client::Builder {
     b
 }
 
+/// Chrome's largest DATA payload (`kMaxSpdyFrameChunkSize` in Chromium's
+/// `net/spdy/spdy_session.h`): with its 9-byte header, a full frame is one
+/// 16 KiB TLS record, whatever frame size the server allows.
+pub const MAX_DATA: usize = 16 * 1024 - 9;
+
 /// Holds the client's writes until its first flush and hands them to the
 /// stream as one write, so the preface, SETTINGS and WINDOW_UPDATE share a
 /// TLS record as Chrome's do (`SpdySession::SendInitialData`); `http2`
 /// writes the preface on its own. `flushed` fires once that write is out.
 /// Reads wait for it too: a server SETTINGS already readable (TLS 1.3
 /// 0.5-RTT data) would otherwise put its ACK into that first write.
-struct FirstFlight<S> {
+///
+/// After that, each write reaching the stream ends at a frame boundary, one
+/// frame per write as Chrome's `SpdySession` writes them, so every frame is
+/// sealed in TLS records of its own: a DATA frame of up to [`MAX_DATA`]
+/// bytes is one record with its header, and a control frame `http2`
+/// queued ahead of it does not push it across a record boundary.
+struct ChromeWrites<S> {
     io: S,
     buf: Option<Vec<u8>>,
     flushed: Option<oneshot::Sender<()>>,
     reader: Option<Waker>,
+    frame: FramePos,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for FirstFlight<S> {
+/// Where the writes are within the current HTTP/2 frame.
+#[derive(Clone, Copy, Default)]
+struct FramePos {
+    head: [u8; 9],
+    seen: usize,
+    left: usize,
+}
+
+impl FramePos {
+    /// Moves over `data`, stopping at the end of the frame. Returns the bytes
+    /// taken and whether the frame ended there.
+    fn advance(&mut self, data: &[u8]) -> (usize, bool) {
+        let mut i = 0;
+        while i < data.len() {
+            if self.seen < 9 {
+                self.head[self.seen] = data[i];
+                self.seen += 1;
+                i += 1;
+                if self.seen < 9 {
+                    continue;
+                }
+                self.left = u32::from_be_bytes([0, self.head[0], self.head[1], self.head[2]]) as usize;
+            } else {
+                let k = self.left.min(data.len() - i);
+                self.left -= k;
+                i += k;
+            }
+            if self.left == 0 {
+                *self = Self::default();
+                return (i, true);
+            }
+        }
+        (i, false)
+    }
+
+    /// How many bytes of `bufs` reach the end of the current frame (all of
+    /// them if it continues past them).
+    fn limit(mut self, bufs: &[io::IoSlice<'_>]) -> usize {
+        let mut total = 0;
+        for s in bufs {
+            let (n, end) = self.advance(s);
+            total += n;
+            if end {
+                break;
+            }
+        }
+        total
+    }
+
+    fn consume(&mut self, bufs: &[io::IoSlice<'_>], mut n: usize) {
+        for s in bufs {
+            if n == 0 {
+                break;
+            }
+            let k = s.len().min(n);
+            self.advance(&s[..k]);
+            n -= k;
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ChromeWrites<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.buf.is_some() {
@@ -102,16 +175,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for FirstFlight<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for FirstFlight<S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        match &mut this.buf {
-            Some(b) => {
-                b.extend_from_slice(data);
-                Poll::Ready(Ok(data.len()))
-            }
-            None => Pin::new(&mut this.io).poll_write(cx, data),
-        }
+        self.poll_write_vectored(cx, &[io::IoSlice::new(data)])
     }
 
     // Vectored, so a DATA frame's header and payload share a TLS record.
@@ -121,16 +187,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FirstFlight<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        match &mut this.buf {
-            Some(b) => {
-                let n = bufs.iter().map(|s| s.len()).sum();
-                for s in bufs {
-                    b.extend_from_slice(s);
-                }
-                Poll::Ready(Ok(n))
+        if let Some(b) = &mut this.buf {
+            let n = bufs.iter().map(|s| s.len()).sum();
+            for s in bufs {
+                b.extend_from_slice(s);
             }
-            None => Pin::new(&mut this.io).poll_write_vectored(cx, bufs),
+            return Poll::Ready(Ok(n));
         }
+        let mut left = this.frame.limit(bufs);
+        let frame: Vec<io::IoSlice<'_>> = bufs
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map_while(|s| {
+                let k = s.len().min(left);
+                left -= k;
+                (k > 0).then(|| io::IoSlice::new(&s[..k]))
+            })
+            .collect();
+        let n = ready!(Pin::new(&mut this.io).poll_write_vectored(cx, &frame))?;
+        this.frame.consume(&frame, n);
+        Poll::Ready(Ok(n))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -186,11 +262,12 @@ impl H2Conn {
             .await
             .inspect_err(|_| self.dead.store(true, Ordering::Relaxed))?;
         let (flushed, first_flight) = oneshot::channel();
-        let s = FirstFlight {
+        let s = ChromeWrites {
             io: s,
             buf: Some(Vec::with_capacity(128)),
             flushed: Some(flushed),
             reader: None,
+            frame: FramePos::default(),
         };
         let (send, mut conn) = chrome().handshake::<_, Bytes>(s).await.map_err(|e| {
             self.dead.store(true, Ordering::Relaxed);
@@ -273,7 +350,7 @@ pub async fn send_body(send: &mut SendStream<Bytes>, mut data: Bytes) -> io::Res
         if cap == 0 {
             continue;
         }
-        let chunk = data.split_to(cap.min(data.len()));
+        let chunk = data.split_to(cap.min(data.len()).min(MAX_DATA));
         send.send_data(chunk, data.is_empty()).map_err(h2_err)?;
     }
     Ok(())
@@ -349,5 +426,46 @@ impl AsyncRead for H2Down {
                 Recv::Done => return Poll::Ready(Ok(())),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::IoSlice;
+
+    use super::FramePos;
+
+    fn frame(len: usize) -> Vec<u8> {
+        let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, 0, 0, 0, 0, 0, 1];
+        f.resize(9 + len, 7);
+        f
+    }
+
+    #[test]
+    fn a_write_stops_at_the_end_of_its_frame() {
+        let a = frame(13);
+        let b = frame(4);
+        let pos = FramePos::default();
+        assert_eq!(pos.limit(&[IoSlice::new(&a), IoSlice::new(&b)]), a.len());
+        // A frame header and payload in separate slices, as http2 chains them.
+        let c = frame(2000);
+        assert_eq!(
+            pos.limit(&[IoSlice::new(&c[..9]), IoSlice::new(&c[9..]), IoSlice::new(&a)]),
+            c.len()
+        );
+        // An empty frame (a SETTINGS ACK) ends with its header.
+        let ack = frame(0);
+        assert_eq!(pos.limit(&[IoSlice::new(&[ack.clone(), a.clone()].concat())]), 9);
+    }
+
+    #[test]
+    fn partial_writes_keep_the_position() {
+        let a = [frame(100), frame(5)].concat();
+        let mut pos = FramePos::default();
+        // 4 bytes of the header, then the rest of the first frame.
+        pos.consume(&[IoSlice::new(&a[..4])], 4);
+        assert_eq!(pos.limit(&[IoSlice::new(&a[4..])]), 105);
+        pos.consume(&[IoSlice::new(&a[4..109])], 105);
+        assert_eq!(pos.limit(&[IoSlice::new(&a[109..])]), 14);
     }
 }

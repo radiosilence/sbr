@@ -304,14 +304,21 @@ pub struct H2Send {
     send: SendStream<Bytes>,
     pending: BytesMut,
     closed: bool,
+    max_data: usize,
 }
 
 impl H2Send {
     pub fn new(send: SendStream<Bytes>) -> Self {
+        Self::with_max_data(send, usize::MAX)
+    }
+
+    /// Hands the connection at most `max_data` bytes per DATA frame.
+    pub fn with_max_data(send: SendStream<Bytes>, max_data: usize) -> Self {
         Self {
             send,
             pending: BytesMut::new(),
             closed: false,
+            max_data,
         }
     }
 
@@ -326,7 +333,10 @@ impl H2Send {
                     None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 }
             }
-            let chunk = self.pending.split_to(cap.min(self.pending.len())).freeze();
+            let chunk = self
+                .pending
+                .split_to(cap.min(self.pending.len()).min(self.max_data))
+                .freeze();
             self.send.send_data(chunk, false).map_err(h2_err)?;
         }
         Poll::Ready(Ok(()))
