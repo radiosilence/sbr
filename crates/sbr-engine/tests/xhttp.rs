@@ -620,7 +620,21 @@ async fn xhttp_h2_chrome_fingerprint_early_server_settings() {
     chrome_fingerprint(true).await;
 }
 
-async fn chrome_fingerprint(early_settings: bool) {
+type TappedTls = tokio_rustls::server::TlsStream<Tap<TcpStream>>;
+
+/// A TLS 1.3 h2 listener with a fresh self-signed certificate, and an XHTTP
+/// outbound (browser TLS, the default) pointed at it in `mode`. The client
+/// runs `drive` on the connected stream. Returns the server side after the
+/// handshake and the raw bytes read from the client.
+async fn raw_h2_server<F, Fut>(
+    mode: &str,
+    early_settings: bool,
+    drive: F,
+) -> (TappedTls, Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>)
+where
+    F: FnOnce(sbr_engine::sbr_core::Stream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
     use std::io::Write as _;
 
     use rustls::pki_types::pem::PemObject;
@@ -652,13 +666,17 @@ async fn chrome_fingerprint(early_settings: bool) {
         "server_port": port,
         "uuid": UUID,
         "tls": {"enabled": true, "server_name": SNI, "certificate": cert_pem},
-        "transport": {"type": "xhttp", "path": "/xh", "mode": "packet-up"},
+        "transport": {"type": "xhttp", "path": "/xh", "mode": mode},
     })]);
     let out = engine.outbound("x").unwrap().clone();
     let client = tokio::spawn(async move {
-        let _ = out
+        let _engine = engine;
+        if let Ok(s) = out
             .connect(&Destination::from(SocketAddr::from(([127, 0, 0, 1], 9))))
-            .await;
+            .await
+        {
+            drive(s).await;
+        }
     });
 
     let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), l.accept())
@@ -673,7 +691,7 @@ async fn chrome_fingerprint(early_settings: bool) {
     let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tap)
         .await
         .unwrap();
-    let mut s = start
+    let s = start
         .into_stream_with(cfg, |conn| {
             if early_settings {
                 // An empty SETTINGS frame, queued before the handshake runs.
@@ -683,22 +701,49 @@ async fn chrome_fingerprint(early_settings: bool) {
         .await
         .unwrap();
     assert_eq!(s.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    (s, seen, client)
+}
+
+/// One HTTP/2 frame: (type, flags, stream, payload).
+async fn read_frame(s: &mut TappedTls) -> (u8, u8, u32, Vec<u8>) {
+    let mut h = [0u8; 9];
+    s.read_exact(&mut h).await.unwrap();
+    let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+    let mut p = vec![0u8; len];
+    s.read_exact(&mut p).await.unwrap();
+    let sid = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+    (h[3], h[4], sid, p)
+}
+
+/// Lengths of the client's sealed TLS 1.3 records (outer type 23), the
+/// encrypted Finished first.
+fn sealed_records(raw: &[u8]) -> Vec<usize> {
+    let mut sealed = Vec::new();
+    let mut i = 0;
+    while i + 5 <= raw.len() {
+        let len = u16::from_be_bytes([raw[i + 3], raw[i + 4]]) as usize;
+        if raw[i] == 23 {
+            sealed.push(len);
+        }
+        i += 5 + len;
+    }
+    sealed
+}
+
+async fn chrome_fingerprint(early_settings: bool) {
+    // The client keeps its stream, and the engine with it, until the end.
+    let (mut s, seen, client) = raw_h2_server("packet-up", early_settings, |_s| std::future::pending()).await;
 
     let mut preface = [0u8; 24];
     s.read_exact(&mut preface).await.unwrap();
     assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
 
-    // Frames up to and including the first HEADERS: (type, flags, stream, payload).
+    // Frames up to and including the first HEADERS.
     let mut frames = Vec::new();
     loop {
-        let mut h = [0u8; 9];
-        s.read_exact(&mut h).await.unwrap();
-        let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
-        let mut p = vec![0u8; len];
-        s.read_exact(&mut p).await.unwrap();
-        let sid = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
-        let headers = h[3] == 1;
-        frames.push((h[3], h[4], sid, p));
+        let f = read_frame(&mut s).await;
+        let headers = f.0 == 1;
+        frames.push(f);
         if headers {
             break;
         }
@@ -787,16 +832,65 @@ async fn chrome_fingerprint(early_settings: bool) {
     // The client's TLS 1.3 records: after its encrypted Finished, the first
     // application record holds exactly the preface, SETTINGS and
     // WINDOW_UPDATE (70 bytes, plus the content type and a 16-byte tag).
-    let raw = seen.lock().unwrap().clone();
-    let mut sealed = Vec::new();
-    let mut i = 0;
-    while i + 5 <= raw.len() {
-        let len = u16::from_be_bytes([raw[i + 3], raw[i + 4]]) as usize;
-        if raw[i] == 23 {
-            sealed.push(len);
-        }
-        i += 5 + len;
-    }
+    let sealed = sealed_records(&seen.lock().unwrap());
     assert!(sealed.len() >= 3, "records: {sealed:?}");
     assert_eq!(sealed[1], 24 + 9 + 24 + 9 + 4 + 17, "records: {sealed:?}");
+}
+
+/// XHTTP uploads are framed as Chrome 158's (captured from a `fetch()` POST
+/// and a streaming upload): DATA payloads of at most 16375 bytes, and each
+/// frame after the first flight in TLS records of its own, so a full DATA
+/// frame is one 16 KiB record with its header. Bulk writes fill frames
+/// across write boundaries; a short write is sent without a flush.
+#[tokio::test]
+async fn xhttp_h2_upload_records_are_chromes() {
+    const BULK: usize = 40_000;
+    let (mut s, seen, client) = raw_h2_server("stream-one", false, |mut s| async move {
+        // No flushes: a short write goes out by itself.
+        s.write_all(&[0x55; 3000]).await.unwrap();
+        // Relay-sized writes, as iOS reads them: full frames, no small
+        // frame after each write, and the last short write carries the
+        // held tail.
+        for chunk in [0x66u8; BULK].chunks(16 * 1024) {
+            s.write_all(chunk).await.unwrap();
+        }
+        std::future::pending::<()>().await;
+    })
+    .await;
+
+    let mut preface = [0u8; 24];
+    s.read_exact(&mut preface).await.unwrap();
+    let frames = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut frames = Vec::new();
+        let mut data = 0;
+        while data < 3000 + BULK {
+            let (ty, _, _, p) = read_frame(&mut s).await;
+            if ty == 0 {
+                data += p.len();
+            }
+            frames.push((ty, p.len()));
+        }
+        frames
+    })
+    .await
+    .expect("upload incomplete");
+    client.abort();
+
+    let data: Vec<usize> = frames.iter().filter(|f| f.0 == 0).map(|f| f.1).collect();
+    assert!(data.iter().all(|&n| n <= 16375), "DATA frames: {data:?}");
+    // Every frame but the last is full, however the writes were timed
+    // against the stream's flow-control grants.
+    let (last, full) = data.split_last().unwrap();
+    assert!(
+        full.iter().all(|&n| n == 16375) && *last <= 16375,
+        "DATA frames: {data:?}"
+    );
+    assert!(full.len() >= 2, "DATA frames: {data:?}");
+    // After the encrypted Finished and the first flight (SETTINGS and
+    // WINDOW_UPDATE), one record per frame: its header and payload plus the
+    // content type and tag.
+    let sealed = sealed_records(&seen.lock().unwrap());
+    let expected: Vec<usize> = frames[2..].iter().map(|f| 9 + f.1 + 17).collect();
+    assert_eq!(sealed[2..], expected[..], "frames {frames:?}");
+    assert!(sealed.contains(&(16 * 1024 + 17)));
 }

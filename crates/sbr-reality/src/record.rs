@@ -158,12 +158,26 @@ impl ReadBuf {
 
 /// Appends one protected record carrying `payload` as `content_type`.
 pub(crate) fn seal_record(key: &mut RecordKey, out: &mut Vec<u8>, content_type: u8, payload: &[u8]) {
-    debug_assert!(payload.len() <= MAX_PLAINTEXT);
-    let len = payload.len() + 1 + TAG_LEN;
-    let header = [CT_APPLICATION_DATA, 3, 3, (len >> 8) as u8, len as u8];
+    seal_record_with(key, out, content_type, payload.len(), |out| {
+        out.extend_from_slice(payload)
+    });
+}
+
+/// Like [`seal_record`], with the `len` payload bytes appended to `out` by `fill`.
+pub(crate) fn seal_record_with(
+    key: &mut RecordKey,
+    out: &mut Vec<u8>,
+    content_type: u8,
+    len: usize,
+    fill: impl FnOnce(&mut Vec<u8>),
+) {
+    debug_assert!(len <= MAX_PLAINTEXT);
+    let rlen = len + 1 + TAG_LEN;
+    let header = [CT_APPLICATION_DATA, 3, 3, (rlen >> 8) as u8, rlen as u8];
     let start = out.len();
     out.extend_from_slice(&header);
-    out.extend_from_slice(payload);
+    fill(out);
+    debug_assert_eq!(out.len(), start + HEADER_LEN + len);
     out.push(content_type);
     let tag = key.seal(header, &mut out[start + HEADER_LEN..]);
     out.extend_from_slice(&tag);
