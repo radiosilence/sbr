@@ -1,0 +1,1 @@
+- **Releases reach the open beta again.** The release job waits until App Store Connect has made each build available for external testing before adding it to the public TestFlight group. Processing reports VALID first, and adding a build then had failed with 404 since v0.9.0.
