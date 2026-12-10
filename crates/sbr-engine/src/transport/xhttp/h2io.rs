@@ -94,13 +94,15 @@ pub const MAX_DATA: usize = 16 * 1024 - 9;
 /// frame per write as Chrome's `SpdySession` writes them, so every frame is
 /// sealed in TLS records of its own: a DATA frame of up to [`MAX_DATA`]
 /// bytes is one record with its header, and a control frame `http2`
-/// queued ahead of it does not push it across a record boundary.
+/// queued ahead of it does not push it across a record boundary, except
+/// for the [`Padding`] sealed with a stream's first DATA frames.
 struct ChromeWrites<S> {
     io: S,
     buf: Option<Vec<u8>>,
     flushed: Option<oneshot::Sender<()>>,
     reader: Option<Waker>,
     frame: FramePos,
+    pad: Padding,
 }
 
 /// Where the writes are within the current HTTP/2 frame.
@@ -112,6 +114,10 @@ struct FramePos {
 }
 
 impl FramePos {
+    fn is_start(&self) -> bool {
+        self.seen == 0
+    }
+
     /// Moves over `data`, stopping at the end of the frame. Returns the bytes
     /// taken and whether the frame ended there.
     fn advance(&mut self, data: &[u8]) -> (usize, bool) {
@@ -164,6 +170,109 @@ impl FramePos {
     }
 }
 
+/// HTTP/2 frame types reserved for greasing (`0x1f * N + 0x21`), which no
+/// extension will be assigned. A receiver discards a frame of a type it does
+/// not know (RFC 9113, 5.5), and such a frame is not flow-controlled.
+const GREASE_TYPES: [u8; 8] = [0x21, 0x40, 0x5f, 0x7e, 0x9d, 0xbc, 0xdb, 0xfa];
+/// DATA frames padded at the start of each request body: Vision's
+/// `NumberOfPacketToFilter`.
+const PADDED_FRAMES: u8 = 8;
+/// Streams tracked at once; more means streams that ended without
+/// END_STREAM (reset), and the list starts again.
+const PADDED_STREAMS: usize = 1024;
+const RECORD: usize = 16 * 1024;
+
+/// Hides the sizes of the inner connection's handshake records. Each
+/// request body's first [`PADDED_FRAMES`] DATA frames carry the first
+/// records of a proxied connection (its ClientHello and Finished), and each
+/// is sealed together with a frame of a [`GREASE_TYPES`] type, so the TLS
+/// record holding both no longer gives their size away. The lengths are
+/// Vision's: a frame under 900 bytes grows to a record of 900 to 1399
+/// bytes, a longer one by 9 to 264. Only the server (or the CDN) sees the
+/// extra frame, inside TLS, and discards it.
+#[derive(Default)]
+struct Padding {
+    /// The frame to write ahead of the current one, and how much of it is
+    /// written.
+    frame: Vec<u8>,
+    sent: usize,
+    /// Whether the current frame has been looked at.
+    decided: bool,
+    /// DATA frames padded so far, per request body still being padded.
+    streams: std::collections::HashMap<u32, u8>,
+}
+
+impl Padding {
+    /// Looks at the header of the frame about to be written, and queues the
+    /// padding frame for it if it gets one.
+    fn next_frame(&mut self, head: &[u8; 9]) {
+        self.decided = true;
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let (ty, end_stream) = (head[3], head[4] & 1 == 1);
+        let sid = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+        match ty {
+            // A request with a body.
+            1 if !end_stream => {
+                if self.streams.len() >= PADDED_STREAMS {
+                    self.streams.clear();
+                }
+                self.streams.entry(sid).or_insert(0);
+                return;
+            }
+            0 => {}
+            _ => return,
+        }
+        let Some(count) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        *count += 1;
+        if end_stream || *count == PADDED_FRAMES {
+            self.streams.remove(&sid);
+        }
+        let record = 9 + len;
+        let pad = if len < 900 {
+            (900 + fastrand::usize(..500)).saturating_sub(record + 9)
+        } else {
+            fastrand::usize(..256)
+        };
+        if record + 9 + pad > RECORD {
+            return;
+        }
+        self.frame.clear();
+        self.sent = 0;
+        self.frame.extend_from_slice(&(pad as u32).to_be_bytes()[1..]);
+        self.frame.push(GREASE_TYPES[fastrand::usize(..GREASE_TYPES.len())]);
+        // No flags, stream 0, and a zeroed payload.
+        self.frame.resize(9 + pad, 0);
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.frame[self.sent..]
+    }
+
+    fn wrote(&mut self, n: usize) {
+        self.sent += n;
+        if self.sent == self.frame.len() {
+            self.frame.clear();
+            self.sent = 0;
+        }
+    }
+}
+
+/// The first 9 bytes of `bufs`, if there are that many.
+fn frame_head(bufs: &[io::IoSlice<'_>]) -> Option<[u8; 9]> {
+    let mut head = [0; 9];
+    let mut n = 0;
+    for b in bufs.iter().flat_map(|s| s.iter()) {
+        head[n] = *b;
+        n += 1;
+        if n == 9 {
+            return Some(head);
+        }
+    }
+    None
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for ChromeWrites<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -194,6 +303,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
             }
             return Poll::Ready(Ok(n));
         }
+        // Padding is only worth it when it shares the frame's record.
+        if !this.pad.decided
+            && this.frame.is_start()
+            && this.io.is_write_vectored()
+            && let Some(head) = frame_head(bufs)
+        {
+            this.pad.next_frame(&head);
+        }
         let mut left = this.frame.limit(bufs);
         let mut frame = [io::IoSlice::new(&[]); 64];
         let mut k = 0;
@@ -207,9 +324,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
             k += 1;
         }
         let frame = &frame[..k];
-        let n = ready!(Pin::new(&mut this.io).poll_write_vectored(cx, frame))?;
-        this.frame.consume(frame, n);
-        Poll::Ready(Ok(n))
+        loop {
+            let pad = this.pad.pending().len();
+            let n = if pad == 0 {
+                ready!(Pin::new(&mut this.io).poll_write_vectored(cx, frame))?
+            } else {
+                let mut all = [io::IoSlice::new(&[]); 65];
+                all[0] = io::IoSlice::new(this.pad.pending());
+                all[1..=k].copy_from_slice(frame);
+                ready!(Pin::new(&mut this.io).poll_write_vectored(cx, &all[..=k]))?
+            };
+            if n == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            this.pad.wrote(n.min(pad));
+            let n = n.saturating_sub(pad);
+            if n == 0 && k > 0 {
+                continue;
+            }
+            this.frame.consume(frame, n);
+            if this.frame.is_start() {
+                this.pad.decided = false;
+            }
+            return Poll::Ready(Ok(n));
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -230,6 +368,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChromeWrites<S> {
             if let Some(w) = this.reader.take() {
                 w.wake();
             }
+        }
+        // Padding not yet started is dropped; part of one is finished, so
+        // the stream stays at a frame boundary.
+        if this.pad.sent == 0 {
+            this.pad.frame.clear();
+        }
+        while !this.pad.pending().is_empty() {
+            let n = ready!(Pin::new(&mut this.io).poll_write(cx, this.pad.pending()))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            this.pad.wrote(n);
         }
         ready!(Pin::new(&mut this.io).poll_flush(cx))?;
         if let Some(tx) = this.flushed.take() {
@@ -271,6 +421,7 @@ impl H2Conn {
             flushed: Some(flushed),
             reader: None,
             frame: FramePos::default(),
+            pad: Padding::default(),
         };
         let (send, mut conn) = chrome().handshake::<_, Bytes>(s).await.map_err(|e| {
             self.dead.store(true, Ordering::Relaxed);
@@ -441,14 +592,175 @@ impl AsyncRead for H2Down {
 
 #[cfg(test)]
 mod tests {
-    use std::io::IoSlice;
+    use std::io::{self, IoSlice};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
-    use super::FramePos;
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-    fn frame(len: usize) -> Vec<u8> {
-        let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, 0, 0, 0, 0, 0, 1];
+    use super::{ChromeWrites, FramePos, GREASE_TYPES, MAX_DATA, PADDED_FRAMES, Padding};
+
+    fn frame_of(ty: u8, flags: u8, sid: u32, len: usize) -> Vec<u8> {
+        let mut f = (len as u32).to_be_bytes()[1..].to_vec();
+        f.extend([ty, flags]);
+        f.extend(sid.to_be_bytes());
         f.resize(9 + len, 7);
         f
+    }
+
+    fn frame(len: usize) -> Vec<u8> {
+        frame_of(0, 0, 1, len)
+    }
+
+    fn head(ty: u8, flags: u8, sid: u32, len: usize) -> [u8; 9] {
+        frame_of(ty, flags, sid, len)[..9].try_into().unwrap()
+    }
+
+    /// Splits `out` into (type, payload length) per frame.
+    fn frames(mut out: &[u8]) -> Vec<(u8, usize)> {
+        let mut v = Vec::new();
+        while out.len() >= 9 {
+            let len = u32::from_be_bytes([0, out[0], out[1], out[2]]) as usize;
+            v.push((out[3], len));
+            out = &out[9 + len..];
+        }
+        assert!(out.is_empty());
+        v
+    }
+
+    #[test]
+    fn a_request_bodys_first_frames_are_padded() {
+        let mut p = Padding::default();
+        // DATA on a stream whose HEADERS were not seen.
+        p.next_frame(&head(0, 0, 1, 80));
+        assert!(p.frame.is_empty());
+        p.next_frame(&head(1, 4, 3, 200));
+        for _ in 0..PADDED_FRAMES {
+            p.next_frame(&head(0, 0, 3, 80));
+            let record = 9 + 80 + p.frame.len();
+            assert!((900..1400).contains(&record), "record {record}");
+            assert!(GREASE_TYPES.contains(&p.frame[3]));
+            assert_eq!(p.frame[4..9], [0; 5], "no flags, stream 0");
+            assert_eq!(frames(&p.frame), [(p.frame[3], p.frame.len() - 9)]);
+            p.frame.clear();
+        }
+        p.next_frame(&head(0, 0, 3, 80));
+        assert!(p.frame.is_empty(), "past the padded frames");
+    }
+
+    #[test]
+    fn long_frames_get_less_and_full_ones_none() {
+        let mut p = Padding::default();
+        p.next_frame(&head(1, 4, 1, 200));
+        p.next_frame(&head(0, 0, 1, 2000));
+        assert!((9..9 + 256).contains(&p.frame.len()), "{}", p.frame.len());
+        p.frame.clear();
+        p.next_frame(&head(0, 0, 1, MAX_DATA));
+        assert!(p.frame.is_empty(), "a full frame fills its record");
+    }
+
+    #[test]
+    fn requests_without_a_body_or_after_end_stream_are_not_padded() {
+        let mut p = Padding::default();
+        // A GET: HEADERS with END_STREAM.
+        p.next_frame(&head(1, 5, 1, 200));
+        p.next_frame(&head(0, 0, 1, 80));
+        assert!(p.frame.is_empty());
+        p.next_frame(&head(1, 4, 3, 200));
+        p.next_frame(&head(0, 1, 3, 80));
+        assert!(!p.frame.is_empty(), "the last frame is padded");
+        p.frame.clear();
+        p.next_frame(&head(0, 0, 3, 80));
+        assert!(p.frame.is_empty());
+        assert!(p.streams.is_empty());
+    }
+
+    /// Records each write, taking at most `max` bytes of it.
+    struct Rec {
+        writes: Vec<Vec<u8>>,
+        max: usize,
+    }
+
+    impl AsyncWrite for Rec {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let w: Vec<u8> = bufs.iter().flat_map(|s| s.iter().copied()).take(this.max).collect();
+            let n = w.len();
+            this.writes.push(w);
+            Poll::Ready(Ok(n))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn writer(max: usize) -> ChromeWrites<Rec> {
+        ChromeWrites {
+            io: Rec {
+                writes: Vec::new(),
+                max,
+            },
+            buf: None,
+            flushed: None,
+            reader: None,
+            frame: FramePos::default(),
+            pad: Padding::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn padding_shares_the_data_frames_write() {
+        let mut w = writer(usize::MAX);
+        let headers = frame_of(1, 4, 1, 20);
+        let data = frame_of(0, 0, 1, 100);
+        w.write_all(&headers).await.unwrap();
+        let n = w
+            .write_vectored(&[IoSlice::new(&data[..9]), IoSlice::new(&data[9..])])
+            .await
+            .unwrap();
+        assert_eq!(n, data.len());
+        let writes = &w.io.writes;
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0], headers);
+        let f = frames(&writes[1]);
+        assert_eq!(f.len(), 2);
+        assert!(GREASE_TYPES.contains(&f[0].0));
+        assert!(writes[1].ends_with(&data));
+        assert!((900..1400).contains(&writes[1].len()));
+    }
+
+    #[tokio::test]
+    async fn partial_writes_finish_the_padding_before_the_frame() {
+        let mut w = writer(7);
+        let headers = frame_of(1, 4, 1, 20);
+        let data = frame_of(0, 0, 1, 100);
+        w.write_all(&headers).await.unwrap();
+        w.write_all(&data).await.unwrap();
+        w.flush().await.unwrap();
+        let out = w.io.writes.concat();
+        let f = frames(&out);
+        assert_eq!(f.len(), 3, "{f:?}");
+        assert_eq!(f[0], (1, 20));
+        assert!(GREASE_TYPES.contains(&f[1].0));
+        assert_eq!(f[2], (0, 100));
+        assert!(out.ends_with(&data));
     }
 
     #[test]

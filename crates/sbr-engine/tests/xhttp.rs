@@ -841,7 +841,9 @@ async fn chrome_fingerprint(early_settings: bool) {
 /// and a streaming upload): DATA payloads of at most 16375 bytes, and each
 /// frame after the first flight in TLS records of its own, so a full DATA
 /// frame is one 16 KiB record with its header. Bulk writes fill frames
-/// across write boundaries; a short write is sent without a flush.
+/// across write boundaries; a short write is sent without a flush. The
+/// body's first DATA frames share their records with a padding frame of a
+/// reserved (GREASE) type.
 #[tokio::test]
 async fn xhttp_h2_upload_records_are_chromes() {
     const BULK: usize = 40_000;
@@ -888,9 +890,24 @@ async fn xhttp_h2_upload_records_are_chromes() {
     assert!(full.len() >= 2, "DATA frames: {data:?}");
     // After the encrypted Finished and the first flight (SETTINGS and
     // WINDOW_UPDATE), one record per frame: its header and payload plus the
-    // content type and tag.
+    // content type and tag, and a padding frame shares the record of the
+    // frame after it.
+    let grease = |ty: u8| ty >= 0x21 && (ty - 0x21) % 0x1f == 0;
+    assert!(
+        frames.iter().any(|f| grease(f.0)),
+        "the first DATA frame is padded: {frames:?}"
+    );
+    let mut expected = Vec::new();
+    let mut pad = 0;
+    for &(ty, len) in &frames[2..] {
+        if grease(ty) {
+            pad = 9 + len;
+            continue;
+        }
+        expected.push(pad + 9 + len + 17);
+        pad = 0;
+    }
     let sealed = sealed_records(&seen.lock().unwrap());
-    let expected: Vec<usize> = frames[2..].iter().map(|f| 9 + f.1 + 17).collect();
     assert_eq!(sealed[2..], expected[..], "frames {frames:?}");
     assert!(sealed.contains(&(16 * 1024 + 17)));
 }
