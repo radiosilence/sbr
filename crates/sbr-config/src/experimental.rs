@@ -43,21 +43,22 @@ pub(crate) fn parse(mut o: Obj, diag: &mut Diag) -> Result<Experimental> {
 
 /// sbr serves no Clash API. Its `default_mode` is kept, because it decides
 /// which `clash_mode` rules match: a profile routes as it would under
-/// sing-box left in that mode.
+/// sing-box left in that mode. `external_controller` is the one field that
+/// would start a server, so only it warns; the rest configure that server
+/// and are dropped, since most published profiles carry them.
 fn parse_clash_api(mut o: Obj, diag: &mut Diag) -> Result<Option<String>> {
     let mode = o.string("default_mode")?;
-    o.tolerate(
-        diag,
-        &[
-            "external_controller",
-            "external_ui",
-            "external_ui_download_url",
-            "external_ui_download_detour",
-            "secret",
-            "access_control_allow_origin",
-            "access_control_allow_private_network",
-        ],
-    );
+    o.tolerate(diag, &["external_controller"]);
+    for k in [
+        "external_ui",
+        "external_ui_download_url",
+        "external_ui_download_detour",
+        "secret",
+        "access_control_allow_origin",
+        "access_control_allow_private_network",
+    ] {
+        o.raw(k);
+    }
     // sing-box refuses these since 1.8 rather than ignoring them.
     for k in ["cache_file", "cache_id", "store_mode", "store_selected", "store_fakeip"] {
         if o.has(k) {
@@ -105,6 +106,12 @@ mod tests {
             o.warnings
                 .contains(&"experimental.clash_api.external_controller: ignored by sbr".to_owned()),
             "{:?}",
+            o.warnings
+        );
+        assert_eq!(
+            o.warnings.iter().filter(|w| w.contains("clash_api")).count(),
+            1,
+            "the server's other settings are dropped quietly: {:?}",
             o.warnings
         );
         let f = o.experimental.cache_file.unwrap();

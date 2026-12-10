@@ -539,6 +539,26 @@ async fn urltest_without_url_measures_server_handshake() {
 // Cache file
 
 #[tokio::test]
+async fn default_mode_decides_which_clash_mode_rules_match() {
+    let rules = r#""route":{"rules":[{"clash_mode":"Global","outbound":"g"},{"clash_mode":"Rule","outbound":"r"}],"final":"f"},
+        "outbounds":[{"type":"direct","tag":"f"},{"type":"direct","tag":"g"},{"type":"direct","tag":"r"}]"#;
+    let i = start(
+        &format!(r#"{{"log":{{"level":"error"}},{rules},"experimental":{{"clash_api":{{"default_mode":"global"}}}}}}"#),
+        Settings::default(),
+    )
+    .await;
+    assert_eq!(route(&i, "x.test"), "g", "default_mode matches case-insensitively");
+    i.shutdown();
+    let i = start(
+        &format!(r#"{{"log":{{"level":"error"}},{rules}}}"#),
+        Settings::default(),
+    )
+    .await;
+    assert_eq!(route(&i, "x.test"), "r", "Rule without the section");
+    i.shutdown();
+}
+
+#[tokio::test]
 async fn cache_file_persists_selection() {
     let dir = temp_dir("cache");
     let cfg = r#"{"log":{"level":"error"},

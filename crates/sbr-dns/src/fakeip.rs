@@ -34,13 +34,13 @@ pub struct FakeIp {
 
 /// Called under the pool's lock, so events arrive in the order they
 /// happened; it must not block.
-type Observer = dyn Fn(Event<'_>) + Send + Sync;
+type Observer = dyn Fn(Allocation<'_>) + Send + Sync;
 
-pub enum Event<'a> {
-    /// A new `addr -> domain` mapping, and the family's offset to resume from.
-    Allocated { addr: IpAddr, domain: &'a str, next: u128 },
-    /// Every mapping was dropped and the offsets reset.
-    Reset,
+/// A new `addr -> domain` mapping, and the family's offset to resume from.
+pub struct Allocation<'a> {
+    pub addr: IpAddr,
+    pub domain: &'a str,
+    pub next: u128,
 }
 
 #[derive(Clone, Copy)]
@@ -122,19 +122,10 @@ impl FakeIp {
         if v6 { self.v6 } else { self.v4 }.map(|r| r.net)
     }
 
-    /// Watch allocations and resets, to persist them. Set once; later
-    /// calls are ignored.
-    pub fn observe(&self, f: impl Fn(Event<'_>) + Send + Sync + 'static) {
+    /// Watch allocations, to persist them. Set once; later calls are
+    /// ignored.
+    pub fn observe(&self, f: impl Fn(Allocation<'_>) + Send + Sync + 'static) {
         let _ = self.observer.set(Box::new(f));
-    }
-
-    /// Drop every mapping and start the ranges again.
-    pub fn reset(&self) {
-        let mut s = self.state.write().unwrap();
-        *s = State::default();
-        if let Some(f) = self.observer.get() {
-            f(Event::Reset);
-        }
     }
 
     /// Load saved mappings and each family's next offset. Entries outside
@@ -216,7 +207,7 @@ impl FakeIp {
         s.insert(addr, domain.clone());
         if let Some(f) = self.observer.get() {
             let next = if v6 { s.next6 } else { s.next4 };
-            f(Event::Allocated {
+            f(Allocation {
                 addr,
                 domain: &domain,
                 next,
@@ -276,11 +267,7 @@ mod tests {
             Some("fc00::/120".parse().unwrap()),
         );
         let log = saved.clone();
-        f.observe(move |e| {
-            if let Event::Allocated { addr, domain, next } = e {
-                log.write().unwrap().push((addr, Arc::<str>::from(domain), next));
-            }
-        });
+        f.observe(move |a| log.write().unwrap().push((a.addr, Arc::<str>::from(a.domain), a.next)));
         f.allocate("a", false);
         f.allocate("b", false);
         f.allocate("c", true);
@@ -310,14 +297,6 @@ mod tests {
             "resumes after b"
         );
         assert_eq!(g.lookup("10.9.9.9".parse().unwrap()), None);
-
-        g.reset();
-        assert_eq!(g.lookup("10.0.0.2".parse().unwrap()), None, "reset drops mappings");
-        assert_eq!(
-            g.allocate("e", false),
-            Some("10.0.0.2".parse().unwrap()),
-            "and the offset"
-        );
     }
 
     #[test]
