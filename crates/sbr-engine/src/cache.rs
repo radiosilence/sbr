@@ -1,10 +1,10 @@
-//! `experimental.cache_file`: selector choices, the Clash mode, remote
-//! rule-set contents, and generic tables for other subsystems (FakeIP, RDRC).
+//! `experimental.cache_file`: selector choices, remote rule-set contents,
+//! and generic tables for other subsystems (FakeIP, RDRC).
 //!
 //! Stored with `redb` rather than a rewritten JSON file because FakeIP and
 //! RDRC entries are many small, frequent writes: redb updates one key per
 //! transaction with crash safety, where a JSON file would be rewritten whole
-//! each time. Selections and the mode commit durably; the high-churn tables
+//! each time. Selections commit durably; the high-churn tables
 //! can use [`Table::put_lazy`], which skips the fsync (battery) and is made
 //! durable by the next durable commit.
 //!
@@ -17,7 +17,6 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ipnet::IpNet;
-use sbr_dns::FakeIpEvent;
 
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use tracing::warn;
@@ -135,14 +134,6 @@ impl Table<'_> {
             .collect()
     }
 
-    /// Drop every entry (e.g. a FakeIP reset).
-    pub fn clear(&self) -> Result<(), String> {
-        let def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let tx = self.cache.db.begin_write().map_err(|e| e.to_string())?;
-        tx.delete_table(def).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
-    }
-
     fn write(
         &self,
         durability: Durability,
@@ -160,7 +151,6 @@ impl Table<'_> {
 }
 
 const SELECTED: &str = "selected";
-const MODE: &str = "clash_mode";
 const RULE_SET: &str = "rule_set";
 /// FakeIP mappings, keyed by address, plus `next/<range>` offsets.
 pub(crate) const FAKEIP: &str = "fakeip";
@@ -235,16 +225,6 @@ impl CacheFile {
         }
     }
 
-    pub fn load_mode(&self) -> Option<String> {
-        String::from_utf8(self.table(MODE).get("mode")?).ok()
-    }
-
-    pub fn store_mode(&self, mode: &str) {
-        if let Err(e) = self.table(MODE).put("mode", mode.as_bytes()) {
-            warn!(error = %e, "save clash mode");
-        }
-    }
-
     pub fn load_rule_set(&self, tag: &str) -> Option<SavedRuleSet> {
         SavedRuleSet::decode(&self.table(RULE_SET).get(tag)?)
     }
@@ -279,11 +259,8 @@ impl CacheFile {
                 next(ranges[1]).unwrap_or(0),
             );
             let (tx, rx) = mpsc::channel();
-            pool.observe(move |e| {
-                let _ = tx.send(match e {
-                    FakeIpEvent::Allocated { addr, domain, next } => FakeIpChange::Mapped(addr, domain.into(), next),
-                    FakeIpEvent::Reset => FakeIpChange::Reset,
-                });
+            pool.observe(move |a| {
+                let _ = tx.send((a.addr, Arc::<str>::from(a.domain), a.next));
             });
             // Holds the cache until the pool, and with it the sender, is
             // dropped, so the last batch is written on shutdown too.
@@ -307,43 +284,17 @@ impl CacheFile {
     }
 }
 
-enum FakeIpChange {
-    Mapped(IpAddr, Arc<str>, u128),
-    Reset,
-}
-
+/// A batch of new `addr -> domain` mappings, each with its family's next
+/// offset.
 fn save_fakeip(
     t: &mut redb::Table<&str, &[u8]>,
-    batch: &[FakeIpChange],
+    batch: &[(IpAddr, Arc<str>, u128)],
     ranges: [Option<IpNet>; 2],
 ) -> Result<(), redb::StorageError> {
-    let next_key = |r: &IpNet| format!("next/{r}");
-    for change in batch {
-        match change {
-            FakeIpChange::Mapped(addr, domain, next) => {
-                t.insert(addr.to_string().as_str(), domain.as_bytes())?;
-                if let Some(r) = ranges[usize::from(addr.is_ipv6())] {
-                    t.insert(next_key(&r).as_str(), &next.to_be_bytes()[..])?;
-                }
-            }
-            // Only this pool's entries: other pools share the table.
-            FakeIpChange::Reset => {
-                let ours = |k: &str| {
-                    ranges
-                        .iter()
-                        .flatten()
-                        .any(|r| k == next_key(r) || k.parse::<IpAddr>().is_ok_and(|a| r.contains(&a)))
-                };
-                let stale: Vec<String> = t
-                    .iter()?
-                    .filter_map(Result::ok)
-                    .map(|(k, _)| k.value().to_owned())
-                    .filter(|k| ours(k))
-                    .collect();
-                for k in stale {
-                    t.remove(k.as_str())?;
-                }
-            }
+    for (addr, domain, next) in batch {
+        t.insert(addr.to_string().as_str(), domain.as_bytes())?;
+        if let Some(r) = ranges[usize::from(addr.is_ipv6())] {
+            t.insert(format!("next/{r}").as_str(), &next.to_be_bytes()[..])?;
         }
     }
     Ok(())
@@ -383,18 +334,14 @@ mod tests {
             let c = CacheFile::open(&path, &opts).unwrap();
             assert_eq!(c.load_selected("proxy"), None);
             c.store_selected("proxy", "b");
-            c.store_mode("Global");
             c.store_rule_set("geo", &saved).unwrap();
             c.table("fakeip").put_lazy("198.18.0.1", b"a.com").unwrap();
             c.table("fakeip").put("198.18.0.2", b"b.com").unwrap();
         }
         let c = CacheFile::open(&path, &opts).unwrap();
         assert_eq!(c.load_selected("proxy").as_deref(), Some("b"));
-        assert_eq!(c.load_mode().as_deref(), Some("Global"));
         assert_eq!(c.load_rule_set("geo"), Some(saved));
         assert_eq!(c.table("fakeip").entries().len(), 2);
-        c.table("fakeip").clear().unwrap();
-        assert!(c.table("fakeip").entries().is_empty());
         drop(c);
         // Another cache_id sees nothing.
         let other = sbr_config::CacheFileOptions {

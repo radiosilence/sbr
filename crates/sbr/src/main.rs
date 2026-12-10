@@ -59,11 +59,8 @@ fn init_log(o: &Options, no_color: bool) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    // The Clash API's `/logs` reads from this layer.
     let fmt = tracing_subscriber::fmt::layer().with_ansi(!no_color).with_target(false);
-    let registry = tracing_subscriber::registry()
-        .with(filter)
-        .with(sbr_engine::clash::log::layer());
+    let registry = tracing_subscriber::registry().with(filter);
     if o.log.timestamp {
         registry.with(fmt).init()
     } else {

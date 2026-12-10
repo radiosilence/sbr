@@ -411,8 +411,8 @@ to the front, unless it was swiped away during that connection.
 
 ## Connections
 
-The connections tab is the native counterpart of a Clash dashboard's
-connections page. While it is on screen the app polls the tunnel once a second
+The connections tab lists the tunnel's open connections. While it is on
+screen the app polls the tunnel once a second
 (`SbrRequest.connections`, which calls `sbr_connections`) and derives each
 connection's rate from the change since the previous poll. Rows sort by when
 bytes last moved, so idle keep-alives sink below live transfers. The snapshot

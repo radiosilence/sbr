@@ -160,7 +160,8 @@ pub struct Matchers {
     pub rule_set: Vec<String>,
     pub rule_set_ip_cidr_match_source: bool,
     pub protocol: Vec<Protocol>,
-    /// Clash API mode (`Rule`, `Global`, `Direct`, …), compared case-insensitively.
+    /// The Clash mode (`Rule`, `Global`, `Direct`, …), compared
+    /// case-insensitively with `experimental.clash_api.default_mode`.
     pub clash_mode: Option<String>,
     /// DNS rules only: query types (numeric).
     pub query_type: Vec<u16>,

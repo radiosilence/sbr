@@ -175,18 +175,11 @@ fn clash_mode_matcher() {
     ));
     let m = meta("x.com", 443);
     assert_eq!(r.clash_mode().current(), "Rule");
-    assert_eq!(r.clash_mode().list(), ["Rule", "direct", "Global"].map(String::from));
     assert_eq!(r.route(&m), go(0));
-    assert_eq!(
-        r.clash_mode().set("GLOBAL").as_deref(),
-        Some("Global"),
-        "case-insensitive"
-    );
-    assert_eq!(r.route(&m), go(2));
-    assert_eq!(r.clash_mode().set("Direct").as_deref(), Some("direct"));
+    r.clash_mode().configure(Some("GLOBAL"));
+    assert_eq!(r.route(&m), go(2), "case-insensitive");
+    r.clash_mode().configure(Some("Direct"));
     assert_eq!(r.route(&m), go(1), "rule value compares case-insensitively");
-    assert_eq!(r.clash_mode().set("nope"), None);
-    assert_eq!(r.clash_mode().current(), "direct");
 }
 
 fn router_with(json: &str, load: impl Fn(&str) -> std::io::Result<Vec<u8>>) -> Router {
@@ -244,7 +237,7 @@ fn local_binary_rule_set() {
     assert_eq!(r.route(&meta("www.bin.test", 443)), go(2));
     assert_eq!(r.route(&meta("203.0.113.9", 443)), go(2));
     assert_eq!(r.route(&meta("x.test", 443)), go(0));
-    assert_eq!(r.rules_info()[0].payload, "rule_set=b");
+    assert_eq!(r.rule_info(0).unwrap().payload, "rule_set=b");
 }
 
 /// DNS rules compiled through `Matcher` (what sbr-dns does).
@@ -364,10 +357,6 @@ fn rule_set_updates_and_clash_mode_reach_dns_rules() {
     let tags: Vec<String> = o.outbounds.iter().map(|o| o.tag.clone()).collect();
     let sets = RuleSets::compile(&o.route.rule_sets, |_| unreachable!()).unwrap();
     let dns_rules: Vec<&Rule> = o.dns.as_ref().unwrap().rules.iter().map(|r| &r.rule).collect();
-    sets.clash_mode().configure(
-        None,
-        ClashMode::modes_in(o.route.rules.iter().chain(dns_rules.iter().copied())),
-    );
     let router = Router::with_sets(&o.route.rules, &sets, o.final_outbound(), |t| {
         tags.iter().position(|x| x == t)
     })
@@ -392,9 +381,8 @@ fn rule_set_updates_and_clash_mode_reach_dns_rules() {
     let rules = sbr_config::parse_rule_set_source(r#"{"version":2,"rules":[{"ip_cidr":"10.0.0.0/8"}]}"#).unwrap();
     sets.update("ip", &rules).unwrap();
     assert!(m[1].has_address_limit());
-    // The Clash mode is shared with DNS rules, and its list includes theirs.
-    assert_eq!(router.clash_mode().list(), ["Rule", "Direct"].map(String::from));
+    // The Clash mode is shared with DNS rules.
     assert!(!m[2].matches_dns(&dns_meta("x.com", &[]), &q));
-    router.clash_mode().set("direct");
+    router.clash_mode().configure(Some("direct"));
     assert!(m[2].matches_dns(&dns_meta("x.com", &[]), &q));
 }

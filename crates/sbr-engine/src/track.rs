@@ -1,4 +1,5 @@
-//! Live connection registry for the Clash API and `interrupt_exist_connections`.
+//! Live connection registry: the connections a client lists and closes, and
+//! `interrupt_exist_connections`.
 //!
 //! Cost model: one small allocation and one sharded-map insert/remove per
 //! connection; on the data path, a plain load+store of a per-connection
@@ -280,8 +281,8 @@ impl Tracker {
         })
     }
 
-    /// Clash dashboards key connections by UUID. Ours embed the counter in
-    /// the last 48 bits so they can be looked up without a second map.
+    /// A connection's id as clients see it: a UUID with the counter in its
+    /// last 48 bits, so it can be looked up without a second map.
     pub fn uuid(&self, id: u64) -> String {
         let s = self.salt;
         format!(
