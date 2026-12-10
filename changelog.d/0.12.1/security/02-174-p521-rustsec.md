@@ -1,0 +1,1 @@
+- **`p521` 0.14.1.** The SSH outbound's P-521 support moves off `p521` 0.14.0, which could leak private keys used with its prehash signing APIs (RUSTSEC-2026-0662).

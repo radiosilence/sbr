@@ -782,9 +782,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1090,25 +1090,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "h2"
-version = "0.4.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
-dependencies = [
- "atomic-waker",
- "bytes",
- "fnv",
- "futures-core",
- "futures-sink",
- "http",
- "indexmap",
- "slab",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "h3"
 version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1241,6 +1222,25 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+]
+
+[[package]]
+name = "http2"
+version = "0.5.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d3114be2f413b2e491e686b93a28cda30c355cffc8d091a57f8be4b1342896"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "smallvec",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1852,9 +1852,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-config"
-version = "0.8.3"
+version = "0.12.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-core"
-version = "0.8.3"
+version = "0.12.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -2556,13 +2556,13 @@ dependencies = [
 
 [[package]]
 name = "sbr-dns"
-version = "0.8.3"
+version = "0.12.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "h2",
  "hickory-proto",
  "http",
+ "http2",
  "ipnet",
  "lru",
  "rustls",
@@ -2573,12 +2573,11 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]
 name = "sbr-engine"
-version = "0.8.3"
+version = "0.12.1"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -2591,11 +2590,11 @@ dependencies = [
  "fastrand",
  "flate2",
  "futures-util",
- "h2",
  "h3",
  "h3-quinn",
  "http",
  "http-body-util",
+ "http2",
  "httparse",
  "hyper",
  "hyper-util",
@@ -2646,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "sbr-reality"
-version = "0.8.3"
+version = "0.12.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2655,11 +2654,12 @@ dependencies = [
  "rustls",
  "ruzstd",
  "tokio",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "sbr-tun"
-version = "0.8.3"
+version = "0.12.1"
 dependencies = [
  "bytes",
  "ipnet",
@@ -2730,9 +2730,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2740,18 +2740,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
