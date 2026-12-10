@@ -15,6 +15,11 @@ and tvOS share one) and made it available for external testing, sets its
 the group. Run again on the same build, it
 changes nothing. Reads APPLE_API_KEY_PATH, APPLE_API_KEY_ID and
 APPLE_API_ISSUER_ID, as the archive does.
+
+SBR_PLATFORMS (`ios`, `tvos` or `ios,tvos`) names the platforms just
+uploaded, and it waits for a build of each: App Store Connect lists an upload
+minutes after it finishes, so without it a build already listed for one
+platform would be handed on alone.
 """
 
 import json
@@ -106,12 +111,19 @@ def main() -> None:
     )["id"]
     locale = get(f"/apps/{app}/betaAppLocalizations")[0]["attributes"]["locale"]
 
+    names = {"ios": "IOS", "tvos": "TV_OS"}
+    wanted = set()
+    for p in filter(None, os.environ.get("SBR_PLATFORMS", "").split(",")):
+        if p not in names:
+            sys.exit(f"SBR_PLATFORMS: {p!r} is not ios or tvos")
+        wanted.add(names[p])
+
     start = time.monotonic()
     while True:
         query = {
             "filter[app]": app,
             "filter[version]": build,
-            "include": "buildBetaDetail",
+            "include": "buildBetaDetail,preReleaseVersion",
         }
         found = call("GET", f"/builds?{urllib.parse.urlencode(query)}")
         builds = found["data"]
@@ -120,6 +132,19 @@ def main() -> None:
             for d in found.get("included", [])
             if d["type"] == "buildBetaDetails"
         }
+        versions = {
+            d["id"]: d["attributes"]["platform"]
+            for d in found.get("included", [])
+            if d["type"] == "preReleaseVersions"
+        }
+        platforms = {
+            b["id"]: versions.get(b["relationships"]["preReleaseVersion"]["data"]["id"])
+            or call("GET", f"/builds/{b['id']}/preReleaseVersion")["data"][
+                "attributes"
+            ]["platform"]
+            for b in builds
+        }
+        missing = wanted - set(platforms.values())
         states = {}
         for b in builds:
             detail = b["relationships"].get("buildBetaDetail", {}).get("data")
@@ -132,19 +157,22 @@ def main() -> None:
             for p, e in states.values()
         ):
             sys.exit(f"build {build} cannot be tested: {states}")
-        if builds and all(p == "VALID" and e in READY for p, e in states.values()):
+        if (
+            builds
+            and not missing
+            and all(p == "VALID" and e in READY for p, e in states.values())
+        ):
             break
         waited = time.monotonic() - start
         if waited > (PROCESS if builds else APPEAR):
             sys.exit(
                 f"build {build} not ready for external testing after {waited / 60:.0f} min: {states or 'not uploaded'}"
+                + (f", nothing for {', '.join(sorted(missing))}" if missing else "")
             )
         time.sleep(POLL)
 
     for b in builds:
-        platform = call("GET", f"/builds/{b['id']}/preReleaseVersion")["data"][
-            "attributes"
-        ]["platform"]
+        platform = platforms[b["id"]]
         localizations = get(f"/builds/{b['id']}/betaBuildLocalizations")
         mine = next(
             (l for l in localizations if l["attributes"]["locale"] == locale), None

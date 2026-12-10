@@ -10,3 +10,4 @@
 /apple/TunnelCheck/*.xcodeproj
 /apple/TunnelCheck/Support
 /apple/TunnelCheck/build
+__pycache__/
