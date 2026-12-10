@@ -339,14 +339,21 @@ pub async fn send_body(send: &mut SendStream<Bytes>, mut data: Bytes) -> io::Res
         return send.send_data(Bytes::new(), true).map_err(h2_err);
     }
     while !data.is_empty() {
-        send.reserve_capacity(data.len());
-        let cap = super::progress("upload", async {
-            poll_fn(|cx| send.poll_capacity(cx))
-                .await
-                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
-                .map_err(h2_err)
-        })
-        .await?;
+        // Capacity left over from the last grant first: `poll_capacity` only
+        // reports new capacity, and a DATA frame takes at most MAX_DATA.
+        let cap = match send.capacity() {
+            0 => {
+                send.reserve_capacity(data.len());
+                super::progress("upload", async {
+                    poll_fn(|cx| send.poll_capacity(cx))
+                        .await
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+                        .map_err(h2_err)
+                })
+                .await?
+            }
+            cap => cap,
+        };
         if cap == 0 {
             continue;
         }
