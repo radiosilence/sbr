@@ -26,9 +26,12 @@ change reaches a phone fastest by being on main.
 - A merge to main cancels main's run in progress, its TestFlight upload
   included, and the newer run uploads instead. When the user is waiting on a
   particular build, let it upload before merging the next change.
-- Releases are the exception: `mise run release patch|minor|major` opens the
-  release PR, merged the same way, but CD publishes nothing until `Checks`
-  has passed on main.
+- Releases are the exception: the `Release` workflow
+  (`gh workflow run release.yml -R radiosilence/sbr -f bump=patch|minor|major`),
+  or `mise run release patch|minor|major` at a terminal, opens the release PR,
+  merged the same way, but CD publishes nothing until `Checks` has passed on
+  main. Merging anything else to main before the release is published cancels
+  its run.
 
 ## Every change
 
