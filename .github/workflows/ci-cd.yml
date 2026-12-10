@@ -355,16 +355,17 @@ jobs:
       - run: cargo audit
       - run: cargo audit -f fuzz/Cargo.lock
 
-  # The Linux command-line binaries a release attaches, built once, each on
-  # its own architecture. The glibc ones are what the Homebrew formula
-  # installs, built on the oldest runners since a binary needs at least the
-  # glibc it was built with: 2.35, Ubuntu 22.04 and Debian 12 or later. The
-  # musl ones are linked statically, for systems without glibc such as
+  # The Linux command-line binaries a release attaches, built once each. The
+  # glibc ones are what the Homebrew formula installs, built on the oldest
+  # runners since a binary needs at least the glibc it was built with: 2.35,
+  # Ubuntu 22.04 and Debian 12 or later. The musl ones (those with a
+  # `target`) are linked statically, for systems without glibc such as
   # OpenWrt (docs/openwrt.md) and Alpine. They are built inside Alpine, whose
   # C compiler already targets musl, so aws-lc and mimalloc need no cross
-  # toolchain; uncached, since the fat LTO link that dominates the build is
-  # redone every time anyway. The binary is run from its tarball, so one that
-  # would not start fails here, and a musl one must also be static.
+  # toolchain. 32-bit ARM has no runners, so it is cross-compiled with zig as
+  # the C compiler and linker, and run under QEMU. The binary is run from its
+  # tarball, so one that would not start fails here, and a musl one must also
+  # be static.
   cli:
     name: CLI (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -377,43 +378,54 @@ jobs:
         include:
           - name: linux-x86_64
             runner: ubuntu-22.04
-            musl: false
           - name: linux-arm64
             runner: ubuntu-22.04-arm
-            musl: false
           - name: linux-x86_64-musl
             runner: ubuntu-22.04
-            musl: true
+            target: x86_64-unknown-linux-musl
           - name: linux-arm64-musl
             runner: ubuntu-22.04-arm
-            musl: true
+            target: aarch64-unknown-linux-musl
+          - name: linux-armv7-musl
+            runner: ubuntu-22.04
+            target: armv7-unknown-linux-musleabihf
+            zig: true
+            emulator: qemu-arm-static
+    env:
+      OUT: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: ${{ !matrix.musl }}
+      - if: ${{ !matrix.target }}
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
         with:
           toolchain: stable
-      - if: ${{ !matrix.musl }}
+      - if: ${{ !matrix.target }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: cli-${{ matrix.name }}
-      - if: ${{ !matrix.musl }}
+      - if: ${{ !matrix.target }}
         run: cargo build --release --locked -p sbr
-      - if: ${{ matrix.musl }}
+      - if: ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD: ${{ matrix.zig && 'zigbuild' || 'build' }}
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR rust:1-alpine sh -euc '
-            apk add --no-cache build-base linux-headers
-            cargo build --release --locked -p sbr
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR -e TARGET -e BUILD rust:1-alpine sh -euc '
+            apk add --no-cache build-base linux-headers zig cargo-zigbuild
+            rustup target add "$TARGET"
+            cargo "$BUILD" --release --locked -p sbr --target "$TARGET"
           '
-          file target/release/sbr | tee /dev/stderr | grep -Eq 'static(-pie|ally) linked'
+          file "$OUT/sbr" | tee /dev/stderr | grep -Eq 'static(-pie|ally) linked'
+      - if: ${{ matrix.emulator }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
       # Tarred, because an artifact does not keep the executable bit; the
       # tarball is the release's download as it stands.
       - run: |
-          tar czf "sbr-${{ matrix.name }}.tar.gz" -C target/release sbr
+          tar czf "sbr-${{ matrix.name }}.tar.gz" -C "$OUT" sbr
           mkdir "$RUNNER_TEMP/unpacked"
           tar xzf "sbr-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/unpacked"
-          "$RUNNER_TEMP/unpacked/sbr" version
+          ${{ matrix.emulator }} "$RUNNER_TEMP/unpacked/sbr" version
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sbr-cli-${{ matrix.name }}

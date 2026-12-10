@@ -1,6 +1,14 @@
 # OpenWrt
 
-Each release carries two statically linked Linux binaries, `sbr-linux-arm64-musl.tar.gz` and `sbr-linux-x86_64-musl.tar.gz`. They depend on no C library on the system, so they run on any OpenWrt release on a 64-bit ARM or x86 router: MediaTek Filogic boards such as GL.iNet's Puli AX, Spitz AX and Flint 2, the Raspberry Pi 4 and 5, and x86 machines. There are no builds for 32-bit ARM or MIPS routers. MIPS has been a tier 3 Rust target since Rust 1.72, and its 32-bit cores have no 64-bit atomics, which sbr uses throughout.
+Each release carries statically linked Linux binaries. They depend on no C library on the system, so they run on any OpenWrt release; pick the one matching `uname -m`:
+
+| `uname -m` | file | routers |
+|---|---|---|
+| `aarch64` | `sbr-linux-arm64-musl.tar.gz` | MediaTek Filogic boards such as GL.iNet's Puli AX, Spitz AX and Flint 2; Raspberry Pi 4 and 5 |
+| `armv7l` | `sbr-linux-armv7-musl.tar.gz` | 32-bit ARM with hardware floating point, such as Qualcomm IPQ40xx and Marvell Armada boards |
+| `x86_64` | `sbr-linux-x86_64-musl.tar.gz` | x86 machines |
+
+There are no builds for MIPS routers. MIPS has been a tier 3 Rust target since Rust 1.72, and its 32-bit cores have no 64-bit atomics, which sbr uses throughout.
 
 The binary is about 20 MB. On a router with little flash, check the free space with `df -h /overlay` first.
 
