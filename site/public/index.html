@@ -37,11 +37,12 @@
 <li><span class="name">iphone, ipad and apple tv</span><div><p>In beta on <a href="https://testflight.apple.com/join/mubsuUwB">TestFlight</a>, where one invitation covers both iOS and tvOS. iOS 26 or tvOS 17 or later. An App Store release is planned.</p></div></li>
 <li><span class="name">mac</span><div><p>A notarised app, from Homebrew or as a disk image from the <a href="https://github.com/radiosilence/sbr/releases/latest">latest release</a>. macOS 26 or later. On first connect, allow its network extension under System Settings › General › Login Items &amp; Extensions.</p>
 <pre>brew install --cask radiosilence/tap/sbr</pre></div></li>
-<li><span class="name">command line</span><div><p>The <code>sbr</code> binary takes sing-box's flags, on macOS (Apple silicon) and Linux (x86_64, arm64 and 32-bit ARMv7, statically linked, so any distribution). <a href="https://github.com/radiosilence/sbr/blob/main/docs/openwrt.md">OpenWrt routers</a> install it from its package feeds.</p>
+<li><span class="name">command line</span><div><p>The <code>sbr</code> binary takes sing-box's flags, on macOS (Apple silicon) and Linux (x86_64, arm64 and 32-bit ARMv7, statically linked, so any distribution).</p>
 <pre>brew install radiosilence/tap/sbr
 sbr check -c config.json
 sbr run -c config.json</pre>
 <p>To build it from source instead, clone the repository and run <code>cargo build --release -p sbr</code>.</p></div></li>
+<li><span class="name">openwrt</span><div><p>Routers on arm64, 32-bit ARMv7 and x86_64 install sbr from its signed package feeds; <a href="/openwrt/">openwrt</a> has the commands.</p></div></li>
 </ul>
 <p>Source, issues and documentation are on <a href="https://github.com/radiosilence/sbr">GitHub</a>.</p>
 </main>

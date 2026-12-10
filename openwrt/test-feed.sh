@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs sbr from a feed the way docs/openwrt.md does, inside an OpenWrt
+# Installs sbr from a feed the way site/public/openwrt/ does, inside an OpenWrt
 # image (24.10 for opkg, 25.12 for apk), checks the binary runs and the
 # service is enabled, then removes it.
 #

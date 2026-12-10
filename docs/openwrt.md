@@ -1,41 +1,14 @@
 # OpenWrt
 
-sbr installs from its own package feeds, one for each CPU. The binary in them is statically linked, so it depends on nothing on the router and runs on any OpenWrt release; pick the feed matching `uname -m`:
-
-| `uname -m` | feed | routers |
-|---|---|---|
-| `aarch64` | `arm64` | MediaTek Filogic boards such as GL.iNet's Puli AX, Spitz AX and Flint 2; Raspberry Pi 4 and 5 |
-| `armv7l` | `armv7` | 32-bit ARM with hardware floating point, such as Qualcomm IPQ40xx and Marvell Armada boards |
-| `x86_64` | `x86_64` | x86 machines |
+sbr installs from its own package feeds, one for each CPU (arm64, 32-bit ARMv7 and x86_64). [sbr.blit.cc/openwrt](https://sbr.blit.cc/openwrt/) says which feed a router needs and gives the commands that add it and install sbr. This document covers what the package does and how to configure it.
 
 There are no builds for MIPS routers. MIPS has been a tier 3 Rust target since Rust 1.72, and its 32-bit cores have no 64-bit atomics, which sbr uses throughout.
 
-The binary is about 20 MB. On a router with little flash, check the free space with `df -h /overlay` first.
+## The package and its feeds
 
-## Installing
+The feeds are served at `https://sbr.blit.cc/openwrt/`. Each release publishes them to GitHub Pages, and sbr.blit.cc proxies them from there, so a router contacts only sbr.blit.cc. Their indexes are signed, with the keys in this repository's `openwrt/keys/`, and hold only the latest release, so `opkg update && opkg upgrade sbr` or `apk update && apk upgrade sbr` moves to it. The package depends on `kmod-tun` and installs `/usr/bin/sbr` and the procd service `/etc/init.d/sbr`, enabled. An upgrade leaves the service enabled or disabled as it was, and restarts sbr only if it was running. Each release also carries the packages as `sbr-openwrt-<cpu>.ipk` and `.apk`, for a router that cannot reach the feed (apk wants `--allow-untrusted` for one unless the feed's key is installed), and the bare binary as `sbr-linux-<cpu>.tar.gz`.
 
-OpenWrt 24.10 and earlier, GL.iNet's firmware among them, use opkg:
-
-```sh
-cpu=arm64
-wget -O /tmp/sbr.pub https://radiosilence.github.io/sbr/openwrt/sbr.pub
-opkg-key add /tmp/sbr.pub
-echo "src/gz sbr https://radiosilence.github.io/sbr/openwrt/opkg/$cpu" >> /etc/opkg/customfeeds.conf
-opkg update
-opkg install sbr
-```
-
-OpenWrt 25.12 and later use apk:
-
-```sh
-cpu=arm64
-wget -O /etc/apk/keys/sbr.pem https://radiosilence.github.io/sbr/openwrt/sbr.pem
-echo "https://radiosilence.github.io/sbr/openwrt/apk/$cpu/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
-apk update
-apk add sbr
-```
-
-The feeds' indexes are signed, with the keys in this repository's `openwrt/keys/`, and hold only the latest release, so `opkg update && opkg upgrade sbr` or `apk update && apk upgrade sbr` moves to it. The package depends on `kmod-tun` and installs `/usr/bin/sbr` and the procd service `/etc/init.d/sbr`, enabled. An upgrade leaves the service enabled or disabled as it was, and restarts sbr only if it was running. Each release also carries the packages as `sbr-openwrt-<cpu>.ipk` and `.apk`, for a router that cannot reach the feed (apk wants `--allow-untrusted` for one unless the key above is installed), and the bare binary as `sbr-linux-<cpu>.tar.gz`.
+## Running it
 
 The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.json` validates it, and the service starts once it exists:
 

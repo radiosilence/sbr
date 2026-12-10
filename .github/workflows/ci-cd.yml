@@ -509,7 +509,7 @@ jobs:
         with:
           path: pages
 
-  # Installs from the feeds as docs/openwrt.md does, in OpenWrt's own images
+  # Installs from the feeds as site/public/openwrt/ does, in OpenWrt's own images
   # on a runner of the feed's CPU: from the opkg feed into 24.10 and the apk
   # one into 25.12, pulling `kmod-tun` from OpenWrt's feeds. arm64 also
   # installs into 21.02, which GL.iNet's firmware is built on, with its
@@ -751,9 +751,9 @@ jobs:
           The command line installs with \`brew install radiosilence/tap/sbr\`
           on macOS (Apple silicon) and Linux; the sbr-*.tar.gz files hold the
           same binary, linked statically so it runs on any Linux. OpenWrt
-          routers install sbr from its package feeds, or from the
-          sbr-openwrt-* packages
-          ([docs/openwrt.md](https://github.com/radiosilence/sbr/blob/v$VERSION/docs/openwrt.md)).
+          routers install sbr from its package feeds
+          ([sbr.blit.cc/openwrt](https://sbr.blit.cc/openwrt/)), or from the
+          sbr-openwrt-* packages.
           $section
           NOTES
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
