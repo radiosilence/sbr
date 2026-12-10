@@ -1,0 +1,1 @@
+- **Releases reach the open beta on both platforms.** A release whose iOS and tvOS uploads were listed by App Store Connect minutes apart handed only the first to the open beta group, so external testers did not get the other; the hand-off now waits for both.
