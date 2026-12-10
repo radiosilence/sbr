@@ -13,7 +13,7 @@ sbr version
 mkdir -p /etc/sbr
 ```
 
-The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.json` validates it. Relative paths in it, such as `cache_file`, resolve against `/etc/sbr`.
+The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.json` validates it. Relative paths in it, such as `cache_file`, resolve against `/etc/sbr`, which is on flash. With `store_fakeip`, sbr rewrites the cache file as new names are looked up; on a router with raw flash rather than eMMC, put `cache_file` under `/tmp`, which is RAM, at the cost of forgetting selections and fake addresses at reboot.
 
 The service is a procd script, `/etc/init.d/sbr`:
 
@@ -93,17 +93,29 @@ uci commit firewall
 /etc/init.d/firewall restart
 ```
 
-LAN devices ask dnsmasq, whose upstream queries go through the TUN and sbr's route rules like any other traffic. A rule `{ "port": 53, "action": "hijack-dns" }` makes sbr answer them from its own `dns` section instead, which `fakeip` and DNS rules need.
+LAN devices ask dnsmasq, whose upstream queries go through the TUN and sbr's route rules like any other traffic. That makes dnsmasq the wrong resolver for sbr itself: without a `dns` section sbr uses the system resolver, which on OpenWrt is dnsmasq, so resolving a proxy server's name sends a query back through the TUN that waits on the same proxy, and a `local` server does the same. Give sbr a server it dials itself, which with `auto_route` leaves by the WAN, or give the outbounds' servers as IP addresses:
+
+```json
+"dns": {
+  "servers": [{ "type": "tls", "tag": "dot", "server": "1.1.1.1" }]
+}
+```
+
+A rule `{ "port": 53, "action": "hijack-dns" }` then makes sbr answer the LAN's queries from that `dns` section rather than proxying dnsmasq's, which `fakeip` and DNS rules need.
 
 To check it after starting sbr: `logread -e sbr` shows `auto_route: outbound sockets bound to the default interface` with the WAN's interface, `ip route` lists both halves through `sbr0`, and an address-echo site opened from a LAN device shows the proxy server's address.
 
 ### Known gaps
 
 - **sbr stopping leaves the LAN unproxied.** The routes go with the TUN device, and `strict_route` is not enforced on Linux, so traffic falls back to the WAN. To block it instead, delete the `lan` → `wan` forwarding (`uci show firewall | grep forwarding` lists them); the router's own traffic, sbr's included, does not pass through it.
-- **sbr stays on the WAN it started with.** When the active WAN changes, from cellular to Ethernet or to a repeater link, sbr keeps its sockets on the old interface until it restarts. A hotplug script, `/etc/hotplug.d/iface/99-sbr`, restarts it whenever an interface other than the LAN comes up:
+- **sbr stays on the WAN it started with.** When the active WAN changes, from cellular to Ethernet or to a repeater link, sbr keeps its sockets on the old interface until it restarts. A hotplug script, `/etc/hotplug.d/iface/99-sbr`, restarts it, if it is running, when a WAN interface comes up. Add the router's other WAN interfaces, such as its cellular one, to the list; `ubus list 'network.interface.*'` names them.
 
   ```sh
-  [ "$ACTION" = ifup ] && [ "$INTERFACE" != lan ] && /etc/init.d/sbr restart
+  case "$INTERFACE" in
+  	wan | wwan) ;;
+  	*) exit 0 ;;
+  esac
+  [ "$ACTION" = ifup ] && pidof sbr > /dev/null && /etc/init.d/sbr restart
   ```
 
 - **Policy routing.** GL.iNet's VPN client and multi-WAN add `ip rule`s ahead of the main table, which can take LAN traffic before sbr's routes see it. Turn GL.iNet's VPN client off while using sbr, and check `ip rule` for rules ahead of `main` that match the LAN. If the main table has no default route at all, sbr logs `auto_route: no default route found` and its own traffic loops into the TUN.
