@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openwrt · sbr</title>
+<meta name="description" content="Installing sbr on an OpenWrt router from its signed package feeds.">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1e1e1e" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="icon" href="/icon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/geist-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="mark" href="/"><img src="/icon-96.png" alt="" width="24" height="24">sbr</a>
+<nav><a href="/features/">features</a><a href="/benchmarks/">benchmarks</a><a href="/censorship/">censorship</a><a href="/compare/">compare</a><a href="/privacy/">privacy</a><a href="https://github.com/radiosilence/sbr">github</a></nav>
+</div></header>
+
+<main class="wrap">
+<h1>openwrt</h1>
+<p class="lede">OpenWrt routers install sbr from its own package feeds, one for each CPU, with signed indexes.</p>
+<p>The binary in the packages is statically linked, so it depends on nothing on the router and runs on any OpenWrt release. Pick the feed matching what <code>uname -m</code> prints on the router:</p>
+<table>
+<tr><th>routers</th><th><code>uname -m</code></th><th>feed</th></tr>
+<tr><td>MediaTek Filogic boards, such as GL.iNet's Puli AX, Spitz AX and Flint 2; Raspberry Pi 4 and 5</td><td><code>aarch64</code></td><td><code>arm64</code></td></tr>
+<tr><td>32-bit ARM with hardware floating point, such as Qualcomm IPQ40xx and Marvell Armada boards</td><td><code>armv7l</code></td><td><code>armv7</code></td></tr>
+<tr><td>x86 machines</td><td><code>x86_64</code></td><td><code>x86_64</code></td></tr>
+</table>
+<p>There are no builds for MIPS routers. The binary is about 20 MB, so on a router with little flash check the free space with <code>df -h /overlay</code> first.</p>
+
+<h2>install</h2>
+<p>OpenWrt 24.10 and earlier, GL.iNet's firmware among them, use opkg:</p>
+<pre>cpu=arm64
+wget -O /tmp/sbr.pub https://sbr.blit.cc/openwrt/sbr.pub
+opkg-key add /tmp/sbr.pub
+echo "src/gz sbr https://sbr.blit.cc/openwrt/opkg/$cpu" &gt;&gt; /etc/opkg/customfeeds.conf
+opkg update
+opkg install sbr</pre>
+<p>OpenWrt 25.12 and later use apk:</p>
+<pre>cpu=arm64
+wget -O /etc/apk/keys/sbr.pem https://sbr.blit.cc/openwrt/sbr.pem
+echo "https://sbr.blit.cc/openwrt/apk/$cpu/packages.adb" &gt;&gt; /etc/apk/repositories.d/customfeeds.list
+apk update
+apk add sbr</pre>
+<p>The feeds hold only the latest release, so <code>opkg update &amp;&amp; opkg upgrade sbr</code> or <code>apk update &amp;&amp; apk upgrade sbr</code> moves to it. The package pulls in <code>kmod-tun</code> and installs <code>/usr/bin/sbr</code> and the service <code>/etc/init.d/sbr</code>, enabled. A router that cannot reach the feed can install the <code>sbr-openwrt-*</code> package from the <a href="https://github.com/radiosilence/sbr/releases/latest">latest release</a> instead; apk wants <code>--allow-untrusted</code> for it unless the key above is installed.</p>
+
+<h2>configure</h2>
+<p>The configuration is a sing-box profile at <code>/etc/sbr/config.json</code>, and the service starts once it exists:</p>
+<pre>sbr check -c /etc/sbr/config.json
+/etc/init.d/sbr start
+logread -e sbr</pre>
+<p>Serving a proxy to the devices that choose it, or sending the whole LAN through a TUN, with the firewall zone and DNS each needs, is described in the <a href="https://github.com/radiosilence/sbr/blob/main/docs/openwrt.md">openwrt document</a> in the repository. Routing the whole LAN has not yet been tested on a router.</p>
+</main>
+
+<footer><div class="wrap">
+<span>sbr</span>
+<span><a href="/privacy/">privacy</a> · <a href="https://github.com/radiosilence/sbr">github</a></span>
+</div></footer>
+</body>
+</html>

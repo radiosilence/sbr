@@ -1,0 +1,1 @@
+- **OpenWrt feeds at sbr.blit.cc.** The feeds and their install steps are at https://sbr.blit.cc/openwrt/, which serves the files from GitHub Pages without passing on the router's address, so a router contacts only sbr.blit.cc. A router set up with the github.io address keeps working; changing its feed line to sbr.blit.cc moves it off GitHub.
