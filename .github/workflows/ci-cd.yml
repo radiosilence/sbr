@@ -355,12 +355,16 @@ jobs:
       - run: cargo audit
       - run: cargo audit -f fuzz/Cargo.lock
 
-  # The Linux command-line binaries a release attaches and the Homebrew
-  # formula installs, built once, each on its own architecture. glibc rather
-  # than musl, whose ioctl takes the request as a c_int where sbr-tun passes a
-  # c_ulong. On the oldest runners, since a binary needs at least the glibc it
-  # was built with: 2.35, Ubuntu 22.04 and Debian 12 or later. The binary is
-  # run from its tarball, so one that would not start fails here.
+  # The Linux command-line binaries a release attaches, built once, each on
+  # its own architecture. The glibc ones are what the Homebrew formula
+  # installs, built on the oldest runners since a binary needs at least the
+  # glibc it was built with: 2.35, Ubuntu 22.04 and Debian 12 or later. The
+  # musl ones are linked statically, for systems without glibc such as
+  # OpenWrt (docs/openwrt.md) and Alpine. They are built inside Alpine, whose
+  # C compiler already targets musl, so aws-lc and mimalloc need no cross
+  # toolchain; uncached, since the fat LTO link that dominates the build is
+  # redone every time anyway. The binary is run from its tarball, so one that
+  # would not start fails here, and a musl one must also be static.
   cli:
     name: CLI (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -373,21 +377,39 @@ jobs:
         include:
           - name: linux-x86_64
             runner: ubuntu-22.04
+            musl: false
           - name: linux-arm64
             runner: ubuntu-22.04-arm
+            musl: false
+          - name: linux-x86_64-musl
+            runner: ubuntu-22.04
+            musl: true
+          - name: linux-arm64-musl
+            runner: ubuntu-22.04-arm
+            musl: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
+      - if: ${{ !matrix.musl }}
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: ${{ !matrix.musl }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: cli-${{ matrix.name }}
+      - if: ${{ !matrix.musl }}
+        run: cargo build --release --locked -p sbr
+      - if: ${{ matrix.musl }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR rust:1-alpine sh -euc '
+            apk add --no-cache build-base linux-headers
+            cargo build --release --locked -p sbr
+          '
+          file target/release/sbr | tee /dev/stderr | grep -Eq 'static(-pie|ally) linked'
       # Tarred, because an artifact does not keep the executable bit; the
       # tarball is the release's download as it stands.
       - run: |
-          cargo build --release --locked -p sbr
           tar czf "sbr-${{ matrix.name }}.tar.gz" -C target/release sbr
           mkdir "$RUNNER_TEMP/unpacked"
           tar xzf "sbr-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/unpacked"
@@ -590,7 +612,9 @@ jobs:
 
           The command line installs with \`brew install radiosilence/tap/sbr\`
           on macOS (Apple silicon) and Linux; the sbr-*.tar.gz files hold the
-          same binary.
+          same binary. The -musl ones are linked statically, for Linux without
+          glibc such as OpenWrt ([docs/openwrt.md](https://github.com/radiosilence/sbr/blob/v$VERSION/docs/openwrt.md))
+          and Alpine.
           $section
           NOTES
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
