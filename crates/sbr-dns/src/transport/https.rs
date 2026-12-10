@@ -27,10 +27,10 @@ pub(crate) struct Https {
     path: String,
     get: bool,
     headers: HeaderMap,
-    conn: tokio::sync::Mutex<Option<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>)>>,
+    conn: tokio::sync::Mutex<Option<(http2::client::SendRequest<Bytes>, Arc<AtomicBool>)>>,
 }
 
-fn h2err(e: h2::Error) -> io::Error {
+fn h2err(e: http2::Error) -> io::Error {
     if e.is_io() {
         e.into_io().unwrap_or_else(|| io::Error::other("h2 I/O error"))
     } else {
@@ -78,7 +78,7 @@ impl Https {
         self.remote.resolver = r;
     }
 
-    async fn sender(&self) -> io::Result<(h2::client::SendRequest<Bytes>, bool)> {
+    async fn sender(&self) -> io::Result<(http2::client::SendRequest<Bytes>, bool)> {
         let mut slot = self.conn.lock().await;
         if let Some((s, dead)) = slot.as_ref()
             && !dead.load(Ordering::Acquire)
@@ -91,7 +91,7 @@ impl Https {
             return Err(io::Error::other("DoH server did not negotiate HTTP/2"));
         }
         // h2's default header limit is 16 MiB; a DNS answer's headers are tiny.
-        let (send, conn) = h2::client::Builder::new()
+        let (send, conn) = http2::client::Builder::new()
             .max_header_list_size(16 * 1024)
             .handshake(stream)
             .await
@@ -108,7 +108,7 @@ impl Https {
         Ok((send, false))
     }
 
-    async fn round_trip(&self, send: h2::client::SendRequest<Bytes>, raw: Vec<u8>) -> io::Result<Message> {
+    async fn round_trip(&self, send: http2::client::SendRequest<Bytes>, raw: Vec<u8>) -> io::Result<Message> {
         let mut send = send.ready().await.map_err(h2err)?;
         let (method, uri) = if self.get {
             let q = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);

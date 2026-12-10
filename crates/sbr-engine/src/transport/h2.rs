@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use h2::client::{ResponseFuture, SendRequest};
-use h2::{RecvStream, SendStream};
+use http2::client::{ResponseFuture, SendRequest};
+use http2::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
@@ -42,7 +42,7 @@ impl H2Pool {
 
     async fn dial(&self) -> io::Result<SendRequest<Bytes>> {
         let s = self.dialer.connect().await?;
-        let (send, conn) = h2::client::Builder::new()
+        let (send, conn) = http2::client::Builder::new()
             .initial_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONN_WINDOW)
             .max_frame_size(64 * 1024)
@@ -93,7 +93,7 @@ impl H2Pool {
     }
 }
 
-pub(crate) fn h2_err(e: h2::Error) -> io::Error {
+pub(crate) fn h2_err(e: http2::Error) -> io::Error {
     if e.is_io() {
         e.into_io().unwrap()
     } else {
@@ -159,7 +159,7 @@ impl H2Stream {
                         let _ = b.flow_control().release_capacity(d.len());
                         self.rcur = d;
                     }
-                    Some(Err(e)) if e.reason() == Some(h2::Reason::NO_ERROR) => {
+                    Some(Err(e)) if e.reason() == Some(http2::Reason::NO_ERROR) => {
                         self.recv = Recv::Done;
                         return Poll::Ready(Ok(false));
                     }

@@ -362,21 +362,56 @@ impl Endpoint {
             self.host,
             req.path_query()
         ));
-        let mut ua = false;
-        for (k, v) in &req.headers {
-            ua |= k.eq_ignore_ascii_case("user-agent");
-            if !k.eq_ignore_ascii_case("host") {
-                b = b.header(k.as_str(), v.as_str());
-            }
-        }
-        if !ua {
-            b = b.header("user-agent", "Go-http-client/2.0");
+        let mut headers: Vec<(&str, String)> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+            headers.push(("user-agent", "Go-http-client/2.0".into()));
         }
         if !req.cookies.is_empty() {
-            b = b.header("cookie", cookie_header(&req.cookies));
+            headers.push(("cookie", cookie_header(&req.cookies)));
         }
         if let Some(n) = content_length {
-            b = b.header("content-length", n);
+            headers.push(("content-length", n.to_string()));
+        }
+        // Chrome's order for a `fetch()` (Chrome 158). Headers it does not
+        // send itself take the empty slot, where Chrome puts those a page
+        // adds, in their configured order.
+        const PAGE_HEADERS: usize = 3;
+        const CHROME_ORDER: [&str; 20] = [
+            "content-length",
+            "pragma",
+            "cache-control",
+            "",
+            "sec-ch-ua-platform",
+            "user-agent",
+            "sec-ch-ua",
+            "dnt",
+            "content-type",
+            "sec-ch-ua-mobile",
+            "accept",
+            "origin",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "referer",
+            "accept-encoding",
+            "accept-language",
+            "cookie",
+            "priority",
+        ];
+        let rank = |k: &str| {
+            CHROME_ORDER
+                .iter()
+                .position(|o| o.eq_ignore_ascii_case(k))
+                .unwrap_or(PAGE_HEADERS)
+        };
+        headers.sort_by_key(|(k, _)| rank(k));
+        for (k, v) in headers {
+            b = b.header(k, v);
         }
         b.body(()).map_err(io::Error::other)
     }

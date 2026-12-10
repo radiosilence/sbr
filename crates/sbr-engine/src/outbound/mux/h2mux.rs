@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use h2::client::SendRequest;
+use http2::client::SendRequest;
 use tracing::debug;
 
 use super::conn::SessionConn;
@@ -28,7 +28,7 @@ pub struct Session {
 
 impl Session {
     pub async fn new(conn: SessionConn) -> io::Result<Self> {
-        let (send, connection) = h2::client::Builder::new()
+        let (send, connection) = http2::client::Builder::new()
             .initial_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONN_WINDOW)
             .max_concurrent_streams(0)
@@ -98,7 +98,7 @@ impl Drop for OpenGuard {
     }
 }
 
-fn h2_err(e: h2::Error) -> io::Error {
+fn h2_err(e: http2::Error) -> io::Error {
     if e.is_io() {
         e.into_io().unwrap()
     } else {
