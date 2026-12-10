@@ -323,7 +323,7 @@ Vision skips sing-box's 5 ms sleep before the first raw write; rustls is fed one
 brew install radiosilence/tap/sbr
 ```
 
-installs the `sbr` binary on macOS (Apple silicon) and Linux (x86_64 and arm64, glibc 2.35 or later). Each [release](https://github.com/radiosilence/sbr/releases/latest) also carries the binaries as tarballs. To build from source instead: `cargo build --release -p sbr`.
+installs the `sbr` binary on macOS (Apple silicon) and Linux (x86_64 and arm64). Each [release](https://github.com/radiosilence/sbr/releases/latest) also carries the binaries as tarballs, a 32-bit ARMv7 one among them. The Linux binaries are linked statically against musl, so they run on any distribution, glibc-based or not. OpenWrt routers install sbr from its signed package feeds ([docs/openwrt.md](docs/openwrt.md)). To build from source instead: `cargo build --release -p sbr`.
 
 ## Installing the Mac app
 

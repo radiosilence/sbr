@@ -276,8 +276,17 @@ mod platform {
 
     use super::{DefaultRoute, DeviceConfig};
 
-    const TUNSETIFF: libc::c_ulong = 0x400454ca;
-    const TUNGETIFF: libc::c_ulong = 0x800454d2;
+    // An ioctl request is a c_ulong on glibc and a c_int on musl. libc gives
+    // the TUN requests that type, encoded for each architecture, but the
+    // socket ones only as c_ulong.
+    use libc::{TUNGETIFF, TUNSETIFF};
+    const SIOCADDRT: libc::Ioctl = libc::SIOCADDRT as libc::Ioctl;
+    const SIOCGIFFLAGS: libc::Ioctl = libc::SIOCGIFFLAGS as libc::Ioctl;
+    const SIOCSIFFLAGS: libc::Ioctl = libc::SIOCSIFFLAGS as libc::Ioctl;
+    const SIOCSIFADDR: libc::Ioctl = libc::SIOCSIFADDR as libc::Ioctl;
+    const SIOCSIFNETMASK: libc::Ioctl = libc::SIOCSIFNETMASK as libc::Ioctl;
+    const SIOCSIFMTU: libc::Ioctl = libc::SIOCSIFMTU as libc::Ioctl;
+
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
 
@@ -382,7 +391,7 @@ mod platform {
             _pad: [0; 20],
         };
         // SAFETY: SIOCSIFMTU with ifreq.
-        check(unsafe { libc::ioctl(s4.as_raw_fd(), libc::SIOCSIFMTU, &mut mtu) })?;
+        check(unsafe { libc::ioctl(s4.as_raw_fd(), SIOCSIFMTU, &mut mtu) })?;
         for net in &cfg.address {
             match net {
                 IpNet::V4(v4) => {
@@ -392,9 +401,9 @@ mod platform {
                         _pad: [0; 8],
                     };
                     // SAFETY: SIOCSIFADDR / SIOCSIFNETMASK with ifreq.
-                    check(unsafe { libc::ioctl(s4.as_raw_fd(), libc::SIOCSIFADDR, &mut r) })?;
+                    check(unsafe { libc::ioctl(s4.as_raw_fd(), SIOCSIFADDR, &mut r) })?;
                     r.addr = sin(v4.netmask());
-                    check(unsafe { libc::ioctl(s4.as_raw_fd(), libc::SIOCSIFNETMASK, &mut r) })?;
+                    check(unsafe { libc::ioctl(s4.as_raw_fd(), SIOCSIFNETMASK, &mut r) })?;
                 }
                 IpNet::V6(v6) => {
                     let s6 = sock(libc::AF_INET6)?;
@@ -406,7 +415,7 @@ mod platform {
                         ifr6_ifindex: index(name)?,
                     };
                     // SAFETY: SIOCSIFADDR on an AF_INET6 socket takes in6_ifreq.
-                    check(unsafe { libc::ioctl(s6.as_raw_fd(), libc::SIOCSIFADDR, &mut r) })?;
+                    check(unsafe { libc::ioctl(s6.as_raw_fd(), SIOCSIFADDR, &mut r) })?;
                 }
             }
         }
@@ -416,9 +425,9 @@ mod platform {
             _pad: [0; 22],
         };
         // SAFETY: get/set flags with ifreq.
-        check(unsafe { libc::ioctl(s4.as_raw_fd(), libc::SIOCGIFFLAGS, &mut f) })?;
+        check(unsafe { libc::ioctl(s4.as_raw_fd(), SIOCGIFFLAGS, &mut f) })?;
         f.flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        check(unsafe { libc::ioctl(s4.as_raw_fd(), libc::SIOCSIFFLAGS, &mut f) })?;
+        check(unsafe { libc::ioctl(s4.as_raw_fd(), SIOCSIFFLAGS, &mut f) })?;
 
         let gw = default_route().and_then(|d| d.gateway.map(|g| (d.interface, g)));
         for net in &cfg.exclude {
@@ -468,7 +477,7 @@ mod platform {
                 let dev_c = std::ffi::CString::new(dev).map_err(io::Error::other)?;
                 rt.rt_dev = dev_c.as_ptr().cast_mut();
                 // SAFETY: SIOCADDRT with a filled rtentry; dev_c outlives the call.
-                let r = unsafe { libc::ioctl(s4.as_raw_fd(), libc::SIOCADDRT, &rt) };
+                let r = unsafe { libc::ioctl(s4.as_raw_fd(), SIOCADDRT, &rt) };
                 match r {
                     0 => Ok(()),
                     _ if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) => Ok(()),
@@ -487,7 +496,7 @@ mod platform {
                 rt.rtmsg_metric = 1;
                 rt.rtmsg_ifindex = index(dev)?;
                 // SAFETY: SIOCADDRT on an AF_INET6 socket takes in6_rtmsg.
-                let r = unsafe { libc::ioctl(s6.as_raw_fd(), libc::SIOCADDRT, &rt) };
+                let r = unsafe { libc::ioctl(s6.as_raw_fd(), SIOCADDRT, &rt) };
                 match r {
                     0 => Ok(()),
                     _ if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) => Ok(()),

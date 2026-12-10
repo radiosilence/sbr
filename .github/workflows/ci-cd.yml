@@ -9,8 +9,9 @@ name: CI/CD
 # CD runs after `Checks` has passed on main. A push that changes the workspace version to one not yet released (a merged
 # `mise run release` pull request) also releases: the iOS and tvOS builds to
 # TestFlight's public group, from `Release (macOS)`'s xcframework, the
-# Developer ID macOS disk image, the command-line binaries and the GitHub
-# release, whose tag CI creates, then the Homebrew formula for the command line. The Mac app's
+# Developer ID macOS disk image, the command-line binaries, the OpenWrt
+# packages and the GitHub release, whose tag CI creates, then the Homebrew
+# formula for the command line and the OpenWrt feeds. The Mac app's
 # release build is the longest job and publishes nothing, so it starts
 # alongside the checks rather than after them; the release waits for both.
 # Apple's notary comes last, after the release is out, so its queue holds up
@@ -59,7 +60,8 @@ jobs:
   # that version has no GitHub release yet. Answered first, so the release
   # build can start alongside the checks, and a release that would fail late
   # fails before any macOS runner starts. Also whether the dependencies are
-  # audited and the Linux command line built (`deps`).
+  # audited (`deps`) and the Linux command line and OpenWrt packages built
+  # (`cli`).
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -68,6 +70,7 @@ jobs:
       release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
       deps: ${{ steps.deps.outputs.deps }}
+      cli: ${{ steps.deps.outputs.cli }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,25 +110,32 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "v$version: release=$release"
-      # A pull request audits, and builds the Linux command line, when it
-      # changes what is in the lockfile or how cargo resolves or builds it;
-      # its diff is against its base, the merge commit's first parent. Main
-      # and a manual run do both every time: a new advisory can land on any
-      # day without a change here, and main's build keeps the cache a release
-      # builds from warm. A diff that cannot be worked out does both. Steps
-      # run under `bash -eo pipefail`, so the grep is asked in a condition
-      # rather than left to fail the step.
+      # A pull request audits when it changes what is in the lockfile or how
+      # cargo resolves or builds it, and also builds the Linux command line
+      # and the OpenWrt packages when it changes a crate or the packaging:
+      # the static musl builds are the only ones that compile for musl, whose
+      # libc types differ from glibc's. Its diff is against its base, the
+      # merge commit's first parent. Main and a manual run do everything every
+      # time: a new advisory can land on any day without a change here, and a
+      # release attaches what its own run built. A diff that cannot be worked
+      # out does everything. Steps run under `bash -eo pipefail`, so each grep
+      # is asked in a condition rather than left to fail the step.
       - id: deps
         env:
           EVENT: ${{ github.event_name }}
         run: |
           deps=true
+          cli=true
           if [ "$EVENT" = pull_request ] && files=$(git diff --name-only HEAD^1 HEAD); then
             if ! printf '%s\n' "$files" | grep -E '(^|/)Cargo\.lock$|(^|/)Cargo\.toml$|^\.cargo/|^\.github/' > /dev/null; then
               deps=false
+              if ! printf '%s\n' "$files" | grep -E '^crates/|^openwrt/' > /dev/null; then
+                cli=false
+              fi
             fi
           fi
           echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
+          echo "cli=$cli" | tee -a "$GITHUB_OUTPUT"
 
   # GitHub has no priority among its runners, and the account's few macOS ones
   # are what a release waits on. A release cancels this repository's pull
@@ -356,42 +366,58 @@ jobs:
       - run: cargo audit -f fuzz/Cargo.lock
 
   # The Linux command-line binaries a release attaches and the Homebrew
-  # formula installs, built once, each on its own architecture. glibc rather
-  # than musl, whose ioctl takes the request as a c_int where sbr-tun passes a
-  # c_ulong. On the oldest runners, since a binary needs at least the glibc it
-  # was built with: 2.35, Ubuntu 22.04 and Debian 12 or later. The binary is
-  # run from its tarball, so one that would not start fails here.
+  # formula installs, built once each and linked statically against musl, so
+  # they run on any Linux: glibc of any age, Alpine, OpenWrt
+  # (docs/openwrt.md). musl costs no throughput here (BENCHMARKS.md, "glibc
+  # and musl"). They are built inside Alpine, whose C compiler already targets
+  # musl, so aws-lc and mimalloc need no cross toolchain. 32-bit ARM has no
+  # runners, so it is cross-compiled with zig as the C compiler and linker,
+  # and run under QEMU. The binary must be static, and is run from its
+  # tarball, so one that would not start fails here.
   cli:
     name: CLI (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     needs: changes
-    if: needs.changes.outputs.deps == 'true'
+    if: needs.changes.outputs.cli == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x86_64
-            runner: ubuntu-22.04
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
           - name: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: linux-armv7
+            runner: ubuntu-latest
+            target: armv7-unknown-linux-musleabihf
+            zig: true
+            emulator: qemu-arm
+    env:
+      OUT: target/${{ matrix.target }}/release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: cli-${{ matrix.name }}
+      - env:
+          TARGET: ${{ matrix.target }}
+          BUILD: ${{ matrix.zig && 'zigbuild' || 'build' }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR -e TARGET -e BUILD rust:1-alpine sh -euc '
+            apk add --no-cache build-base linux-headers zig cargo-zigbuild
+            rustup target add "$TARGET"
+            cargo "$BUILD" --release --locked -p sbr --target "$TARGET"
+          '
+          file "$OUT/sbr" | tee /dev/stderr | grep -Eq 'static(-pie|ally) linked'
+      - if: ${{ matrix.emulator }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
       # Tarred, because an artifact does not keep the executable bit; the
       # tarball is the release's download as it stands.
       - run: |
-          cargo build --release --locked -p sbr
-          tar czf "sbr-${{ matrix.name }}.tar.gz" -C target/release sbr
+          tar czf "sbr-${{ matrix.name }}.tar.gz" -C "$OUT" sbr
           mkdir "$RUNNER_TEMP/unpacked"
           tar xzf "sbr-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/unpacked"
-          "$RUNNER_TEMP/unpacked/sbr" version
+          ${{ matrix.emulator }} "$RUNNER_TEMP/unpacked/sbr" version
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sbr-cli-${{ matrix.name }}
@@ -399,12 +425,142 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
 
+  # The OpenWrt packages, built from the Linux tarballs, and a feed for each
+  # CPU: an .ipk with a usign-signed index for opkg (OpenWrt 24.10 and
+  # earlier, GL.iNet's firmware), and a signed .apk with a signed index for
+  # apk (25.12 and later), installed from by `openwrt-install`. A pull
+  # request without the signing secrets (one from a fork) signs with
+  # throwaway keys. A release attaches the packages and publishes the feeds
+  # to GitHub Pages (`openwrt-feed`).
+  openwrt:
+    name: OpenWrt packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [changes, cli]
+    if: ${{ !cancelled() && needs.cli.result == 'success' }}
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+      RELEASE: ${{ needs.changes.outputs.release }}
+      FEED: pages/openwrt
+      # The images that see a private key are pinned by digest, and each sees
+      # only the key it signs with.
+      OPKG_IMAGE: openwrt/rootfs:x86_64-openwrt-24.10@sha256:09c5ae5821feec7eb2d1200910afad388725b7a920e5e428e788fff3d4537d26
+      APK_IMAGE: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sbr-cli-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Signing keys
+        env:
+          USIGN_KEY: ${{ secrets.OPENWRT_USIGN_KEY }}
+          APK_KEY: ${{ secrets.OPENWRT_APK_KEY }}
+        run: |
+          mkdir -p "$FEED"
+          mkdir -m 700 "$RUNNER_TEMP/opkg-key" "$RUNNER_TEMP/apk-key"
+          if [ -n "$USIGN_KEY" ] && [ -n "$APK_KEY" ]; then
+            printf '%s\n' "$USIGN_KEY" > "$RUNNER_TEMP/opkg-key/usign.sec"
+            printf '%s\n' "$APK_KEY" > "$RUNNER_TEMP/apk-key/apk.key"
+            cp openwrt/keys/sbr.pub openwrt/keys/sbr.pem "$FEED/"
+          elif [ "$RELEASE" = true ]; then
+            echo "::error::OPENWRT_USIGN_KEY and OPENWRT_APK_KEY are not set; the feeds cannot be signed"
+            exit 1
+          else
+            docker run --rm -v "$RUNNER_TEMP/opkg-key:/keys" -v "$PWD/$FEED:/feed" "$OPKG_IMAGE" \
+              usign -G -c "throwaway" -s /keys/usign.sec -p /feed/sbr.pub
+            docker run --rm -v "$RUNNER_TEMP/apk-key:/keys" -v "$PWD/$FEED:/feed" "$APK_IMAGE" sh -euc '
+              apk add -q openssl
+              openssl ecparam -name prime256v1 -genkey -noout -out /keys/apk.key
+              openssl ec -in /keys/apk.key -pubout -out /feed/sbr.pem
+            '
+          fi
+      - name: Build the packages and feeds
+        run: |
+          docker run --rm -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/dist:/dist:ro" \
+            -v "$RUNNER_TEMP/opkg-key:/keys:ro" -v "$PWD/$FEED:/feed" "$OPKG_IMAGE" \
+            sh /openwrt/package.sh opkg "$VERSION" /dist /feed /keys/usign.sec
+          docker run --rm -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/dist:/dist:ro" \
+            -v "$RUNNER_TEMP/apk-key:/keys:ro" -v "$PWD/$FEED:/feed" "$APK_IMAGE" \
+            sh /openwrt/package.sh apk "$VERSION" /dist /feed /keys/apk.key
+          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=https://sbr.blit.cc/">\n' > pages/index.html
+          mkdir release
+          for dir in "$FEED"/opkg/*/; do
+            cpu=$(basename "$dir")
+            cp "$FEED"/opkg/"$cpu"/*.ipk "release/sbr-openwrt-$cpu.ipk"
+            cp "$FEED"/apk/"$cpu"/*.apk "release/sbr-openwrt-$cpu.apk"
+          done
+          find pages release -type f | sort
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbr-openwrt
+          path: release
+          if-no-files-found: error
+          retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbr-openwrt-feed
+          path: ${{ env.FEED }}
+          if-no-files-found: error
+          retention-days: 7
+      - if: ${{ needs.changes.outputs.release == 'true' }}
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: pages
+
+  # Installs from the feeds as docs/openwrt.md does, in OpenWrt's own images
+  # on a runner of the feed's CPU: from the opkg feed into 24.10 and the apk
+  # one into 25.12, pulling `kmod-tun` from OpenWrt's feeds. arm64 also
+  # installs into 21.02, which GL.iNet's firmware is built on, with its
+  # feeds pointed at OpenWrt's archive, where the release has moved. There
+  # are no 32-bit ARM runners, so the ARMv7 feed is only built.
+  openwrt-install:
+    name: OpenWrt install (${{ matrix.cpu }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    needs: openwrt
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cpu: x86_64
+            runner: ubuntu-latest
+            image: x86_64
+          - cpu: arm64
+            runner: ubuntu-24.04-arm
+            image: aarch64_generic
+            legacy: aarch64_cortex-a53
+    env:
+      CPU: ${{ matrix.cpu }}
+      IMAGE: openwrt/rootfs:${{ matrix.image }}
+      LEGACY: ${{ matrix.legacy && format('openwrt/rootfs:{0}-openwrt-21.02', matrix.legacy) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sbr-openwrt-feed
+          path: feed
+      - run: |
+          python3 -m http.server 8000 --directory feed > /dev/null 2>&1 &
+          until curl -fs http://127.0.0.1:8000/sbr.pub > /dev/null; do sleep 0.2; done
+          docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" \
+            "$IMAGE-openwrt-24.10" sh /openwrt/test-feed.sh opkg "http://127.0.0.1:8000/opkg/$CPU" /feed/sbr.pub
+          docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" \
+            "$IMAGE-openwrt-25.12" sh /openwrt/test-feed.sh apk "http://127.0.0.1:8000/apk/$CPU" /feed/sbr.pem
+          if [ -n "$LEGACY" ]; then
+            docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" "$LEGACY" sh -euc '
+              sed -i "s#https://downloads.openwrt.org/releases/21.02-SNAPSHOT#https://archive.openwrt.org/releases/21.02.7#" /etc/opkg/distfeeds.conf
+              sh /openwrt/test-feed.sh opkg "http://127.0.0.1:8000/opkg/$0" /feed/sbr.pub
+            ' "$CPU"
+          fi
+
   # The one status a ruleset needs to require.
   checks:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, actionlint, fmt, linux, apple, changelog, audit, cli]
+    needs: [changes, actionlint, fmt, linux, apple, changelog, audit, cli, openwrt, openwrt-install]
     if: always()
     steps:
       - env:
@@ -551,8 +707,8 @@ jobs:
     name: Publish GitHub release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [changes, checks, macos-release, cli, cli-macos]
-    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.cli.result == 'success' && needs.cli-macos.result == 'success' }}
+    needs: [changes, checks, macos-release, cli, cli-macos, openwrt, openwrt-install]
+    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' && needs.cli.result == 'success' && needs.cli-macos.result == 'success' && needs.openwrt.result == 'success' && needs.openwrt-install.result == 'success' }}
     env:
       VERSION: ${{ needs.changes.outputs.version }}
     steps:
@@ -565,6 +721,10 @@ jobs:
         with:
           pattern: sbr-cli-*
           merge-multiple: true
+          path: artifacts
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sbr-openwrt
           path: artifacts
       # Release writes go through RELEASE_TOKEN: GitHub refuses the workflow
       # token's tag creation for a commit that changes a workflow ("refusing to
@@ -590,7 +750,10 @@ jobs:
 
           The command line installs with \`brew install radiosilence/tap/sbr\`
           on macOS (Apple silicon) and Linux; the sbr-*.tar.gz files hold the
-          same binary.
+          same binary, linked statically so it runs on any Linux. OpenWrt
+          routers install sbr from its package feeds, or from the
+          sbr-openwrt-* packages
+          ([docs/openwrt.md](https://github.com/radiosilence/sbr/blob/v$VERSION/docs/openwrt.md)).
           $section
           NOTES
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
@@ -607,7 +770,27 @@ jobs:
           files: |
             artifacts/sbr-${{ needs.changes.outputs.version }}.dmg
             artifacts/sbr-*.tar.gz
+            artifacts/sbr-openwrt-*.ipk
+            artifacts/sbr-openwrt-*.apk
           fail_on_unmatched_files: true
+
+  # The OpenWrt feeds on GitHub Pages, once the release is out. The feed holds
+  # only the latest version, so a router upgrades from it to that release.
+  openwrt-feed:
+    name: OpenWrt feed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' }}
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}openwrt/
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # The command line's Homebrew formula (radiosilence/homebrew-tap), once the
   # release holds its tarballs, so the formula never names a download that
