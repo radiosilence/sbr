@@ -356,17 +356,15 @@ jobs:
       - run: cargo audit
       - run: cargo audit -f fuzz/Cargo.lock
 
-  # The Linux command-line binaries a release attaches, built once each. The
-  # glibc ones are what the Homebrew formula installs, built on the oldest
-  # runners since a binary needs at least the glibc it was built with: 2.35,
-  # Ubuntu 22.04 and Debian 12 or later. The musl ones (those with a
-  # `target`) are linked statically, for systems without glibc such as
-  # OpenWrt (docs/openwrt.md) and Alpine. They are built inside Alpine, whose
-  # C compiler already targets musl, so aws-lc and mimalloc need no cross
-  # toolchain. 32-bit ARM has no runners, so it is cross-compiled with zig as
-  # the C compiler and linker, and run under QEMU. The binary is run from its
-  # tarball, so one that would not start fails here, and a musl one must also
-  # be static.
+  # The Linux command-line binaries a release attaches and the Homebrew
+  # formula installs, built once each and linked statically against musl, so
+  # they run on any Linux: glibc of any age, Alpine, OpenWrt
+  # (docs/openwrt.md). musl costs no throughput here (BENCHMARKS.md, "glibc
+  # and musl"). They are built inside Alpine, whose C compiler already targets
+  # musl, so aws-lc and mimalloc need no cross toolchain. 32-bit ARM has no
+  # runners, so it is cross-compiled with zig as the C compiler and linker,
+  # and run under QEMU. The binary must be static, and is run from its
+  # tarball, so one that would not start fails here.
   cli:
     name: CLI (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -378,37 +376,21 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            runner: ubuntu-22.04
-          - name: linux-arm64
-            runner: ubuntu-22.04-arm
-          - name: linux-x86_64-musl
-            runner: ubuntu-22.04
+            runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
-          - name: linux-arm64-musl
-            runner: ubuntu-22.04-arm
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-          - name: linux-armv7-musl
-            runner: ubuntu-22.04
+          - name: linux-armv7
+            runner: ubuntu-latest
             target: armv7-unknown-linux-musleabihf
             zig: true
             emulator: qemu-arm-static
     env:
-      OUT: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+      OUT: target/${{ matrix.target }}/release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: ${{ !matrix.target }}
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
-        with:
-          toolchain: stable
-      - if: ${{ !matrix.target }}
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: cli-${{ matrix.name }}
-      - if: ${{ !matrix.target }}
-        run: cargo build --release --locked -p sbr
-      - if: ${{ matrix.target }}
-        env:
+      - env:
           TARGET: ${{ matrix.target }}
           BUILD: ${{ matrix.zig && 'zigbuild' || 'build' }}
         run: |
@@ -434,7 +416,7 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
 
-  # The OpenWrt packages, built from the musl tarballs, and a feed for each
+  # The OpenWrt packages, built from the Linux tarballs, and a feed for each
   # CPU: an .ipk with a usign-signed index for opkg (OpenWrt 24.10 and
   # earlier, GL.iNet's firmware), and a signed .apk with a signed index for
   # apk (25.12 and later). Each format is installed from its feed, as
@@ -455,7 +437,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: sbr-cli-linux-*-musl
+          pattern: sbr-cli-linux-*
           merge-multiple: true
           path: dist
       - name: Signing keys
@@ -718,9 +700,9 @@ jobs:
 
           The command line installs with \`brew install radiosilence/tap/sbr\`
           on macOS (Apple silicon) and Linux; the sbr-*.tar.gz files hold the
-          same binary. The -musl ones are linked statically, for Linux without
-          glibc such as Alpine. OpenWrt routers install sbr from its package
-          feed, or from the sbr-openwrt-* packages
+          same binary, linked statically so it runs on any Linux. OpenWrt
+          routers install sbr from its package feeds, or from the
+          sbr-openwrt-* packages
           ([docs/openwrt.md](https://github.com/radiosilence/sbr/blob/v$VERSION/docs/openwrt.md)).
           $section
           NOTES

@@ -23,6 +23,22 @@ Takeaways:
 - Plain relay to `direct` is the one loss: sing-box moves bytes between two TCP
   sockets with `splice(2)` without copying them through userspace.
 
+## glibc and musl
+
+Run 2026-12-10 (de60906) in an OrbStack Linux VM with 8 vCPUs on an Apple M1
+Pro (arm64): `throughput 4 5` built in Debian against glibc, linked
+dynamically, and in Alpine against musl, linked statically, both with
+mimalloc, alternating, three rounds each. Gbit/s, min–max.
+
+| path | glibc | musl |
+|---|---|---|
+| socks → direct | 124.0–130.6 | 129.3–133.0 |
+| socks → shadowsocks-2022 | 51.1–51.7 | 50.6–52.5 |
+
+The two are level. musl's own allocator is what usually makes it slower, and
+mimalloc replaces it. x86_64 was not measured. The released Linux binaries
+are the static musl builds, which run on any distribution.
+
 ## Through a real server (macOS, home Wi-Fi)
 
 Run 2026-10-26: an M1 Pro on home Wi-Fi, each client a local SOCKS proxy to the

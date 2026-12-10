@@ -1,10 +1,10 @@
 #!/bin/sh
 # Builds sbr's OpenWrt packages, with a signed feed for each CPU, from the
-# static musl tarballs a release carries.
+# statically linked Linux tarballs a release carries.
 #
 #   package.sh opkg|apk VERSION DIST OUT KEY
 #
-# DIST holds sbr-linux-<cpu>-musl.tar.gz; OUT receives <format>/<cpu>/, the
+# DIST holds sbr-linux-<cpu>.tar.gz; OUT receives <format>/<cpu>/, the
 # package and the feed's signed index. KEY signs the index: usign's secret
 # key for opkg, run where usign is (an OpenWrt 24.10 image), or an EC private
 # key in PEM for apk, run where apk-tools 3 can build packages (Alpine).
@@ -23,9 +23,9 @@ out=$(cd "$4" && pwd)
 key=$5
 here=$(cd "$(dirname "$0")" && pwd)
 
-for tarball in "$dist"/sbr-linux-*-musl.tar.gz; do
+for tarball in "$dist"/sbr-linux-*.tar.gz; do
 	cpu=${tarball##*/sbr-linux-}
-	cpu=${cpu%-musl.tar.gz}
+	cpu=${cpu%.tar.gz}
 	case $cpu in
 	arm64) machines=aarch64 ;;
 	armv7) machines='armv7l | armv8l' ;;
