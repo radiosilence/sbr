@@ -37,5 +37,8 @@ opkg) opkg remove sbr ;;
 apk) apk del sbr ;;
 esac
 [ ! -e /usr/bin/sbr ]
-! ls /etc/rc.d/S*sbr > /dev/null 2>&1
+if ls /etc/rc.d/S*sbr > /dev/null 2>&1; then
+	echo "the service is still enabled after removal" >&2
+	exit 1
+fi
 echo "sbr installed from the $format feed and removed"
