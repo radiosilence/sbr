@@ -132,7 +132,7 @@ impl BrowserClient {
                 // Checked here as the browser client reads it, so a config it
                 // cannot use fails at load rather than on every connection.
                 if let Some(pem) = inline_or_file(&e.config, &e.config_path, base)? {
-                    sbr_reality::EchConfigList::parse(&ech::config_list_pem(&pem)?)
+                    sbr_reality::EchConfigList::parse(&ech::config_list_pem(&pem)?, fingerprint)
                         .map_err(|err| invalid(format!("tls.ech.config: {err}")))?;
                 }
                 (fingerprint, Some(Arc::new(ech::EchSource::new(e, &name, base, dns)?)))
@@ -162,10 +162,11 @@ impl BrowserClient {
         &self.config
     }
 
-    async fn connect(&self, io: TlsIo) -> stdio::Result<TlsConn> {
-        let ech = match &self.ech {
-            Some(src) => Some(sbr_reality::EchConfigList::parse(&src.list().await?)?),
-            None => None,
+    async fn connect(&self, io: TlsIo, ech_list: Option<&Arc<[u8]>>) -> stdio::Result<TlsConn> {
+        let ech = match (&self.ech, ech_list) {
+            (Some(_), Some(list)) => Some(sbr_reality::EchConfigList::parse(list, self.config.fingerprint)?),
+            (None, _) => None,
+            (Some(_), None) => return Err(ech_list_missing()),
         };
         let handshake = async {
             match &ech {
@@ -185,6 +186,15 @@ impl BrowserClient {
             Err(_) => Err(stdio::Error::new(stdio::ErrorKind::TimedOut, "TLS handshake timed out")),
         }
     }
+}
+
+/// ECH is on but the caller fetched no list: never fall back to a hello
+/// that shows the server name.
+fn ech_list_missing() -> stdio::Error {
+    stdio::Error::new(
+        stdio::ErrorKind::InvalidInput,
+        "ECH is on but no config list was fetched",
+    )
 }
 
 /// Browsers widen a lone `h2` to `h2, http/1.1`, as sing-box's uTLS client
@@ -533,21 +543,41 @@ impl TlsClient {
         }
     }
 
-    /// Handshake over `io`. `fd` is the raw socket when `io` was dialed
-    /// directly (used by `fragment` to wait for ACKs).
+    /// The ECH config list to offer on the next connection, if ECH is on:
+    /// fetched before the TCP dial, as a browser resolves the HTTPS record
+    /// alongside the address, so no connected socket waits on DNS.
+    pub async fn ech_list(&self) -> stdio::Result<Option<Arc<[u8]>>> {
+        let src = match self {
+            Self::Rustls(c) => &c.ech,
+            Self::Browser(c) => &c.ech,
+            Self::Reality(_) => return Ok(None),
+        };
+        match src {
+            Some(src) => Ok(Some(src.list().await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Handshake over `io`, offering ECH with `ech_list` (from
+    /// [`TlsClient::ech_list`]) when ECH is on. `fd` is the raw socket when
+    /// `io` was dialed directly (used by `fragment` to wait for ACKs).
     ///
     /// A handshake cut before the server's first byte raises the automatic
     /// fragmentation level; the error is then a [`Retry`], and a fresh
     /// connection is worth trying (`ServerDialer::tls` does).
-    pub async fn connect(&self, io: Stream, fd: Option<i32>) -> stdio::Result<TlsConn> {
+    pub async fn connect(&self, io: Stream, fd: Option<i32>, ech_list: Option<Arc<[u8]>>) -> stdio::Result<TlsConn> {
         let frag = self.fragment();
         let level = frag.level();
         let io = TlsIo::new(io, fd, frag.options(level));
+        let ech_list = ech_list.as_ref();
         if !frag.watching() {
-            return self.handshake(io).await;
+            return self.handshake(io, ech_list).await;
         }
         let cut = Arc::new(AtomicBool::new(false));
-        match self.handshake(io.watch_cut(cut.clone(), level < AUTO_MAX)).await {
+        match self
+            .handshake(io.watch_cut(cut.clone(), level < AUTO_MAX), ech_list)
+            .await
+        {
             Err(e) if cut.load(Ordering::Relaxed) && frag.escalate(level, &self.server_name().unwrap_or_default()) => {
                 Err(stdio::Error::new(e.kind(), Retry(e)))
             }
@@ -555,11 +585,11 @@ impl TlsClient {
         }
     }
 
-    async fn handshake(&self, io: TlsIo) -> stdio::Result<TlsConn> {
+    async fn handshake(&self, io: TlsIo, ech_list: Option<&Arc<[u8]>>) -> stdio::Result<TlsConn> {
         match self {
-            Self::Rustls(c) => Ok(TlsConn::Rustls(Box::new(c.connect(io).await?))),
+            Self::Rustls(c) => Ok(TlsConn::Rustls(Box::new(c.connect(io, ech_list).await?))),
             Self::Reality(c) => c.connect(io).await,
-            Self::Browser(c) => c.connect(io).await,
+            Self::Browser(c) => c.connect(io, ech_list).await,
         }
     }
 
@@ -668,24 +698,24 @@ impl RustlsClient {
         })
     }
 
-    /// The config offering ECH with `src`'s current list.
-    async fn ech_config(&self, src: &ech::EchSource) -> stdio::Result<Arc<ClientConfig>> {
-        let list = src.list().await?;
+    /// The config offering ECH with `list`.
+    fn ech_config(&self, list: &Arc<[u8]>) -> stdio::Result<Arc<ClientConfig>> {
         let mut cached = self.ech_config.lock().unwrap();
         if let Some((l, c)) = &*cached
-            && Arc::ptr_eq(l, &list)
+            && Arc::ptr_eq(l, list)
         {
             return Ok(c.clone());
         }
-        let config = Arc::new(self.base.build(&self.alpn, Some(&list)).map_err(stdio::Error::other)?);
-        *cached = Some((list, config.clone()));
+        let config = Arc::new(self.base.build(&self.alpn, Some(list)).map_err(stdio::Error::other)?);
+        *cached = Some((list.clone(), config.clone()));
         Ok(config)
     }
 
-    async fn connect(&self, io: TlsIo) -> stdio::Result<TlsStream> {
-        let config = match &self.ech {
-            Some(src) => self.ech_config(src).await?,
-            None => self.config.clone(),
+    async fn connect(&self, io: TlsIo, ech_list: Option<&Arc<[u8]>>) -> stdio::Result<TlsStream> {
+        let config = match (&self.ech, ech_list) {
+            (Some(_), Some(list)) => self.ech_config(list)?,
+            (None, _) => self.config.clone(),
+            (Some(_), None) => return Err(ech_list_missing()),
         };
         let connector = tokio_rustls::TlsConnector::from(config);
         match tokio::time::timeout(self.handshake_timeout, connector.connect(self.server_name.clone(), io)).await {

@@ -741,13 +741,14 @@ where
         // RFC 9849 §6.1.6: the handshake with the public name only proves
         // the retry_configs genuine; end it with ech_required, or with
         // decode_error if they do not parse.
-        let retry_configs = negotiated
-            .ech_retry_configs
-            .map(|list| match EchConfigList::choose(&list) {
-                Ok(Some(_)) => Ok(Some(list)),
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
-            });
+        let retry_configs =
+            negotiated
+                .ech_retry_configs
+                .map(|list| match EchConfigList::choose(&list, p.fingerprint) {
+                    Ok(Some(_)) => Ok(Some(list)),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                });
         let alert = match retry_configs {
             Some(Err(_)) => ALERT_DECODE_ERROR,
             _ => ALERT_ECH_REQUIRED,

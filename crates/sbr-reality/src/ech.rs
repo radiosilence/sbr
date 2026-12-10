@@ -19,7 +19,8 @@ use crate::hello::{EXT_ECH, Hello, put_u16, with_u16_len};
 use crate::keys::{CipherSuite, TAG_LEN, hkdf_expand_label, hkdf_extract};
 
 const ECH_VERSION: u16 = 0xfe0d;
-const AEAD_AES_128_GCM: u16 = 1;
+const KEM_X25519_HKDF_SHA256: u16 = 0x0020;
+const KDF_HKDF_SHA256: u16 = 1;
 
 /// The alert a client sends when the server did not accept its ECH offer.
 pub(crate) const ALERT_ECH_REQUIRED: u8 = 121;
@@ -28,9 +29,11 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("ECH config list: {msg}"))
 }
 
-/// An ECHConfigList and the config chosen from it.
+/// An ECHConfigList and the config chosen from it for one browser profile.
 #[derive(Clone, Debug)]
 pub struct EchConfigList {
+    /// The profile the config and suite were chosen as.
+    fingerprint: Fingerprint,
     /// The chosen ECHConfig as serialised, version and length included (the HPKE info).
     config: Vec<u8>,
     config_id: u8,
@@ -44,17 +47,17 @@ pub struct EchConfigList {
 
 impl EchConfigList {
     /// Parses an ECHConfigList (as in the HTTPS record's `ech` parameter)
-    /// and chooses the first config, in the server's order of preference,
-    /// with version 0xfe0d, a KEM and cipher suite rustls' HPKE implements,
-    /// a usable public_name and no unknown mandatory extension. Of the
-    /// config's cipher suites, AES-128-GCM is preferred, as Chrome's GREASE
-    /// offers it; otherwise the config's first usable one.
-    pub fn parse(list: &[u8]) -> io::Result<Self> {
-        Self::choose(list)?.ok_or_else(|| bad("no config sbr supports"))
+    /// and chooses what `fingerprint`'s browser would: the first config, in
+    /// the server's order, with version 0xfe0d, the X25519 KEM, a cipher
+    /// suite the browser takes (see [`browser_suite`]), a usable public_name
+    /// and no unknown mandatory extension. A config whose suite the browser
+    /// would pick but rustls' HPKE lacks is skipped.
+    pub fn parse(list: &[u8], fingerprint: Fingerprint) -> io::Result<Self> {
+        Self::choose(list, fingerprint)?.ok_or_else(|| bad("no config sbr supports"))
     }
 
     /// As [`EchConfigList::parse`]; `None` for a well-formed list with no usable config.
-    pub(crate) fn choose(list: &[u8]) -> io::Result<Option<Self>> {
+    pub(crate) fn choose(list: &[u8], fingerprint: Fingerprint) -> io::Result<Option<Self>> {
         let mut r = Reader(list);
         let mut configs = Reader(r.vec16()?);
         if !r.0.is_empty() || configs.0.is_empty() {
@@ -68,7 +71,7 @@ impl EchConfigList {
             if version != ECH_VERSION {
                 continue;
             }
-            if let Some(c) = Self::from_contents(raw, contents)? {
+            if let Some(c) = Self::from_contents(raw, contents, fingerprint)? {
                 return Ok(Some(c));
             }
         }
@@ -76,7 +79,7 @@ impl EchConfigList {
     }
 
     /// One ECHConfigContents; `None` if the client must ignore it.
-    fn from_contents(raw: &[u8], contents: &[u8]) -> io::Result<Option<Self>> {
+    fn from_contents(raw: &[u8], contents: &[u8], fingerprint: Fingerprint) -> io::Result<Option<Self>> {
         let mut r = Reader(contents);
         let config_id = r.u8()?;
         let kem = r.u16()?;
@@ -95,23 +98,20 @@ impl EchConfigList {
             // RFC 9849 §4.2: the high bit marks a mandatory extension; sbr knows none.
             mandatory_unknown |= ty & 0x8000 != 0;
         }
-        let mut usable = Vec::new();
+        let mut offered = Vec::new();
         while !suites.0.is_empty() {
-            let (kdf, aead) = (suites.u16()?, suites.u16()?);
-            if hpke(kem, kdf, aead).is_some() {
-                usable.push((kdf, aead));
-            }
+            offered.push((suites.u16()?, suites.u16()?));
         }
-        let chosen = usable
-            .iter()
-            .find(|s| s.1 == AEAD_AES_128_GCM)
-            .or(usable.first())
-            .copied();
+        let chosen = Some(kem)
+            .filter(|&k| k == KEM_X25519_HKDF_SHA256)
+            .and_then(|_| browser_suite(fingerprint, &offered))
+            .filter(|&(kdf, aead)| hpke(kem, kdf, aead).is_some());
         let public_name = std::str::from_utf8(public_name).ok().filter(|n| valid_public_name(n));
         let (Some((kdf, aead)), Some(public_name), false) = (chosen, public_name, mandatory_unknown) else {
             return Ok(None);
         };
         Ok(Some(Self {
+            fingerprint,
             config: raw.to_vec(),
             config_id,
             kem,
@@ -128,6 +128,30 @@ impl EchConfigList {
     pub fn public_name(&self) -> &str {
         &self.public_name
     }
+
+    /// The profile the config was chosen for.
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.fingerprint
+    }
+}
+
+/// The (KDF, AEAD) suite the browser takes from a config's list: the first
+/// in the server's order that it implements. BoringSSL (Chrome,
+/// `select_ech_cipher_suite`) takes HKDF-SHA256 with AES-128-GCM,
+/// AES-256-GCM or ChaCha20-Poly1305, preferring ChaCha20-Poly1305 only on
+/// machines without AES hardware, which sbr does not imitate. NSS (Firefox,
+/// `tls13_DecodeEchConfigContents` and `PK11_HPKE_ValidateParameters`)
+/// takes HKDF-SHA256, -SHA384 or -SHA512 with the same three AEADs. Both
+/// accept only the X25519 KEM.
+fn browser_suite(fingerprint: Fingerprint, offered: &[(u16, u16)]) -> Option<(u16, u16)> {
+    let kdf_ok = |kdf| match fingerprint {
+        Fingerprint::Firefox => matches!(kdf, 1..=3),
+        _ => kdf == KDF_HKDF_SHA256,
+    };
+    offered
+        .iter()
+        .copied()
+        .find(|&(kdf, aead)| kdf_ok(kdf) && matches!(aead, 1..=3))
 }
 
 /// RFC 9849 §6.1.7: LDH labels of at most 63 octets, not starting or
@@ -165,7 +189,6 @@ pub(crate) struct EchOffer {
     sealer: Box<dyn HpkeSealer>,
     /// The encapsulated key, sent in the first ClientHelloOuter only.
     enc: Option<Vec<u8>>,
-    fingerprint: Fingerprint,
     /// The real server name, sent only inside the encrypted ClientHelloInner.
     inner_name: String,
     pub(crate) inner_random: [u8; 32],
@@ -173,7 +196,7 @@ pub(crate) struct EchOffer {
 }
 
 impl EchOffer {
-    pub(crate) fn new(config: &EchConfigList, inner_name: String, fingerprint: Fingerprint) -> io::Result<Self> {
+    pub(crate) fn new(config: &EchConfigList, inner_name: String) -> io::Result<Self> {
         let suite = hpke(config.kem, config.kdf, config.aead).ok_or_else(|| bad("unsupported HPKE suite"))?;
         let mut info = b"tls ech\0".to_vec();
         info.extend_from_slice(&config.config);
@@ -187,7 +210,6 @@ impl EchOffer {
             config: config.clone(),
             sealer,
             enc: Some(enc.0),
-            fingerprint,
             inner_name,
             inner_random,
             public_name,
@@ -204,7 +226,7 @@ impl EchOffer {
     ) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let (inner, mut encoded) = hello.encode_inner(Some(&self.inner_name), &self.inner_random, shares, cookie);
         let pad = padding(
-            self.fingerprint,
+            self.config.fingerprint,
             encoded.len(),
             self.inner_name.len(),
             self.config.max_name_len.into(),
@@ -456,17 +478,55 @@ pub(crate) mod tests {
         let pk = [7u8; 32];
         let x25519 =
             |id, suites: &[(u16, u16)], name: &str, exts: &[u16]| config(id, 0x0020, &pk, suites, 0, name, exts);
-        let aes_chacha = &[(1, 3), (1, 1)];
+        let chosen = |configs: &[Vec<u8>], fp| {
+            EchConfigList::choose(&list(configs), fp)
+                .unwrap()
+                .map(|l| (l.config_id, l.kdf, l.aead))
+        };
+        let both = [Fingerprint::Chrome, Fingerprint::Firefox];
 
-        // The server's first usable config; AES-128-GCM preferred within it.
-        let l = EchConfigList::parse(&list(&[
-            x25519(1, aes_chacha, "a.test", &[]),
-            x25519(2, &[(1, 1)], "b.test", &[]),
-        ]))
-        .unwrap();
-        assert_eq!((l.config_id, l.kdf, l.aead, l.public_name()), (1, 1, 1, "a.test"));
-        let l = EchConfigList::parse(&list(&[x25519(1, &[(1, 3)], "a.test", &[])])).unwrap();
-        assert_eq!(l.aead, 3);
+        // The server's first usable config, and its first suite the browser
+        // implements, in the server's order.
+        for fp in both {
+            let l = EchConfigList::parse(
+                &list(&[
+                    x25519(1, &[(1, 3), (1, 1)], "a.test", &[]),
+                    x25519(2, &[(1, 1)], "b.test", &[]),
+                ]),
+                fp,
+            )
+            .unwrap();
+            assert_eq!((l.config_id, l.kdf, l.aead, l.public_name()), (1, 1, 3, "a.test"));
+            assert_eq!(l.fingerprint(), fp);
+            assert_eq!(
+                chosen(&[x25519(1, &[(1, 1), (1, 3)], "a.test", &[])], fp),
+                Some((1, 1, 1))
+            );
+            assert_eq!(
+                chosen(&[x25519(1, &[(1, 2), (1, 1)], "a.test", &[])], fp),
+                Some((1, 1, 2))
+            );
+            assert_eq!(
+                chosen(&[x25519(1, &[(1, 0x99), (1, 3)], "a.test", &[])], fp),
+                Some((1, 1, 3))
+            );
+            // Neither browser takes a P-256 config, however early in the list.
+            let p256 = config(3, 0x0010, &[4; 65], &[(1, 1)], 0, "p256.test", &[]);
+            assert_eq!(chosen(std::slice::from_ref(&p256), fp), None);
+            assert_eq!(
+                chosen(&[p256, x25519(4, &[(1, 1)], "a.test", &[])], fp),
+                Some((4, 1, 1))
+            );
+        }
+        // Chrome takes HKDF-SHA256 only. Firefox takes HKDF-SHA384 too, which
+        // rustls lacks with X25519, so the config is skipped rather than
+        // sending another suite than Firefox would.
+        let sha384_first = [
+            x25519(1, &[(2, 1), (1, 1)], "a.test", &[]),
+            x25519(2, &[(1, 3)], "b.test", &[]),
+        ];
+        assert_eq!(chosen(&sha384_first, Fingerprint::Chrome), Some((1, 1, 1)));
+        assert_eq!(chosen(&sha384_first, Fingerprint::Firefox), Some((2, 1, 3)));
 
         // Configs a client must ignore: another version, an unknown KEM or
         // suite, a mandatory extension, a public name that is not a host name.
@@ -482,20 +542,22 @@ pub(crate) mod tests {
             x25519(8, &[(1, 1)], "-bad-.test", &[]),
             x25519(11, &[(1, 1)], "x.a\u{e9}", &[]),
         ];
-        for c in &skipped {
-            assert!(EchConfigList::choose(&list(std::slice::from_ref(c))).unwrap().is_none());
-        }
-        let mut all = skipped.to_vec();
-        all.push(x25519(10, &[(1, 1)], "ok.test", &[0x0001]));
-        assert_eq!(EchConfigList::parse(&list(&all)).unwrap().config_id, 10);
+        for fp in both {
+            for c in &skipped {
+                assert_eq!(chosen(std::slice::from_ref(c), fp), None);
+            }
+            let mut all = skipped.to_vec();
+            all.push(x25519(10, &[(1, 1)], "ok.test", &[0x0001]));
+            assert_eq!(chosen(&all, fp).map(|c| c.0), Some(10));
 
-        // Malformed lists are errors, not "nothing usable".
-        let good = list(&[x25519(1, &[(1, 1)], "a.test", &[])]);
-        assert!(EchConfigList::choose(&good[..good.len() - 1]).is_err());
-        assert!(EchConfigList::choose(&[0, 0]).is_err());
-        let mut trailing = good.clone();
-        trailing.push(0);
-        assert!(EchConfigList::choose(&trailing).is_err());
+            // Malformed lists are errors, not "nothing usable".
+            let good = list(&[x25519(1, &[(1, 1)], "a.test", &[])]);
+            assert!(EchConfigList::choose(&good[..good.len() - 1], fp).is_err());
+            assert!(EchConfigList::choose(&[0, 0], fp).is_err());
+            let mut trailing = good.clone();
+            trailing.push(0);
+            assert!(EchConfigList::choose(&trailing, fp).is_err());
+        }
     }
 
     #[test]

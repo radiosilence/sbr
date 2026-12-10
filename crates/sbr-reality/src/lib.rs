@@ -148,7 +148,13 @@ where
             "ECH needs a server name to hide: a DNS name, with SNI enabled",
         )
     })?;
-    let offer = ech::EchOffer::new(ech, inner_name, cfg.fingerprint)?;
+    if ech.fingerprint() != cfg.fingerprint {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ECH config chosen for another fingerprint than the connection's",
+        ));
+    }
+    let offer = ech::EchOffer::new(ech, inner_name)?;
     let params = hello::HelloParams {
         fingerprint: cfg.fingerprint,
         server_name: Some(ech.public_name()),

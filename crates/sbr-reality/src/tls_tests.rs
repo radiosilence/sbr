@@ -539,7 +539,7 @@ async fn ech_outer_hello_is_the_browser_hello() {
     let suite: &dyn Hpke = rustls::crypto::aws_lc_rs::hpke::DH_KEM_X25519_HKDF_SHA256_AES_128;
     let (pk, sk) = suite.generate_key_pair().unwrap();
     let config = crate::ech::tests::config(0x42, 0x0020, &pk.0, &[(1, 1)], 0, "public.test", &[]);
-    let ech = EchConfigList::parse(&crate::ech::tests::list(std::slice::from_ref(&config))).unwrap();
+    let ech_list = crate::ech::tests::list(std::slice::from_ref(&config));
     let pki = pki();
     let mut cfg = client(Fingerprint::Chrome, &pki);
     cfg.server_name = ServerName::try_from("inner.test").unwrap();
@@ -549,6 +549,7 @@ async fn ech_outer_hello_is_the_browser_hello() {
         (Fingerprint::Firefox, "t13d1715h2_5b57614c22b0_a54fffd0eb61"),
     ] {
         cfg.fingerprint = fp;
+        let ech = EchConfigList::parse(&ech_list, fp).unwrap();
         let outer = ech_hello_of(&cfg, &ech).await;
         assert_eq!(ja4(&outer), pin, "{fp:?}");
         let grease = hello_of(&cfg).await;
@@ -617,7 +618,14 @@ async fn ech_outer_hello_is_the_browser_hello() {
         assert_eq!(outer_order, refs, "compressed extensions follow the outer order");
     }
 
+    let chrome = EchConfigList::parse(&ech_list, Fingerprint::Chrome).unwrap();
+    cfg.fingerprint = Fingerprint::Firefox;
+    let (io, _server) = tokio::io::duplex(1024);
+    let err = connect_tls_ech(io, &cfg, &chrome).await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
     cfg.fingerprint = Fingerprint::Safari;
+    let ech = EchConfigList::parse(&ech_list, Fingerprint::Safari).unwrap();
     let (io, _server) = tokio::io::duplex(1024);
     let err = connect_tls_ech(io, &cfg, &ech).await.err().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
