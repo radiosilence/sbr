@@ -860,16 +860,27 @@ async fn xhttp_h2_packet_up_pads_only_the_first_posts() {
 
     let mut preface = [0u8; 24];
     s.read_exact(&mut preface).await.unwrap();
-    // Whether each DATA frame came after a padding frame.
+    // An empty SETTINGS, so the client takes responses.
+    s.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+    // Whether each DATA frame came after a padding frame. Each POST is
+    // answered, as at most eight are in flight.
     let padded = tokio::time::timeout(Duration::from_secs(20), async {
         let (mut padded, mut pad) = (Vec::new(), false);
         while padded.len() < POSTS {
-            let (ty, ..) = read_frame(&mut s).await;
+            let (ty, flags, sid, _) = read_frame(&mut s).await;
             if is_grease(ty) {
                 pad = true;
             } else if ty == 0 {
                 padded.push(pad);
                 pad = false;
+                if flags & 1 == 1 {
+                    // HEADERS, END_STREAM and END_HEADERS: `:status: 200`.
+                    let mut f = vec![0, 0, 1, 1, 5];
+                    f.extend(sid.to_be_bytes());
+                    f.push(0x88);
+                    s.write_all(&f).await.unwrap();
+                    s.flush().await.unwrap();
+                }
             }
         }
         padded
