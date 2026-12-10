@@ -139,6 +139,9 @@ def main() -> None:
         }
         platforms = {
             b["id"]: versions.get(b["relationships"]["preReleaseVersion"]["data"]["id"])
+            or call("GET", f"/builds/{b['id']}/preReleaseVersion")["data"][
+                "attributes"
+            ]["platform"]
             for b in builds
         }
         missing = wanted - set(platforms.values())

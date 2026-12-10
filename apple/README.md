@@ -403,8 +403,9 @@ until App Store Connect has made that build number available for external
 testing (processing can finish first, and the group refuses a build until
 then), sets its "What to Test" text (the last commit's subject unless given),
 adds it to the "open beta" group, whose public link is how external testers
-join, and submits it for beta review. CI runs it after a release's uploads;
-after any other upload, run it by hand. The first build of each version waits for Apple's review, usually under
+join, and submits it for beta review. CI runs it after a release's uploads,
+with `SBR_PLATFORMS=ios,tvos` so it waits for App Store Connect to list both
+before handing either on; after any other upload, run it by hand. The first build of each version waits for Apple's review, usually under
 a day; later builds of the same version are normally approved at once.
 
 ## App Store
