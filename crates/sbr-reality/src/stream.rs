@@ -1,6 +1,6 @@
 //! The established connection: TLS 1.3 application data records over `S`.
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf as TokioReadBuf};
 use crate::keys::{CipherSuite, RecordKey, TAG_LEN};
 use crate::record::{
     CT_ALERT, CT_APPLICATION_DATA, CT_HANDSHAKE, HEADER_LEN, HandshakeBuf, MAX_WRITE_RECORD, ReadBuf, alert_error,
-    invalid, seal_record,
+    invalid, seal_record, seal_record_with,
 };
 
 const HS_NEW_SESSION_TICKET: u8 = 4;
@@ -217,6 +217,52 @@ impl<S: AsyncWrite + Unpin> TlsStream<S> {
         self.wpos = 0;
         Poll::Ready(Ok(()))
     }
+
+    /// Encrypts the slices' bytes as consecutive records, each as full as
+    /// `max_fragment` allows, so a frame header and its payload written
+    /// together share a record. Returns the bytes taken: all of them, or as
+    /// many whole records as fit in one batch.
+    fn poll_seal(&mut self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        ready!(self.poll_write_out(cx))?;
+        if self.write_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        self.queue_key_update();
+        let mut src = bufs.iter().map(|b| &b[..]);
+        let mut cur: &[u8] = &[];
+        let mut n = 0;
+        while n < total {
+            let chunk = (total - n).min(self.max_fragment);
+            if n > 0 && self.wbuf.len() + HEADER_LEN + chunk + 1 + TAG_LEN > MAX_WRITE_BATCH {
+                break;
+            }
+            seal_record_with(&mut self.write_key, &mut self.wbuf, CT_APPLICATION_DATA, chunk, |out| {
+                let mut need = chunk;
+                while need > 0 {
+                    while cur.is_empty() {
+                        cur = src.next().expect("the slices hold `total` bytes");
+                    }
+                    let k = need.min(cur.len());
+                    out.extend_from_slice(&cur[..k]);
+                    cur = &cur[k..];
+                    need -= k;
+                }
+            });
+            n += chunk;
+            self.rekey_if_needed();
+            self.queue_key_update();
+        }
+        // Best effort: the data is accepted; anything left goes out on the next
+        // write or flush.
+        if let Poll::Ready(Err(e)) = self.poll_write_out(cx) {
+            return Poll::Ready(Err(e));
+        }
+        Poll::Ready(Ok(n))
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
@@ -273,37 +319,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        ready!(this.poll_write_out(cx))?;
-        if this.write_closed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        this.queue_key_update();
-        let mut n = 0;
-        while n < buf.len() {
-            let chunk = (buf.len() - n).min(this.max_fragment);
-            if n > 0 && this.wbuf.len() + HEADER_LEN + chunk + 1 + TAG_LEN > MAX_WRITE_BATCH {
-                break;
-            }
-            seal_record(
-                &mut this.write_key,
-                &mut this.wbuf,
-                CT_APPLICATION_DATA,
-                &buf[n..n + chunk],
-            );
-            n += chunk;
-            this.rekey_if_needed();
-            this.queue_key_update();
-        }
-        // Best effort: the data is accepted; anything left goes out on the next
-        // write or flush.
-        if let Poll::Ready(Err(e)) = this.poll_write_out(cx) {
-            return Poll::Ready(Err(e));
-        }
-        Poll::Ready(Ok(n))
+        self.get_mut().poll_seal(cx, &[IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_seal(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -325,5 +353,113 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         }
         ready!(this.poll_write_out(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+
+    use tokio::io::{AsyncReadExt, DuplexStream};
+
+    use super::*;
+    use crate::keys::Secret;
+    use crate::record::MAX_PLAINTEXT;
+
+    const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
+
+    fn key() -> RecordKey {
+        RecordKey::new(SUITE, Secret::from_slice(&[7; 32]))
+    }
+
+    fn stream(max_fragment: usize) -> (TlsStream<DuplexStream>, DuplexStream) {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        (
+            TlsStream::new(a, ReadBuf::new(), key(), key(), Vec::new(), None, 0, max_fragment),
+            b,
+        )
+    }
+
+    async fn write_vectored(tls: &mut TlsStream<DuplexStream>, parts: &[&[u8]]) -> usize {
+        let slices: Vec<IoSlice<'_>> = parts.iter().map(|p| IoSlice::new(p)).collect();
+        let n = poll_fn(|cx| Pin::new(&mut *tls).poll_write_vectored(cx, &slices))
+            .await
+            .unwrap();
+        poll_fn(|cx| Pin::new(&mut *tls).poll_flush(cx)).await.unwrap();
+        n
+    }
+
+    /// Reads everything written so far and returns each record's plaintext.
+    async fn records(peer: &mut DuplexStream) -> Vec<Vec<u8>> {
+        let mut wire = vec![0; 1 << 20];
+        let len = peer.read(&mut wire).await.unwrap();
+        let mut wire = &mut wire[..len];
+        let mut key = key();
+        let mut out = Vec::new();
+        while !wire.is_empty() {
+            let body = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+            let header: [u8; HEADER_LEN] = wire[..HEADER_LEN].try_into().unwrap();
+            let (rec, rest) = wire.split_at_mut(HEADER_LEN + body);
+            let n = key.open(header, &mut rec[HEADER_LEN..]).unwrap();
+            assert_eq!(rec[HEADER_LEN + n - 1], CT_APPLICATION_DATA);
+            out.push(rec[HEADER_LEN..HEADER_LEN + n - 1].to_vec());
+            wire = rest;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn frame_header_and_payload_share_a_record() {
+        let (mut tls, mut peer) = stream(MAX_PLAINTEXT);
+        assert!(tls.is_write_vectored());
+        let header = [9u8; 9];
+        let payload = [1u8; 2000];
+        assert_eq!(write_vectored(&mut tls, &[&header, &payload]).await, 2009);
+        assert_eq!(records(&mut peer).await, vec![[&header[..], &payload[..]].concat()]);
+    }
+
+    #[tokio::test]
+    async fn slices_over_the_limit_fill_whole_records() {
+        let (mut tls, mut peer) = stream(MAX_PLAINTEXT);
+        let parts: Vec<Vec<u8>> = [9usize, 20_000, 30_000].iter().map(|&n| vec![n as u8; n]).collect();
+        let refs: Vec<&[u8]> = parts.iter().map(|p| &p[..]).collect();
+        assert_eq!(write_vectored(&mut tls, &refs).await, 50_009);
+        let recs = records(&mut peer).await;
+        let lens: Vec<usize> = recs.iter().map(Vec::len).collect();
+        assert_eq!(
+            lens,
+            [MAX_PLAINTEXT, MAX_PLAINTEXT, MAX_PLAINTEXT, 50_009 - 3 * MAX_PLAINTEXT]
+        );
+        assert_eq!(recs.concat(), parts.concat());
+    }
+
+    #[tokio::test]
+    async fn a_write_past_one_batch_takes_whole_records_only() {
+        let (mut tls, mut peer) = stream(MAX_PLAINTEXT);
+        let a = vec![1u8; 9];
+        let b = vec![2u8; 100_000];
+        assert_eq!(write_vectored(&mut tls, &[&a, &b]).await, 4 * MAX_PLAINTEXT);
+        let recs = records(&mut peer).await;
+        assert_eq!(recs.len(), 4);
+        assert_eq!(recs.concat(), [&a[..], &b[..4 * MAX_PLAINTEXT - 9]].concat());
+    }
+
+    #[tokio::test]
+    async fn records_follow_the_servers_record_size_limit() {
+        let (mut tls, mut peer) = stream(1000);
+        let a = vec![1u8; 9];
+        let b = vec![2u8; 2500];
+        assert_eq!(write_vectored(&mut tls, &[&a, &b]).await, 2509);
+        let lens: Vec<usize> = records(&mut peer).await.iter().map(Vec::len).collect();
+        assert_eq!(lens, [1000, 1000, 509]);
+    }
+
+    #[tokio::test]
+    async fn empty_slices() {
+        let (mut tls, mut peer) = stream(MAX_PLAINTEXT);
+        assert_eq!(write_vectored(&mut tls, &[]).await, 0);
+        assert_eq!(write_vectored(&mut tls, &[b"", b""]).await, 0);
+        assert_eq!(write_vectored(&mut tls, &[b"", b"abc", b"", b"de"]).await, 5);
+        assert_eq!(records(&mut peer).await, vec![b"abcde".to_vec()]);
     }
 }
