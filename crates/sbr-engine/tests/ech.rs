@@ -496,15 +496,16 @@ fn go_server(hrr: bool) -> Option<GoServer> {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _ = std::fs::remove_file(&bin);
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     let mut field = |name: &str| -> Option<String> {
         let line = lines.next()?.ok()?;
         line.strip_prefix(&format!("{name}=")).map(str::to_owned)
     };
     let b64 = |s: String| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
-    let (Some(addr), Some(ca), Some(current), Some(stale)) = (field("addr"), field("ca"), field("ech"), field("stale"))
-    else {
+    let fields = (field("addr"), field("ca"), field("ech"), field("stale"));
+    // macOS checks a binary's pages as they load, so it goes once the server is up.
+    let _ = std::fs::remove_file(&bin);
+    let (Some(addr), Some(ca), Some(current), Some(stale)) = fields else {
         let _ = child.kill();
         let _ = child.wait();
         panic!("the Go ECH server did not start");
