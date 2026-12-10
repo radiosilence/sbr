@@ -7,11 +7,14 @@
 //!   certificate verification. rustls' own ClientHello is distinctive on the
 //!   wire, and a censor can block a fingerprint that few real clients send;
 //!   a browser's is the most common one there is.
+//!   With `ech`, the browser hello is the ClientHelloOuter of Encrypted
+//!   Client Hello.
 //! - **Rustls**: when `utls.enabled` is explicitly false, or when the config
 //!   needs what the browser client lacks (TLS 1.2 via `max_version`, client
-//!   certificates, ECH). Those are refused instead when `utls` is enabled.
-//!   ECH configs come from the config or from DNS ([`ech`]); a server's
-//!   `retry_configs` get one fresh connection ([`EchRetry`]).
+//!   certificates). Those are refused instead when `utls` is enabled.
+//!
+//! Both offer ECH; its configs come from the config or from DNS ([`ech`]),
+//! and a server's `retry_configs` get one fresh connection ([`EchRetry`]).
 //! - **REALITY**: `sbr-reality` with the REALITY handshake.
 //!
 //! All three can fragment the ClientHello ([`Fragment`]).
@@ -83,6 +86,7 @@ fn parse_server_name(t: &TlsOutbound, server: &str) -> Result<ServerName<'static
 /// Ordinary TLS with a browser's ClientHello.
 pub struct BrowserClient {
     config: sbr_reality::TlsConfig,
+    ech: Option<Arc<ech::EchSource>>,
     alpn_configured: bool,
     handshake_timeout: Duration,
     fragment: Arc<Fragment>,
@@ -94,10 +98,44 @@ impl BrowserClient {
         server: &str,
         base: Option<&std::path::Path>,
         fingerprint: sbr_reality::Fingerprint,
+        dns: &Arc<dyn Dns>,
     ) -> Result<Self, String> {
+        use sbr_reality::Fingerprint;
+        let server_name = parse_server_name(t, server)?;
+        let (fingerprint, ech) = match &t.ech {
+            Some(e) if e.enabled => {
+                // Apple's stack sends no GREASE ECH, so an ECH extension would
+                // give its hello a shape no Apple client has.
+                let fingerprint = match fingerprint {
+                    Fingerprint::Safari | Fingerprint::Ios
+                        if t.utls.as_ref().and_then(|u| u.fingerprint.as_deref()) == Some("random") =>
+                    {
+                        [Fingerprint::Chrome, Fingerprint::Firefox][rand_u32() as usize % 2]
+                    }
+                    Fingerprint::Safari | Fingerprint::Ios => {
+                        return Err(invalid(
+                            "tls.ech: not supported with the safari and ios fingerprints, which send no ECH \
+                             extension; use chrome or firefox, or set tls.utls.enabled to false",
+                        ));
+                    }
+                    fp => fp,
+                };
+                let name = match &server_name {
+                    ServerName::DnsName(d) if !t.disable_sni => d.as_ref().to_owned(),
+                    _ => {
+                        return Err(invalid(
+                            "tls.ech: needs a server name to hide (a domain, with SNI enabled)",
+                        ));
+                    }
+                };
+                (fingerprint, Some(Arc::new(ech::EchSource::new(e, &name, base, dns)?)))
+            }
+            _ => (fingerprint, None),
+        };
         Ok(Self {
+            ech,
             config: sbr_reality::TlsConfig {
-                server_name: parse_server_name(t, server)?,
+                server_name,
                 sni: !t.disable_sni,
                 fingerprint,
                 alpn: browser_alpn(t.alpn.clone()),
@@ -118,8 +156,25 @@ impl BrowserClient {
     }
 
     async fn connect(&self, io: TlsIo) -> stdio::Result<TlsConn> {
-        match tokio::time::timeout(self.handshake_timeout, sbr_reality::connect_tls(io, &self.config)).await {
-            Ok(r) => Ok(TlsConn::Browser(Box::new(r?))),
+        let ech = match &self.ech {
+            Some(src) => Some(sbr_reality::EchConfigList::parse(&src.list().await?)?),
+            None => None,
+        };
+        let handshake = async {
+            match &ech {
+                Some(ech) => sbr_reality::connect_tls_ech(io, &self.config, ech).await,
+                None => sbr_reality::connect_tls(io, &self.config).await,
+            }
+        };
+        match tokio::time::timeout(self.handshake_timeout, handshake).await {
+            Ok(Ok(s)) => Ok(TlsConn::Browser(Box::new(s))),
+            Ok(Err(e)) => match (&self.ech, ech::retry_configs(&e)) {
+                (Some(src), Some(list)) => {
+                    src.retry_with(list);
+                    Err(stdio::Error::new(e.kind(), EchRetry(e)))
+                }
+                _ => Err(e),
+            },
             Err(_) => Err(stdio::Error::new(stdio::ErrorKind::TimedOut, "TLS handshake timed out")),
         }
     }
@@ -397,7 +452,7 @@ impl TlsClient {
             return Ok(Self::Reality(Arc::new(RealityClient::new(t, server)?)));
         }
         if let Some(fp) = browser_fingerprint(t)? {
-            return Ok(Self::Browser(Arc::new(BrowserClient::new(t, server, base, fp)?)));
+            return Ok(Self::Browser(Arc::new(BrowserClient::new(t, server, base, fp, dns)?)));
         }
         Ok(Self::Rustls(Arc::new(RustlsClient::new(t, server, base, dns)?)))
     }
@@ -427,6 +482,7 @@ impl TlsClient {
                 config.alpn = browser_alpn(alpn.iter().map(|s| s.to_string()).collect());
                 Self::Browser(Arc::new(BrowserClient {
                     config,
+                    ech: c.ech.clone(),
                     alpn_configured: true,
                     handshake_timeout: c.handshake_timeout,
                     fragment: c.fragment.clone(),

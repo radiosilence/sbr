@@ -26,6 +26,10 @@ use aws_lc_rs::{agreement, kem, rand};
 
 pub(crate) const GREASE: u16 = 0x0a0a;
 
+/// encrypted_client_hello (RFC 9849).
+pub(crate) const EXT_ECH: u16 = 0xfe0d;
+const EXT_ECH_OUTER_EXTENSIONS: u16 = 0xfd00;
+
 pub(crate) const GROUP_X25519: u16 = 0x001d;
 pub(crate) const GROUP_P256: u16 = 0x0017;
 pub(crate) const GROUP_P384: u16 = 0x0018;
@@ -122,6 +126,9 @@ struct Spec {
     /// The X25519 share repeats the X25519 half of the hybrid share
     /// (NSS; uTLS `ReuseHybridAndClassicalKeyShares`).
     reuse_x25519: bool,
+    /// ECH's ClientHelloInner drops the TLS 1.2 cipher suites and
+    /// extensions (BoringSSL); NSS keeps them, compressed.
+    inner_tls13_only: bool,
 }
 
 // Cipher suites.
@@ -217,6 +224,7 @@ const CHROME: Spec = Spec {
     ],
     shuffle: true,
     reuse_x25519: false,
+    inner_tls13_only: true,
 };
 
 const FIREFOX: Spec = Spec {
@@ -240,6 +248,7 @@ const FIREFOX: Spec = Spec {
     ],
     shuffle: false,
     reuse_x25519: true,
+    inner_tls13_only: false,
 };
 
 const APPLE: Spec = Spec {
@@ -263,6 +272,7 @@ const APPLE: Spec = Spec {
     ],
     shuffle: false,
     reuse_x25519: false,
+    inner_tls13_only: false,
 };
 
 fn spec(fp: Fingerprint) -> &'static Spec {
@@ -392,7 +402,7 @@ impl Grease {
 }
 
 /// Appends a u16-length-prefixed block written by `f`.
-fn with_u16_len(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
+pub(crate) fn with_u16_len(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
     let at = out.len();
     out.extend_from_slice(&[0, 0]);
     f(out);
@@ -407,7 +417,7 @@ fn with_u8_len(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
     out[at] = (out.len() - at - 1) as u8;
 }
 
-fn put_u16(out: &mut Vec<u8>, v: u16) {
+pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
@@ -545,66 +555,162 @@ impl Hello {
         self.spec.reuse_x25519
     }
 
+    /// The profile sends an ECH extension (GREASE until [`Hello::set_ech`]).
+    pub(crate) fn has_ech(&self) -> bool {
+        self.ech.is_some()
+    }
+
+    /// Replaces the GREASE ECH extension body with a real one.
+    pub(crate) fn set_ech(&mut self, body: Vec<u8>) {
+        self.ech = Some(body);
+    }
+
     /// The handshake message (4-byte header included) carrying `shares` and,
-    /// after a HelloRetryRequest, the server's cookie.
+    /// after a HelloRetryRequest, the server's cookie. With ECH this is the
+    /// ClientHelloOuter.
     pub(crate) fn encode(&self, shares: &[(u16, Vec<u8>)], cookie: Option<&[u8]>) -> Vec<u8> {
+        let exts: Vec<(u16, Vec<u8>)> = self
+            .extensions(shares, cookie, Part::Outer)
+            .into_iter()
+            .map(|(ty, body, _)| (ty, body))
+            .collect();
+        self.message(&self.random, &self.session_id, self.spec.suites, &exts)
+    }
+
+    /// ClientHelloInner (RFC 9849 §5.1) for `name` with `random`: the
+    /// handshake message for the transcript, and the EncodedClientHelloInner
+    /// (no header, empty session id, no padding yet) to encrypt. Extensions
+    /// equal to the outer ones go last, in outer order, and are compressed
+    /// into one ech_outer_extensions in the encoded form, as BoringSSL does.
+    pub(crate) fn encode_inner(
+        &self,
+        name: Option<&str>,
+        random: &[u8; 32],
+        shares: &[(u16, Vec<u8>)],
+        cookie: Option<&[u8]>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (copied, own): (Vec<_>, Vec<_>) = self
+            .extensions(shares, cookie, Part::Inner(name))
+            .into_iter()
+            .partition(|(_, _, copied)| *copied);
+        let own: Vec<(u16, Vec<u8>)> = own.into_iter().map(|(ty, body, _)| (ty, body)).collect();
+        let copied: Vec<(u16, Vec<u8>)> = copied.into_iter().map(|(ty, body, _)| (ty, body)).collect();
+        // The inner hello negotiates TLS 1.3 only (RFC 9849 §6.1).
+        let suites: Vec<u16> = self
+            .spec
+            .suites
+            .iter()
+            .copied()
+            .filter(|&s| !self.spec.inner_tls13_only || s == GREASE || s >> 8 == 0x13)
+            .collect();
+
+        let mut full_exts = own.clone();
+        full_exts.extend(copied.iter().cloned());
+        let full = self.message(random, &self.session_id, &suites, &full_exts);
+
+        let mut encoded_exts = own;
+        if !copied.is_empty() {
+            let mut refs = Vec::with_capacity(1 + 2 * copied.len());
+            with_u8_len(&mut refs, |b| {
+                for (ty, _) in &copied {
+                    put_u16(b, *ty);
+                }
+            });
+            encoded_exts.push((EXT_ECH_OUTER_EXTENSIONS, refs));
+        }
+        let mut encoded = self.message(random, &[], &suites, &encoded_exts);
+        encoded.drain(..4);
+        (full, encoded)
+    }
+
+    /// A ClientHello handshake message from its parts.
+    fn message(&self, random: &[u8; 32], session_id: &[u8], suites: &[u16], exts: &[(u16, Vec<u8>)]) -> Vec<u8> {
         let g = &self.grease;
         let mut m = Vec::with_capacity(2048);
         m.extend_from_slice(&[1, 0, 0, 0]); // ClientHello, u24 length patched below
         put_u16(&mut m, 0x0303);
-        m.extend_from_slice(&self.random);
-        m.push(32);
-        m.extend_from_slice(&self.session_id);
+        m.extend_from_slice(random);
+        with_u8_len(&mut m, |m| m.extend_from_slice(session_id));
         with_u16_len(&mut m, |m| {
-            for &s in self.spec.suites {
+            for &s in suites {
                 put_u16(m, degrease(s, g.cipher));
             }
         });
         m.extend_from_slice(&[1, 0]);
+        with_u16_len(&mut m, |m| {
+            for (ty, body) in exts {
+                put_ext(m, *ty, |b| b.extend_from_slice(body));
+            }
+        });
+        let body_len = (m.len() - 4) as u32;
+        m[1..4].copy_from_slice(&body_len.to_be_bytes()[1..]);
+        m
+    }
 
-        let ext_start = m.len();
-        m.extend_from_slice(&[0, 0]);
+    /// (type, body, same in ClientHelloOuter) for each extension, in order.
+    /// In the inner hello server_name, supported_versions and ECH get their
+    /// inner values, and BoringSSL leaves out the TLS 1.2-only extensions.
+    fn extensions(
+        &self,
+        shares: &[(u16, Vec<u8>)],
+        cookie: Option<&[u8]>,
+        part: Part<'_>,
+    ) -> Vec<(u16, Vec<u8>, bool)> {
+        let g = &self.grease;
+        let inner = matches!(part, Part::Inner(_));
+        let mut out = Vec::with_capacity(self.exts.len() + 1);
+        let mut push = |ty: u16, copied: bool, f: &dyn Fn(&mut Vec<u8>)| {
+            let mut body = Vec::new();
+            f(&mut body);
+            out.push((ty, body, copied));
+        };
         for e in &self.exts {
             match *e {
-                Ext::Grease1 => put_ext(&mut m, g.ext1, |_| {}),
-                Ext::Grease2 => put_ext(&mut m, g.ext2, |b| b.push(0)),
+                Ext::Grease1 => push(g.ext1, false, &|_| {}),
+                Ext::Grease2 => push(g.ext2, false, &|b| b.push(0)),
                 Ext::Sni => {
-                    let name = self.server_name.as_deref().unwrap_or_default();
-                    put_ext(&mut m, 0x0000, |b| {
+                    let name = match part {
+                        Part::Outer => self.server_name.as_deref().unwrap_or_default(),
+                        Part::Inner(Some(n)) => n,
+                        Part::Inner(None) => continue,
+                    };
+                    push(0x0000, false, &|b| {
                         with_u16_len(b, |b| {
                             b.push(0);
                             with_u16_len(b, |b| b.extend_from_slice(name.as_bytes()));
                         })
                     })
                 }
-                Ext::ExtendedMasterSecret => put_ext(&mut m, 0x0017, |_| {}),
-                Ext::RenegotiationInfo => put_ext(&mut m, 0xff01, |b| b.push(0)),
-                Ext::Groups(groups) => put_ext(&mut m, 0x000a, |b| {
+                Ext::ExtendedMasterSecret | Ext::RenegotiationInfo | Ext::PointFormats | Ext::SessionTicket
+                    if inner && self.spec.inner_tls13_only => {}
+                Ext::ExtendedMasterSecret => push(0x0017, true, &|_| {}),
+                Ext::RenegotiationInfo => push(0xff01, true, &|b| b.push(0)),
+                Ext::Groups(groups) => push(0x000a, true, &|b| {
                     with_u16_len(b, |b| {
                         for &gr in groups.iter().filter(|&&gr| self.offers_group(gr)) {
                             put_u16(b, degrease(gr, g.group));
                         }
                     })
                 }),
-                Ext::PointFormats => put_ext(&mut m, 0x000b, |b| b.extend_from_slice(&[1, 0])),
-                Ext::SessionTicket => put_ext(&mut m, 0x0023, |_| {}),
-                Ext::Alpn => put_ext(&mut m, 0x0010, |b| {
+                Ext::PointFormats => push(0x000b, true, &|b| b.extend_from_slice(&[1, 0])),
+                Ext::SessionTicket => push(0x0023, true, &|_| {}),
+                Ext::Alpn => push(0x0010, true, &|b| {
                     with_u16_len(b, |b| {
                         for a in &self.alpn {
                             with_u8_len(b, |b| b.extend_from_slice(a.as_bytes()));
                         }
                     })
                 }),
-                Ext::StatusRequest => put_ext(&mut m, 0x0005, |b| b.extend_from_slice(&[1, 0, 0, 0, 0])),
-                Ext::SignatureAlgorithms(algs) => put_ext(&mut m, 0x000d, |b| {
+                Ext::StatusRequest => push(0x0005, true, &|b| b.extend_from_slice(&[1, 0, 0, 0, 0])),
+                Ext::SignatureAlgorithms(algs) => push(0x000d, true, &|b| {
                     with_u16_len(b, |b| {
                         for &a in algs {
                             put_u16(b, degrease(a, g.sigalg));
                         }
                     })
                 }),
-                Ext::Sct => put_ext(&mut m, 0x0012, |_| {}),
-                Ext::KeyShare(_) => put_ext(&mut m, 0x0033, |b| {
+                Ext::Sct => push(0x0012, true, &|_| {}),
+                Ext::KeyShare(_) => push(0x0033, true, &|b| {
                     with_u16_len(b, |b| {
                         for (gr, data) in shares {
                             put_u16(b, *gr);
@@ -613,51 +719,57 @@ impl Hello {
                     })
                 }),
                 Ext::PskModes => {
-                    put_ext(&mut m, 0x002d, |b| b.extend_from_slice(&[1, 1]));
+                    push(0x002d, true, &|b| b.extend_from_slice(&[1, 1]));
                     // RFC 8446 §4.2.2: the cookie goes back in the retried hello.
                     if let Some(c) = cookie {
-                        put_ext(&mut m, 0x002c, |b| with_u16_len(b, |b| b.extend_from_slice(c)));
+                        push(0x002c, true, &|b| with_u16_len(b, |b| b.extend_from_slice(c)));
                     }
                 }
-                Ext::Versions(vs) => put_ext(&mut m, 0x002b, |b| {
+                Ext::Versions(vs) => push(0x002b, !inner, &|b| {
                     with_u8_len(b, |b| {
-                        for &v in vs {
+                        for &v in vs.iter().filter(|&&v| !inner || v != 0x0303) {
                             put_u16(b, degrease(v, g.version));
                         }
                     })
                 }),
-                Ext::CompressCertificate(algs) => put_ext(&mut m, 0x001b, |b| {
+                Ext::CompressCertificate(algs) => push(0x001b, true, &|b| {
                     with_u8_len(b, |b| {
                         for &a in algs {
                             put_u16(b, a);
                         }
                     })
                 }),
-                Ext::ApplicationSettings => put_ext(&mut m, 0x44cd, |b| {
+                Ext::ApplicationSettings => push(0x44cd, true, &|b| {
                     with_u16_len(b, |b| with_u8_len(b, |b| b.extend_from_slice(b"h2")))
                 }),
+                // The inner hello's ECH extension is the one-byte inner variant.
+                Ext::EchGrease(..) if inner => push(EXT_ECH, false, &|b| b.push(1)),
                 Ext::EchGrease(..) => {
-                    // RFC 9849 §6.1: a retried hello repeats the extension verbatim.
+                    // RFC 9849 §6.1: a retried hello repeats a GREASE extension verbatim.
                     let body = self.ech.as_deref().unwrap_or_default();
-                    put_ext(&mut m, 0xfe0d, |b| b.extend_from_slice(body))
+                    push(EXT_ECH, false, &|b| b.extend_from_slice(body))
                 }
-                Ext::DelegatedCredentials(algs) => put_ext(&mut m, 0x0022, |b| {
+                Ext::DelegatedCredentials(algs) => push(0x0022, true, &|b| {
                     with_u16_len(b, |b| {
                         for &a in algs {
                             put_u16(b, a);
                         }
                     })
                 }),
-                Ext::RecordSizeLimit(l) => put_ext(&mut m, 0x001c, |b| put_u16(b, l)),
-                Ext::TrustAnchors(body) => put_ext(&mut m, 0xca34, |b| b.extend_from_slice(body)),
+                Ext::RecordSizeLimit(l) => push(0x001c, true, &|b| put_u16(b, l)),
+                Ext::TrustAnchors(body) => push(0xca34, true, &|b| b.extend_from_slice(body)),
             }
         }
-        let ext_len = (m.len() - ext_start - 2) as u16;
-        m[ext_start..ext_start + 2].copy_from_slice(&ext_len.to_be_bytes());
-        let body_len = (m.len() - 4) as u32;
-        m[1..4].copy_from_slice(&body_len.to_be_bytes()[1..]);
-        m
+        out
     }
+}
+
+/// Which ClientHello [`Hello::extensions`] builds: the outer (or only)
+/// one, or ClientHelloInner with its real server name.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Outer,
+    Inner(Option<&'a str>),
 }
 
 /// A GREASE ECH extension body (RFC 9849 §6.2): random config id and

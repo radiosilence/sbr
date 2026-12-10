@@ -1,11 +1,18 @@
 //! ECH against an OpenSSL (4.0 or later) `s_server`, which, unlike Go's
 //! crypto/tls in sing-box, sends `retry_configs` when it rejects an offer.
 //! Covers a static config, one from DNS, a stale (rotated) config recovered
-//! through `retry_configs`, and the single retry per connection.
+//! through `retry_configs`, the single retry per connection, and a
+//! HelloRetryRequest, each through rustls and the Chrome and Firefox
+//! browser handshakes.
 //!
 //! Needs an `openssl` with ECH: `$SBR_OPENSSL_ECH`, else Homebrew's
 //! `openssl@4`, else `openssl` on `PATH`. Without one the tests print a
 //! note and pass.
+//!
+//! The browser handshakes also run against Go's crypto/tls
+//! (`tests/go/echserver.go`), a second server implementation that reports
+//! from its side whether it accepted ECH and which name it saw. Needs Go
+//! 1.25 or later as `go` on `PATH` or through mise; skipped without it.
 
 use std::io;
 use std::net::SocketAddr;
@@ -19,10 +26,9 @@ use hickory_proto::rr::rdata::HTTPS;
 use hickory_proto::rr::rdata::svcb::{EchConfigList, SVCB, SvcParamKey, SvcParamValue};
 use hickory_proto::rr::{Name, RData, Record};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::client::EchStatus;
 use sbr_dns::msg;
 use sbr_engine::outbound::Upstream;
-use sbr_engine::sbr_config::{DomainStrategy, Ech, TlsOutbound};
+use sbr_engine::sbr_config::{DomainStrategy, Ech, TlsOutbound, Utls};
 use sbr_engine::sbr_core::dial::DialOptions;
 use sbr_engine::sbr_core::dns::Dns;
 use sbr_engine::sbr_core::{BoxFuture, Destination, Metadata};
@@ -145,12 +151,17 @@ impl Fixture {
         panic!("s_server failed to start");
     }
 
-    fn tls(&self, ech: Ech) -> TlsOutbound {
+    /// Options for `client`: a `utls.fingerprint`, or `None` for rustls.
+    fn tls(&self, ech: Ech, client: Option<&str>) -> TlsOutbound {
         TlsOutbound {
             enabled: true,
             server_name: Some("inner.test".into()),
             certificate: Some(self.ca_pem.clone()),
             ech: Some(Ech { enabled: true, ..ech }),
+            utls: Some(Utls {
+                enabled: client.is_some(),
+                fingerprint: client.map(str::to_owned),
+            }),
             ..Default::default()
         }
     }
@@ -253,21 +264,26 @@ fn dialer(t: &TlsOutbound, addr: SocketAddr, dns: Arc<dyn Dns>) -> ServerDialer 
     )
 }
 
-/// One handshake and an HTTP request; the ECH status it ended with.
-async fn fetch(d: &ServerDialer) -> io::Result<EchStatus> {
+/// The clients each test runs through: rustls, then the browser handshake
+/// with every profile that offers ECH.
+const CLIENTS: [Option<&str>; 3] = [None, Some("chrome"), Some("firefox")];
+
+/// One handshake with ECH accepted, and an HTTP request over it. The
+/// browser handshake fails unless the server accepts ECH.
+async fn fetch(d: &ServerDialer) -> io::Result<()> {
     let mut conn = tokio::time::timeout(Duration::from_secs(10), d.tls())
         .await
         .map_err(|_| io::Error::other("handshake timed out"))??;
-    let status = match &conn {
-        TlsConn::Rustls(t) => t.get_ref().1.ech_status(),
-        TlsConn::Browser(_) => panic!("ECH needs the rustls client"),
-    };
+    match &conn {
+        TlsConn::Rustls(t) => assert_eq!(t.get_ref().1.ech_status(), rustls::client::EchStatus::Accepted),
+        TlsConn::Browser(_) => {}
+    }
     conn.write_all(b"GET / HTTP/1.0\r\n\r\n").await?;
     let mut body = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), conn.read_to_end(&mut body)).await;
     let body = String::from_utf8_lossy(&body);
     assert!(body.starts_with("HTTP/1.0 200 ok"), "{body}");
-    Ok(status)
+    Ok(())
 }
 
 fn no_dns() -> Arc<dyn Dns> {
@@ -285,31 +301,40 @@ async fn static_config_and_rotated_key() {
     let (_, stale) = f.ech_key("stale");
     let s = f.server(&["-ech_key".as_ref(), key.as_os_str()]).await;
 
-    let d = dialer(
-        &f.tls(Ech {
-            config: Some(pem(&current)),
-            ..Default::default()
-        }),
-        s.addr,
-        no_dns(),
-    );
-    assert_eq!(fetch(&d).await.unwrap(), EchStatus::Accepted);
-    assert_eq!(s.conns.load(Ordering::Relaxed), 1);
+    for client in CLIENTS {
+        let before = s.conns.load(Ordering::Relaxed);
+        let d = dialer(
+            &f.tls(
+                Ech {
+                    config: Some(pem(&current)),
+                    ..Default::default()
+                },
+                client,
+            ),
+            s.addr,
+            no_dns(),
+        );
+        fetch(&d).await.unwrap();
+        assert_eq!(s.conns.load(Ordering::Relaxed) - before, 1, "{client:?}");
 
-    // The server rejects the stale config and sends the current one; the
-    // client retries once on a fresh connection and keeps the new list.
-    let d = dialer(
-        &f.tls(Ech {
-            config: Some(pem(&stale)),
-            ..Default::default()
-        }),
-        s.addr,
-        no_dns(),
-    );
-    assert_eq!(fetch(&d).await.unwrap(), EchStatus::Accepted);
-    assert_eq!(s.conns.load(Ordering::Relaxed), 3);
-    assert_eq!(fetch(&d).await.unwrap(), EchStatus::Accepted);
-    assert_eq!(s.conns.load(Ordering::Relaxed), 4);
+        // The server rejects the stale config and sends the current one; the
+        // client retries once on a fresh connection and keeps the new list.
+        let d = dialer(
+            &f.tls(
+                Ech {
+                    config: Some(pem(&stale)),
+                    ..Default::default()
+                },
+                client,
+            ),
+            s.addr,
+            no_dns(),
+        );
+        fetch(&d).await.unwrap();
+        assert_eq!(s.conns.load(Ordering::Relaxed) - before, 3, "{client:?}");
+        fetch(&d).await.unwrap();
+        assert_eq!(s.conns.load(Ordering::Relaxed) - before, 4, "{client:?}");
+    }
 }
 
 #[tokio::test]
@@ -319,32 +344,41 @@ async fn config_from_dns() {
     let (key, current) = f.ech_key("current");
     let (_, stale) = f.ech_key("stale");
     let s = f.server(&["-ech_key".as_ref(), key.as_os_str()]).await;
-    let opts = f.tls(Ech {
-        query_server_name: Some("ech.test".into()),
-        ..Default::default()
-    });
+    for client in CLIENTS {
+        let opts = f.tls(
+            Ech {
+                query_server_name: Some("ech.test".into()),
+                ..Default::default()
+            },
+            client,
+        );
 
-    let dns = Arc::new(HttpsRecord {
-        list: current,
-        queries: AtomicUsize::new(0),
-    });
-    let d = dialer(&opts, s.addr, dns.clone());
-    assert_eq!(fetch(&d).await.unwrap(), EchStatus::Accepted);
-    assert_eq!(fetch(&d).await.unwrap(), EchStatus::Accepted);
-    assert_eq!(dns.queries.load(Ordering::Relaxed), 1, "cached for the record's TTL");
+        let dns = Arc::new(HttpsRecord {
+            list: current.clone(),
+            queries: AtomicUsize::new(0),
+        });
+        let d = dialer(&opts, s.addr, dns.clone());
+        fetch(&d).await.unwrap();
+        fetch(&d).await.unwrap();
+        assert_eq!(
+            dns.queries.load(Ordering::Relaxed),
+            1,
+            "{client:?}: cached for the record's TTL"
+        );
 
-    let dns = Arc::new(HttpsRecord {
-        list: stale,
-        queries: AtomicUsize::new(0),
-    });
-    let before = s.conns.load(Ordering::Relaxed);
-    let d = dialer(&opts, s.addr, dns.clone());
-    assert_eq!(fetch(&d).await.unwrap(), EchStatus::Accepted);
-    assert_eq!(
-        s.conns.load(Ordering::Relaxed) - before,
-        2,
-        "retried with retry_configs"
-    );
+        let dns = Arc::new(HttpsRecord {
+            list: stale.clone(),
+            queries: AtomicUsize::new(0),
+        });
+        let before = s.conns.load(Ordering::Relaxed);
+        let d = dialer(&opts, s.addr, dns.clone());
+        fetch(&d).await.unwrap();
+        assert_eq!(
+            s.conns.load(Ordering::Relaxed) - before,
+            2,
+            "{client:?}: retried with retry_configs"
+        );
+    }
 }
 
 #[tokio::test]
@@ -353,28 +387,172 @@ async fn one_retry_per_connection() {
     let f = Fixture::new(bin, "once");
     let (key, _) = f.ech_key("current");
     let (_, stale) = f.ech_key("stale");
-    let opts = f.tls(Ech {
-        config: Some(pem(&stale)),
-        ..Default::default()
-    });
-
-    // Two servers in turn, each with its own key: the retry meets the
-    // other server, which rejects it as well, and the error surfaces.
     let (other_key, _) = f.ech_key("other");
-    let s1 = f.server(&["-ech_key".as_ref(), key.as_os_str()]).await;
-    let s2 = f.server(&["-ech_key".as_ref(), other_key.as_os_str()]).await;
-    let (addr, conns) = forward(vec![s1.port, s2.port]).await;
-    let d = dialer(&opts, addr, no_dns());
-    let err = fetch(&d).await.unwrap_err();
-    assert!(err.to_string().contains("ECH"), "{err}");
-    assert_eq!(conns.load(Ordering::Relaxed), 2);
-
-    // No retry_configs at all: no retry.
     let noretry = f.dir.join("noretry");
     std::fs::create_dir_all(&noretry).unwrap();
     std::fs::copy(&key, noretry.join("current.pem")).unwrap();
-    let s = f.server(&["-ech_noretry_dir".as_ref(), noretry.as_os_str()]).await;
-    let d = dialer(&opts, s.addr, no_dns());
-    assert!(fetch(&d).await.is_err());
-    assert_eq!(s.conns.load(Ordering::Relaxed), 1);
+
+    for client in CLIENTS {
+        let opts = f.tls(
+            Ech {
+                config: Some(pem(&stale)),
+                ..Default::default()
+            },
+            client,
+        );
+
+        // Two servers in turn, each with its own key: the retry meets the
+        // other server, which rejects it as well, and the error surfaces.
+        let s1 = f.server(&["-ech_key".as_ref(), key.as_os_str()]).await;
+        let s2 = f.server(&["-ech_key".as_ref(), other_key.as_os_str()]).await;
+        let (addr, conns) = forward(vec![s1.port, s2.port]).await;
+        let d = dialer(&opts, addr, no_dns());
+        let err = fetch(&d).await.unwrap_err();
+        assert!(err.to_string().contains("ECH"), "{client:?}: {err}");
+        assert_eq!(conns.load(Ordering::Relaxed), 2, "{client:?}");
+
+        // No retry_configs at all: no retry.
+        let s = f.server(&["-ech_noretry_dir".as_ref(), noretry.as_os_str()]).await;
+        let d = dialer(&opts, s.addr, no_dns());
+        assert!(fetch(&d).await.is_err(), "{client:?}");
+        assert_eq!(s.conns.load(Ordering::Relaxed), 1, "{client:?}");
+    }
+}
+
+/// A server that only takes P-384 answers every client with a
+/// HelloRetryRequest. Accepted, ECH confirms in the HelloRetryRequest and
+/// again in the ServerHello, and the second ClientHelloOuter reuses the
+/// HPKE context; rejected, the retry_configs still arrive.
+#[tokio::test]
+async fn hello_retry_request() {
+    let Some(bin) = openssl() else { return };
+    let f = Fixture::new(bin, "hrr");
+    let (key, current) = f.ech_key("current");
+    let (_, stale) = f.ech_key("stale");
+    let s = f
+        .server(&[
+            "-ech_key".as_ref(),
+            key.as_os_str(),
+            "-groups".as_ref(),
+            "P-384".as_ref(),
+        ])
+        .await;
+    for client in CLIENTS {
+        let before = s.conns.load(Ordering::Relaxed);
+        for (list, conns) in [(&current, 1), (&stale, 3)] {
+            let d = dialer(
+                &f.tls(
+                    Ech {
+                        config: Some(pem(list)),
+                        ..Default::default()
+                    },
+                    client,
+                ),
+                s.addr,
+                no_dns(),
+            );
+            fetch(&d).await.unwrap();
+            assert_eq!(s.conns.load(Ordering::Relaxed) - before, conns, "{client:?}");
+        }
+    }
+}
+
+/// The Go server: its process, address, certificate and ECH lists.
+struct GoServer {
+    _child: Server,
+    addr: SocketAddr,
+    ca_pem: String,
+    current: Vec<u8>,
+    stale: Vec<u8>,
+}
+
+fn go_server(hrr: bool) -> Option<GoServer> {
+    use base64::Engine as _;
+    use std::io::BufRead as _;
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/go/echserver.go");
+    let mut go_cmds = [Command::new("go"), Command::new("mise")];
+    go_cmds[1].args(["exec", "go", "--", "go"]);
+    let mut child = None;
+    for mut cmd in go_cmds {
+        cmd.arg("run")
+            .arg(&src)
+            .args(hrr.then_some("-hrr"))
+            .env("GOTOOLCHAIN", "local")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Ok(c) = cmd.spawn() {
+            child = Some(c);
+            break;
+        }
+    }
+    let Some(mut child) = child else {
+        eprintln!("note: no Go toolchain found; skipping the Go ECH tests");
+        return None;
+    };
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut field = |name: &str| -> Option<String> {
+        let line = lines.next()?.ok()?;
+        line.strip_prefix(&format!("{name}=")).map(str::to_owned)
+    };
+    let b64 = |s: String| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+    let (Some(addr), Some(ca), Some(current), Some(stale)) = (field("addr"), field("ca"), field("ech"), field("stale"))
+    else {
+        let _ = child.kill();
+        eprintln!("note: the Go ECH server did not start (Go older than 1.25?); skipping");
+        return None;
+    };
+    let ca_pem = format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----\n");
+    Some(GoServer {
+        _child: Server(child),
+        addr: addr.parse().unwrap(),
+        ca_pem,
+        current: b64(current),
+        stale: b64(stale),
+    })
+}
+
+/// One connection's response from the Go server.
+async fn go_fetch(d: &ServerDialer) -> io::Result<String> {
+    let mut conn = tokio::time::timeout(Duration::from_secs(10), d.tls())
+        .await
+        .map_err(|_| io::Error::other("handshake timed out"))??;
+    conn.write_all(b"GET / HTTP/1.0\r\n\r\n").await?;
+    let mut body = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), conn.read_to_end(&mut body)).await;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Go accepts the browser hello's ECH and sees the real name; a stale
+/// config is recovered through retry_configs (Go sends them for keys marked
+/// SendAsRetry); and with a HelloRetryRequest (P-384) both hold too.
+#[tokio::test]
+async fn go_server_sees_the_inner_hello() {
+    for hrr in [false, true] {
+        let Some(g) = go_server(hrr) else { return };
+        let (addr, conns) = forward(vec![g.addr.port()]).await;
+        let want = format!("ech=true sni=inner.test group={}", if hrr { 24 } else { 4588 });
+        for client in CLIENTS.into_iter().flatten() {
+            for (list, new_conns) in [(&g.current, 1), (&g.stale, 2)] {
+                let t = TlsOutbound {
+                    enabled: true,
+                    server_name: Some("inner.test".into()),
+                    certificate: Some(g.ca_pem.clone()),
+                    ech: Some(Ech {
+                        enabled: true,
+                        config: Some(pem(list)),
+                        ..Default::default()
+                    }),
+                    utls: Some(Utls {
+                        enabled: true,
+                        fingerprint: Some(client.to_owned()),
+                    }),
+                    ..Default::default()
+                };
+                let before = conns.load(Ordering::Relaxed);
+                let body = go_fetch(&dialer(&t, addr, no_dns())).await.unwrap();
+                assert!(body.contains(&want), "{client} hrr={hrr}: {body}");
+                assert_eq!(conns.load(Ordering::Relaxed) - before, new_conns, "{client} hrr={hrr}");
+            }
+        }
+    }
 }
