@@ -333,7 +333,9 @@ impl H2Send {
             }
             let cap = self.send.capacity();
             if cap == 0 {
-                self.send.reserve_capacity(self.pending.len());
+                // Only what the next frame takes: capacity left over would go out
+                // as a frame of its own on the next write.
+                self.send.reserve_capacity(self.pending.len().min(self.max_data));
                 match ready!(self.send.poll_capacity(cx)) {
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => return Poll::Ready(Err(h2_err(e))),
