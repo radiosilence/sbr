@@ -66,7 +66,7 @@ def token():
     )
 
 
-def call(method, path, body=None):
+def call(method, path, body=None, missing_ok=False):
     # App Store Connect answers 500 now and then and succeeds on a retry.
     for attempt in range(4):
         req = urllib.request.Request(
@@ -80,6 +80,8 @@ def call(method, path, body=None):
                 text = r.read()
                 return json.loads(text) if text else {}
         except urllib.error.HTTPError as e:
+            if e.code == 404 and missing_ok:
+                return None
             if e.code >= 500 and attempt < 3:
                 time.sleep(2 * (attempt + 1))
                 continue
@@ -100,6 +102,67 @@ def create(kind, attributes, relationships):
 
 def rel(kind, id):
     return {"data": {"type": kind, "id": id}}
+
+
+def set_price_free(app_id, territory):
+    # Replacing the schedule with one free manual price is idempotent.
+    points = call("GET", f"/v1/apps/{app_id}/appPricePoints?filter[territory]={territory}&limit=200")["data"]
+    free = next(p for p in points if float(p["attributes"]["customerPrice"]) == 0)
+    call(
+        "POST",
+        "/v1/appPriceSchedules",
+        {
+            "data": {
+                "type": "appPriceSchedules",
+                "relationships": {
+                    "app": rel("apps", app_id),
+                    "baseTerritory": rel("territories", territory),
+                    "manualPrices": {"data": [{"type": "appPrices", "id": "${free}"}]},
+                },
+            },
+            "included": [
+                {
+                    "type": "appPrices",
+                    "id": "${free}",
+                    "attributes": {"startDate": None},
+                    "relationships": {"appPricePoint": rel("appPricePoints", free["id"])},
+                }
+            ],
+        },
+    )
+
+
+def set_availability(app_id, excluded):
+    # Created once; after that territories are changed in App Store Connect.
+    if call("GET", f"/v1/apps/{app_id}/appAvailabilityV2", missing_ok=True):
+        return False
+    territories = [t["id"] for t in call("GET", "/v1/territories?limit=200")["data"]]
+    call(
+        "POST",
+        "/v2/appAvailabilities",
+        {
+            "data": {
+                "type": "appAvailabilities",
+                "attributes": {"availableInNewTerritories": True},
+                "relationships": {
+                    "app": rel("apps", app_id),
+                    "territoryAvailabilities": {
+                        "data": [{"type": "territoryAvailabilities", "id": "${" + t + "}"} for t in territories]
+                    },
+                },
+            },
+            "included": [
+                {
+                    "type": "territoryAvailabilities",
+                    "id": "${" + t + "}",
+                    "attributes": {"available": t not in excluded},
+                    "relationships": {"territory": rel("territories", t)},
+                }
+                for t in territories
+            ],
+        },
+    )
+    return True
 
 
 def localization(items, locale):
@@ -271,7 +334,13 @@ def main():
             "privacyPolicyUrl": listing["app"]["privacy_policy_url"],
         },
     )
-    print("app information updated")
+    rating = call("GET", f"/v1/appInfos/{info['id']}/ageRatingDeclaration")["data"]
+    patch("ageRatingDeclarations", rating["id"], listing["age_rating"])
+    patch("apps", app_id, {"contentRightsDeclaration": listing["app"]["content_rights"]})
+    set_price_free(app_id, listing["pricing"]["base_territory"])
+    if set_availability(app_id, set(listing["pricing"]["excluded_territories"])):
+        print("availability set")
+    print("app information, age rating, content rights and price updated")
 
     version_string = args.version
     builds = call(

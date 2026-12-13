@@ -1,0 +1,1 @@
+- **App Store setup through the API.** `push.py` sets the age rating questionnaire, the content rights declaration, a free price and territory availability (all but China mainland) from `listing.toml`, which App Store Connect requires before a first submission.
