@@ -334,7 +334,8 @@ def main():
             "privacyPolicyUrl": listing["app"]["privacy_policy_url"],
         },
     )
-    patch("ageRatingDeclarations", info["id"], listing["age_rating"])
+    rating = call("GET", f"/v1/appInfos/{info['id']}/ageRatingDeclaration")["data"]
+    patch("ageRatingDeclarations", rating["id"], listing["age_rating"])
     patch("apps", app_id, {"contentRightsDeclaration": listing["app"]["content_rights"]})
     set_price_free(app_id, listing["pricing"]["base_territory"])
     if set_availability(app_id, set(listing["pricing"]["excluded_territories"])):
