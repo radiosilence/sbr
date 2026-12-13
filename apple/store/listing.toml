@@ -14,6 +14,45 @@ name = "sbr"                                 # 30
 subtitle = "Proxy client for your servers"   # 30
 primary_category = "UTILITIES"
 privacy_policy_url = "https://sbr.blit.cc/privacy/"
+# sbr includes no third-party content, such as music, video or artwork.
+content_rights = "DOES_NOT_USE_THIRD_PARTY_CONTENT"
+
+# The app is free. China mainland is left out: App Store apps there may not
+# offer a VPN without a government licence. Availability is set when none
+# exists; later changes are made in App Store Connect.
+[pricing]
+base_territory = "GBR"
+excluded_territories = ["CHN"]
+
+# The age rating questionnaire, under App Store Connect's attribute names. sbr
+# shows nothing but the user's own proxy settings and connections: it has no
+# browser, no chat, no user-generated content and no advertising.
+[age_rating]
+alcoholTobaccoOrDrugUseOrReferences = "NONE"
+contests = "NONE"
+gamblingSimulated = "NONE"
+gunsOrOtherWeapons = "NONE"
+horrorOrFearThemes = "NONE"
+matureOrSuggestiveThemes = "NONE"
+medicalOrTreatmentInformation = "NONE"
+profanityOrCrudeHumor = "NONE"
+sexualContentGraphicAndNudity = "NONE"
+sexualContentOrNudity = "NONE"
+violenceCartoonOrFantasy = "NONE"
+violenceRealistic = "NONE"
+violenceRealisticProlongedGraphicOrSadistic = "NONE"
+advertising = false
+ageAssurance = false
+gambling = false
+healthOrWellnessTopics = false
+lootBox = false
+messagingAndChat = false
+parentalControls = false
+unrestrictedWebAccess = false
+userGeneratedContent = false
+socialMedia = false
+sharedLocation = false
+datingAndRelationships = false
 
 [version]
 copyright = "2026 RADIOSILENCE HEAVY INDUSTRIES LTD"

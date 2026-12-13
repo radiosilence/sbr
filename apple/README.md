@@ -438,6 +438,12 @@ edited and submitted again; one App Review answered is resubmitted with its
 items marked resolved. Keeping the listing in the repository lets it be
 reviewed and changed with the code it describes.
 
+The same run sets the app-wide answers App Review requires before a first
+submission: the age rating questionnaire, the content rights declaration, a
+free price, and, when the app has none yet, territory availability (all but
+China mainland, where a VPN app needs a government licence). The App Privacy
+answers have no API and are set in App Store Connect (Data Not Collected).
+
 App Review needs a profile to connect with, since sbr provides no server. Its
 link carries a server's credentials, so it is not committed: push.py appends
 `APPLE_REVIEW_PROFILE_URL` to the review notes, and `--submit` refuses to run
