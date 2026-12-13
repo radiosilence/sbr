@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.14.0
+
+### Changed
+
+- **OpenWrt feeds at sbr.blit.cc.** The feeds and their install steps are at https://sbr.blit.cc/openwrt/, which serves the files from GitHub Pages without passing on the router's address, so a router contacts only sbr.blit.cc. A router set up with the github.io address keeps working; changing its feed line to sbr.blit.cc moves it off GitHub.
+
+### Removed
+
+- **Clash API.** sbr no longer serves `experimental.clash_api`, the HTTP API that Clash dashboards such as yacd, metacubexd and zashboard use, nor the dashboard files it served and downloaded: it was a control surface on the network that neither app uses. A profile with the section still loads. Its `default_mode` still decides which `clash_mode` rules match, now fixed for the run; `external_controller` draws a warning that nothing listens there, and the other fields are dropped. The mode is no longer saved in the cache file.
+
+### Fixed
+
+- **Releases reach the open beta on both platforms.** A release whose iOS and tvOS uploads were listed by App Store Connect minutes apart handed only the first to the open beta group, so external testers did not get the other; the hand-off now waits for both.
+- **TestFlight builds say what changed.** Every upload's What to Test is the changelog since the latest release, or the release's own entries for a release build, where it was the last commit's title and was set only on releases.
+
+### Internal
+
+- **Release workflow.** A `Release` workflow opens the release pull request from GitHub, as `mise run release` does at a terminal, so a release can be started without a checkout.
+- **App Store setup through the API.** `push.py` sets the age rating questionnaire, the content rights declaration, a free price and territory availability (all but China mainland) from `listing.toml`, which App Store Connect requires before a first submission.
+
 ## 0.13.0
 
 ### Added
