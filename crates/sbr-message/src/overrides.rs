@@ -72,7 +72,9 @@ fn cap_mtu(tun: &mut Map<String, Value>) {
 }
 
 /// The inbound's IPv6 addresses removed, in `address` and the legacy
-/// `inet6_address`, unless nothing would be left to give the interface.
+/// `inet6_address`, unless the tunnel needs one: with no IPv4 address to give
+/// the interface, or none wider than /31, which leaves the tunnel's DNS
+/// server on the IPv6 address after it (`tun_settings`).
 fn drop_ipv6(tun: &mut Map<String, Value>) {
     let v4 = |v: &Value| v.as_str().is_some_and(|a| !a.contains(':'));
     let list = |v: Option<&Value>| -> Vec<Value> {
@@ -83,7 +85,16 @@ fn drop_ipv6(tun: &mut Map<String, Value>) {
         }
     };
     let kept: Vec<Value> = list(tun.get("address")).into_iter().filter(v4).collect();
-    if kept.is_empty() && list(tun.get("inet4_address")).is_empty() {
+    let has_dns = kept
+        .iter()
+        .chain(&list(tun.get("inet4_address")))
+        .filter_map(Value::as_str)
+        .any(|a| {
+            a.split_once('/')
+                .and_then(|(_, p)| p.parse::<u8>().ok())
+                .is_some_and(|p| p < 32)
+        });
+    if !has_dns {
         return;
     }
     if tun.contains_key("address") {
@@ -150,6 +161,17 @@ mod tests {
     fn ipv6_off_keeps_an_ipv6_only_tunnel_addressed() {
         let v6 = r#"{"inbounds":[{"type":"tun","address":"fdfe::1/126"}]}"#;
         assert_eq!(with_overrides(v6, Overrides::default()), v6);
+    }
+
+    #[test]
+    fn ipv6_off_keeps_ipv6_when_it_holds_the_dns_address() {
+        // A /32 leaves no IPv4 address after it for DNS, so DNS is on fdfe::2.
+        let v4_32 = r#"{"inbounds":[{"type":"tun","address":["172.19.0.1/32","fdfe::1/126"]}]}"#;
+        assert_eq!(with_overrides(v4_32, Overrides::default()), v4_32);
+        let legacy = r#"{"inbounds":[{"type":"tun","inet4_address":"172.19.0.1/30","inet6_address":"fdfe::1/126"}]}"#;
+        let t = &run(legacy, Overrides::default())["inbounds"][0];
+        assert!(t.get("inet6_address").is_none());
+        assert!(t.get("address").is_none());
     }
 
     #[test]
