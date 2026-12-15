@@ -31,6 +31,8 @@ pub struct ProviderConfig {
     pub log_level: Option<String>,
     pub rules: Vec<PersonalRule>,
     pub tun_stack: Option<String>,
+    /// IPv6 through the tunnel; off unless the app saved "on".
+    pub ipv6: bool,
     pub include_all_networks: bool,
 }
 
@@ -77,6 +79,7 @@ impl Provider {
             log_level: string(provider_key::LOG_LEVEL),
             rules: json(data(provider_key::PERSONAL_RULES)).unwrap_or_default(),
             tun_stack: string(provider_key::TUN_STACK),
+            ipv6: string(provider_key::IPV6).as_deref() == Some("on"),
             include_all_networks,
         }
     }

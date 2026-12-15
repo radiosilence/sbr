@@ -41,6 +41,9 @@ pub struct Settings {
     pub trusted_networks: Vec<String>,
     /// sbr's userspace TCP stack rather than the kernel's.
     pub userspace_tcp: bool,
+    /// IPv6 through the tunnel, at the profile's `udp_mtu` when it sets one.
+    /// Off, the tunnel is IPv4 at the profile's full MTU and refuses IPv6.
+    pub ipv6: bool,
     /// Debug-level engine logs.
     pub verbose: bool,
     pub rules: Vec<PersonalRule>,
@@ -55,6 +58,7 @@ const OLD_ALLOW_LOCAL_NETWORK: &str = "allowLocalNetwork";
 const AUTO_CONNECT: &str = "autoConnect";
 const TRUSTED_NETWORKS: &str = "trustedNetworks";
 const USERSPACE_TCP: &str = "tcpStackUserspace";
+const IPV6: &str = "ipv6";
 const VERBOSE: &str = "verbose";
 const PERSONAL_RULES: &str = "personalRules";
 
@@ -66,6 +70,7 @@ impl Default for Settings {
             auto_connect: false,
             trusted_networks: Vec::new(),
             userspace_tcp: true,
+            ipv6: false,
             verbose: false,
             rules: Vec::new(),
         }
@@ -90,6 +95,7 @@ impl Settings {
                 .map(|a| a.iter().map(|s| s.to_string()).collect())
                 .unwrap_or_default(),
             userspace_tcp: !has(USERSPACE_TCP) || d.boolForKey(&key(USERSPACE_TCP)),
+            ipv6: d.boolForKey(&key(IPV6)),
             verbose: d.boolForKey(&key(VERBOSE)),
             rules: rules::decode(d.dataForKey(&key(PERSONAL_RULES)).map(|d| d.to_vec()).as_deref()),
         }
@@ -109,6 +115,7 @@ impl Settings {
         }
         d.setBool_forKey(self.auto_connect, &key(AUTO_CONNECT));
         d.setBool_forKey(self.userspace_tcp, &key(USERSPACE_TCP));
+        d.setBool_forKey(self.ipv6, &key(IPV6));
         d.setBool_forKey(self.verbose, &key(VERBOSE));
         let networks: Vec<_> = self.trusted_networks.iter().map(|s| NSString::from_str(s)).collect();
         let networks = NSArray::from_retained_slice(&networks);
@@ -413,7 +420,22 @@ impl Vpn {
 
     /// The TCP stack, applied by reconnecting a running tunnel.
     pub fn set_userspace_tcp(&mut self, on: bool, cx: &mut Context<Self>) {
-        if !self.store(cx, |s| s.userspace_tcp = on) || self.tunnel.read(cx).manager().is_none() {
+        if self.store(cx, |s| s.userspace_tcp = on) {
+            self.reconnect(cx);
+        }
+    }
+
+    /// IPv6 through the tunnel, applied by reconnecting a running tunnel:
+    /// the interface's addresses and MTU change with it.
+    pub fn set_ipv6(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.store(cx, |s| s.ipv6 = on) {
+            self.reconnect(cx);
+        }
+    }
+
+    /// Save the configuration and restart a running tunnel on it.
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.tunnel.read(cx).manager().is_none() {
             return;
         }
         let install = self.install(None, cx);
@@ -542,6 +564,8 @@ impl Vpn {
             "system"
         };
         pc.push(("tunStack", ProviderValue::String(stack.into())));
+        let ipv6 = if self.settings.ipv6 { "on" } else { "off" };
+        pc.push(("ipv6", ProviderValue::String(ipv6.into())));
         Ok(pc)
     }
 

@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub mod firewall;
+pub mod overrides;
 pub mod rules;
 
 /// App → tunnel requests (`SbrRequest`).
@@ -320,6 +321,10 @@ pub mod provider_key {
     pub const CONFIG: &str = "config";
     /// The tun inbound's `stack`, overriding the profile's.
     pub const TUN_STACK: &str = "tunStack";
+    /// `"on"` carries IPv6 through the tunnel, at the profile's `udp_mtu`
+    /// when it sets one; anything else, or none, leaves the tunnel IPv4 and
+    /// refuses IPv6 inside it.
+    pub const IPV6: &str = "ipv6";
     /// App Group identifier whose container holds `config.json`.
     pub const APP_GROUP: &str = "appGroup";
     /// JSON-encoded `RemoteProfile`: the URL `config` came from.

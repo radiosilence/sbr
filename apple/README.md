@@ -51,6 +51,11 @@ The provider:
      engine has no IPv6 address to carry them on and answers each flow with a TCP reset
      or ICMPv6 unreachable. On a dual-stack network IPv6 would otherwise leave by the
      physical interface; this way clients fall back to IPv4 through the tunnel at once.
+   - The app's "ipv6" setting, off by default, applies before these: off removes the
+     `tun` inbound's IPv6 addresses, so the rule above refuses IPv6 inside the tunnel;
+     on lowers `mtu` to `udp_mtu` when the profile sets one (README.md, "TUN: MTU and
+     `udp_mtu`"). The app saves it as `ipv6` in the provider configuration, and changing
+     it reconnects.
    - DNS, with `auto_route`: the address after the first IPv4 interface address
      (`172.19.0.1/30` gives `172.19.0.2`), matching all domains. System DNS then enters the
      tunnel, where a `hijack-dns` rule answers it. These are sing-box libbox semantics.

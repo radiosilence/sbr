@@ -186,8 +186,16 @@ impl SettingsPage {
 
     fn engine(&self, look: &Look, cx: &App) -> AnyElement {
         let s = &self.vpn.read(cx).settings;
-        let (tcp, verbose) = (self.vpn.clone(), self.vpn.clone());
+        let (tcp, ipv6, verbose) = (self.vpn.clone(), self.vpn.clone(), self.vpn.clone());
         FormSection::titled("engine")
+            .row(Toggle::new("ipv6", "ipv6", s.ipv6).on_change(move |on, _, cx| {
+                let on = *on;
+                ipv6.update(cx, |v, cx| v.set_ipv6(on, cx))
+            }))
+            .row(note(
+                "off, apps use ipv4 and ipv6 is blocked inside the tunnel, so nothing leaks; ipv6-only sites won't load. on, ipv6 works, but a profile that caps udp then runs the whole tunnel at the smaller packet size ipv6 needs: up to half the speed, and more battery per gb. reconnects.",
+                look,
+            ))
             .row(
                 Toggle::new("userspace-tcp", "userspace tcp", s.userspace_tcp).on_change(move |on, _, cx| {
                     let on = *on;
