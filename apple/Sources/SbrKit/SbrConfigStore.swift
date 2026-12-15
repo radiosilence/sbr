@@ -13,6 +13,10 @@ public enum SbrProviderKey {
     /// The tun inbound's `stack`, overriding the profile: `"gvisor"` for sbr's
     /// userspace TCP, `"system"` for the kernel's; absent leaves the profile's.
     public static let tunStack = "tunStack"
+    /// `"on"` carries IPv6 through the tunnel, at the profile's `udp_mtu` when
+    /// it sets one; anything else, or none, leaves the tunnel IPv4 and refuses
+    /// IPv6 inside it.
+    public static let ipv6 = "ipv6"
     /// App Group identifier whose container holds `config.json` (preferred:
     /// no size concerns, and rule-set files can sit next to it).
     public static let appGroup = "appGroup"

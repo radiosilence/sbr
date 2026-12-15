@@ -33,6 +33,15 @@ struct LogsView: View {
                 }
                 .tint(.sbrAccent)
                 .padding(.bottom, Theme.Space.m)
+                Toggle(isOn: $tunnel.ipv6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ipv6").font(.sbr(.control))
+                        Text("off, apps use ipv4 and ipv6 is blocked inside the tunnel, so nothing leaks; ipv6-only sites won't load. on, ipv6 works, but a profile that caps udp then runs the whole tunnel at the smaller packet size ipv6 needs: up to half the speed, and more battery per gb. reconnects.")
+                            .font(.sbr(.fine)).foregroundStyle(Color.sbrMuted)
+                    }
+                }
+                .tint(.sbrAccent)
+                .padding(.bottom, Theme.Space.m)
                 DiagnoseSection()
                 if !tunnel.isConnected, !tunnel.logs.isEmpty {
                     Text("from the last session.").font(.sbr(.fine)).foregroundStyle(Color.sbrMuted)

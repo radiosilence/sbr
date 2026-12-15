@@ -78,6 +78,23 @@ final class TunnelModel: ObservableObject {
         }
     }
 
+    /// IPv6 through the tunnel, at the profile's `udp_mtu` when it sets one.
+    /// Off (the default), the tunnel is IPv4 at the profile's full MTU and
+    /// refuses IPv6 inside it. Applied by reconnecting.
+    @Published var ipv6 = UserDefaults.standard.bool(forKey: "ipv6") {
+        didSet {
+            UserDefaults.standard.set(ipv6, forKey: "ipv6")
+            Task {
+                try? await self.install()
+                if self.isOn, let manager = self.manager {
+                    manager.connection.stopVPNTunnel()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    try? manager.connection.startVPNTunnel()
+                }
+            }
+        }
+    }
+
     @Published var verbose = UserDefaults.standard.bool(forKey: "verbose") {
         didSet {
             UserDefaults.standard.set(verbose, forKey: "verbose")
@@ -389,6 +406,7 @@ final class TunnelModel: ObservableObject {
         if let logLevel { pc[SbrProviderKey.logLevel] = logLevel }
         pc[SbrProviderKey.personalRules] = SbrPersonalRules.encode(rules)
         pc[SbrProviderKey.tunStack] = userspaceTCP ? "gvisor" : "system"
+        pc[SbrProviderKey.ipv6] = ipv6 ? "on" : "off"
         proto.providerConfiguration = pc
         Sbr.applyLeakProtection(to: proto, enabled: strict, allowLocalNetwork: allowLocalNetwork)
         m.protocolConfiguration = proto

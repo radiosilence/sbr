@@ -117,7 +117,7 @@ impl Tunnel {
         let saved = saved_state(&pc);
         let (text, remote) = self.newest(load_configuration(&pc)?, saved.remote, &pc);
         let state = State { remote, ..saved };
-        let config = prepared(&text, state.log_level.as_deref(), &state.rules, pc.tun_stack.as_deref());
+        let config = prepared(&text, state.log_level.as_deref(), &state.rules, &pc);
         self.set_state(state);
         self.provider.set_network_settings(&config)?;
         // The utun exists once the settings are applied.
@@ -175,7 +175,7 @@ impl Tunnel {
     /// new interface settings applied when its tun inbound asks for them.
     fn run(&self, config: &str, log_level: Option<&str>, rules: &[PersonalRule]) -> Result<(), String> {
         let core = self.core().ok_or("sbr is not running")?;
-        let config = prepared(config, log_level, rules, self.provider.config().tun_stack.as_deref());
+        let config = prepared(config, log_level, rules, &self.provider.config());
         if core.apply(&config)? == Applied::NeedsNetworkSettings {
             self.provider.set_network_settings(&config)?;
             core.reload(&config)?;
@@ -328,8 +328,15 @@ fn saved_state(pc: &ProviderConfig) -> State {
 /// The config as the tunnel runs it: overrides applied, then the personal
 /// rules. A rule naming an outbound the profile lacks is skipped; rules that
 /// make the config invalid are dropped as a whole, with a warning.
-fn prepared(config: &str, log_level: Option<&str>, rules: &[PersonalRule], stack: Option<&str>) -> String {
-    let base = rules::with_overrides(config, log_level, stack);
+fn prepared(config: &str, log_level: Option<&str>, rules: &[PersonalRule], pc: &ProviderConfig) -> String {
+    let base = rules::with_overrides(
+        config,
+        rules::Overrides {
+            level: log_level,
+            stack: pc.tun_stack.as_deref(),
+            ipv6: pc.ipv6,
+        },
+    );
     let (with_rules, skipped) = rules::apply(rules, &base);
     for r in skipped {
         logs::append(
