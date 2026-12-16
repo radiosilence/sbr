@@ -3,8 +3,8 @@
 //! phone, and how long ago something was.
 
 use koan_kit::app::*;
-use koan_kit::components::{PageHeader, RowMetrics, Toolbar, moves_window};
-use koan_kit::raw::{Pixels, px};
+use koan_kit::components::{Clear, PageHeader, RowMetrics, Toolbar, moves_window, system_insets};
+use koan_kit::raw::{Edges, Pixels, px};
 use koan_kit::theme::{HIT, KoanStyled, Look, Space, Tone, TypeRole};
 
 /// Whether the app takes a phone's layout: on iOS, and on a desktop with
@@ -13,6 +13,19 @@ use koan_kit::theme::{HIT, KoanStyled, Look, Space, Tone, TypeRole};
 pub fn phone() -> bool {
     static PHONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PHONE.get_or_init(|| cfg!(target_os = "ios") || std::env::var_os("SBR_GUI_PHONE").is_some())
+}
+
+/// What the system draws over the window: a phone's status bar, notch and
+/// home indicator. A desktop drawing a phone's layout takes an iPhone's.
+pub fn insets(window: &Window) -> Edges<Pixels> {
+    if phone() && cfg!(not(target_os = "ios")) {
+        return Edges {
+            top: px(59.0),
+            bottom: px(34.0),
+            ..Edges::default()
+        };
+    }
+    system_insets(Clear::System, window)
 }
 
 /// Below this width a page folds to one column: gauges stack, columns
@@ -50,33 +63,37 @@ pub fn problem(id: &'static str, message: String, look: &Look, dismiss: impl Fn(
 /// A page's title and verbs, laid out as kōan's library pages are: a bare
 /// toolbar (on a desktop under the window buttons, moving the window) and the
 /// page opening with its `PageHeader`, the verbs as buttons at its trailing
-/// edge, on the kit's page margin.
+/// edge, on the kit's page margin. A phone has no toolbar: it would be empty,
+/// and the page would be cut off at its foot.
 pub struct Chrome {
-    pub toolbar: Toolbar,
+    pub toolbar: Option<Toolbar>,
     pub header: PageHeader,
 }
 
 pub fn chrome(title: &str, verbs: Vec<AnyElement>, window: &mut Window, cx: &mut App) -> Chrome {
-    let toolbar = if phone() {
-        Toolbar::new().flush()
-    } else {
+    let toolbar = (!phone()).then(|| {
         let strip = moves_window(div().id("title").size_full(), window, cx);
         Toolbar::new().flush().under_window_buttons(true).principal(strip)
-    };
+    });
     let header = verbs.into_iter().fold(PageHeader::new(title), PageHeader::trailing);
     Chrome { toolbar, header }
 }
 
-/// A page under its toolbar, scrolling.
-pub fn page(toolbar: Toolbar, id: &'static str, content: Div) -> Div {
+/// A page under its toolbar, scrolling; on a phone, under the status bar.
+pub fn page(toolbar: Option<Toolbar>, id: &'static str, content: Div) -> Div {
     div()
         .size_full()
         .flex()
         .flex_col()
-        .child(toolbar)
+        .children(toolbar)
         // The rest of the height under the toolbar, not the whole of it,
         // which would run its foot under what stands below the page.
-        .child(koan_kit::components::ScrollArea::new(id, content).shrinks().gives())
+        .child(
+            koan_kit::components::ScrollArea::new(id, content)
+                .shrinks()
+                .gives()
+                .under_bar(),
+        )
 }
 
 /// A page's column of sections, on the kit's page margin.

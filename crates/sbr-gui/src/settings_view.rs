@@ -98,12 +98,14 @@ impl Render for SettingsPage {
         #[cfg(target_os = "macos")]
         sections.extend(crate::update::section(&look, cx));
         sections.push(self.erase(&look));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(toolbar)
-            .child(Form::new("settings").sections(sections).build(&look).shrinks().gives())
+        div().size_full().flex().flex_col().children(toolbar).child(
+            Form::new("settings")
+                .sections(sections)
+                .build(&look)
+                .shrinks()
+                .gives()
+                .under_bar(),
+        )
     }
 }
 
