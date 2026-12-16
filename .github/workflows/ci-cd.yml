@@ -229,7 +229,7 @@ jobs:
   # else's pull request runs it.
   apple:
     name: Apple
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 150
     needs: changes
     if: ${{ !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true') && !(github.event_name == 'pull_request' && github.event.pull_request.author_association == 'OWNER') }}
@@ -616,7 +616,7 @@ jobs:
   # skips that job.
   macos-release:
     name: Release (macOS)
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 120
     needs: [changes, make-room]
     if: ${{ !cancelled() && needs.make-room.result == 'success' }}
@@ -677,7 +677,7 @@ jobs:
   # crate builds on macOS.
   cli-macos:
     name: CLI (macos-arm64)
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 60
     needs: [changes, make-room]
     if: ${{ !cancelled() && needs.make-room.result == 'success' }}
@@ -877,6 +877,13 @@ jobs:
   # it. Failing or timing out fails this job alone; re-running it
   # waits on the submission already made (apple/tools/notarise.sh) rather than
   # submitting again.
+  #
+  # The one macOS job left on GitHub's standard runner (the rest run on
+  # `xcode-27`, the larger runner kōan uses, since the standard ones kept
+  # leaving jobs unstarted): it spends most of its time waiting on Apple's
+  # queue, which a runner billed by the minute would charge for, and the
+  # release is already out when it starts, so waiting for a runner only
+  # delays the stapled image.
   notarise:
     name: Notarise (macOS)
     runs-on: macos-latest
