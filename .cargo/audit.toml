@@ -4,7 +4,7 @@
 # cause clears.
 #
 # Every one below is an unmaintained crate with no fixed release, reached only
-# through GPUI (koan's fork of Zed, pinned by koan-kit) in sbr-gui. None of them
+# through GPUI (koan's fork of it, pinned by koan-kit) in sbr-gui. None of them
 # is built into sbr-engine (chrono reaches it through russh-util only on
 # wasm32), sbr-reality or anything else that parses traffic. They go
 # when GPUI drops or replaces them and the koan-kit pin moves past that.

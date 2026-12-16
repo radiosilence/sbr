@@ -1,0 +1,1 @@
+- **Pictures and motion in the app hold steady.** A picture still on screen no longer risks being replaced by another when it is let go, and animations no longer step back as the display speeds up.

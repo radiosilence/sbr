@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cx.update_window(window.into(), |_, window, _| window.refresh())?;
             cx.run_until_parked();
         }
-        shots.push(cx.capture_screenshot(window.into())?);
+        shots.push(koan_kit::rgba(cx.capture_screenshot(window.into())?));
     }
     let (w, h) = (shots[0].width(), shots[0].height());
     let mut page = image::RgbaImage::new(w * 2, h);
