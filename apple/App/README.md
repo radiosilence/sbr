@@ -328,8 +328,9 @@ While connected, the tunnel tab lists every `selector` group with more than one
 member; one-member selectors are aliases and stay hidden. Each row shows the
 member, what a nested group (such as an `auto` urltest) currently resolves to,
 and its last measured latency, with the fastest in the accent colour. **test**
-runs a latency test of that group and of any urltest groups inside it
-(`SbrRequest.urlTest`, which calls `sbr_url_test`).
+runs a latency test of that group and of any urltest groups inside it, and a
+data probe of every member that answers (`SbrRequest.urlTest`, which calls
+`sbr_url_test`).
 
 The header shows where traffic currently goes: the leaf of the outermost
 selector and its latency.

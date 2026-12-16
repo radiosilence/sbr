@@ -1,0 +1,1 @@
+- **The delay probe sends no `User-Agent`.** It named sbr and its version to the host of the `urltest` `url`, which sees a probe arrive from every server's address. The data probe already sent none.

@@ -1,0 +1,1 @@
+- **Where to host the `urltest` file.** The README and the threat model now advise a host that is none of the servers being probed: with the file on one of several servers, that server going down fails every member's probe and the group has nothing to move to.
