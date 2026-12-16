@@ -580,7 +580,8 @@ async fn probes_do_not_name_the_client() {
         String::from_utf8(head).unwrap().to_ascii_lowercase()
     };
     let (_, delay) = tokio::join!(http.probe(d.as_ref(), &url), head());
-    let (_, data) = tokio::join!(http.data_probe(d.as_ref(), &Target::Url(url.clone())), head());
+    let target = Target::Url(url.clone());
+    let (_, data) = tokio::join!(http.data_probe(d.as_ref(), &target), head());
     assert!(
         delay.starts_with("head /big") && data.starts_with("get /big"),
         "{delay}{data}"
