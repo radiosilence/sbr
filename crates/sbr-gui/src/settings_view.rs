@@ -94,8 +94,10 @@ impl Render for SettingsPage {
             self.protection(&look, cx),
             self.engine(&look, cx),
             self.diagnose(&look, cx),
-            self.erase(&look),
         ]);
+        #[cfg(target_os = "macos")]
+        sections.extend(crate::update::section(&look, cx));
+        sections.push(self.erase(&look));
         div()
             .size_full()
             .flex()

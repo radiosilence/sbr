@@ -35,7 +35,9 @@ cd "$(dirname "$0")/App"
 
 step=${1:-}
 shift || true
-version=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -1)
+# SBR_VERSION names a build from main (0.15.1-main.412): its image carries
+# it, and the bundle's version is the release it leads to, numbers alone.
+version=${SBR_VERSION:-$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -1)}
 team=$(sed -n 's/^ *DEVELOPMENT_TEAM: *//p' project.yml | head -1)
 bundle=$(sed -n 's/^ *SBR_BUNDLE_ID: *//p' project.yml | head -1)
 out=../build/macos
@@ -90,7 +92,7 @@ build)
     -project Sbr.xcodeproj -scheme SbrMac -configuration Release \
     -destination 'generic/platform=macOS' \
     -archivePath "$out/sbr.xcarchive" \
-    CURRENT_PROJECT_VERSION="$build" > "$out/archive.log" 2>&1; then
+    MARKETING_VERSION="${version%%-*}" CURRENT_PROJECT_VERSION="$build" > "$out/archive.log" 2>&1; then
     grep -E 'error:|warning: .*(sign|provision)' "$out/archive.log" || tail -n 60 "$out/archive.log"
     exit 1
   fi

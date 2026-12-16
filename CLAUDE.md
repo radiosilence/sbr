@@ -8,7 +8,9 @@ ARCHITECTURE.md).
 
 Main is where changes get tested. Every push to main uploads an iOS build to
 TestFlight's internal testers at once, and main's CI runs every check, so a
-change reaches a phone fastest by being on main.
+change reaches a phone fastest by being on main. A PR runs the checks on Linux
+alone and builds nothing: the Apple job, the musl command line and the OpenWrt
+packages run on main, so no PR holds a macOS runner (koan's STANDARD §16).
 
 - Once a change is reviewed (`/code-review` with its findings fixed, or the
   user's go-ahead), squash-merge it to main straight away with the admin

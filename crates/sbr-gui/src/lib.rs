@@ -53,6 +53,8 @@ pub mod status_item;
 pub mod tunnel;
 #[cfg(target_vendor = "apple")]
 pub mod ui;
+#[cfg(target_os = "macos")]
+pub mod update;
 #[cfg(target_vendor = "apple")]
 pub mod view;
 
@@ -265,10 +267,13 @@ pub fn run() {
             dock::show(false);
             menubar::install(&models, cx);
             control::install(&models, cx);
-            koan_kit::menu_bar::MenuBar::new("sbr")
-                .version(env!("CARGO_PKG_VERSION"))
-                .settings()
-                .install(cx);
+            let mut menus = koan_kit::menu_bar::MenuBar::new("sbr").version(update::VERSION);
+            // The store updates its copies, so they offer no check.
+            if !update::from_store() {
+                menus = menus.updates();
+            }
+            menus.settings().install(cx);
+            update::init(cx);
             // Answered once GPUI hands back the window the action came
             // through, which `open_window` brings to the front.
             cx.on_action(|_: &koan_kit::menu_bar::Settings, cx| cx.defer(|cx| open_tab(shell::Tab::Settings, cx)));
