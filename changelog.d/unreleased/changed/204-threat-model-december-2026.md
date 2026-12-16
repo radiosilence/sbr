@@ -1,0 +1,1 @@
+- **Threat model as of December 2026.** `docs/threat-model.md` now covers Iran, Central Asia, Turkey, Pakistan, Myanmar, the EU, North America and Australia, separates what censors deploy from what only research has shown, and re-ranks the open gaps. Address bans lead: failover does not yet know which members share an address. `docs/china.md` has the 2026 blocking waves.
