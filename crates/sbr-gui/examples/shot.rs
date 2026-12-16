@@ -45,11 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = args.next().unwrap_or_else(|| "target/shot.png".into());
     // The demo offers every tab its platform has, the apps tab included.
     let named = args.next().and_then(|name| sbr_gui::shell::Tab::named(&name));
-    // The tunnel page alone, or another page in the window's shell; on a
-    // phone, every page in the shell.
+    // A named page in the window's shell, which draws the background; with no
+    // name, the tunnel page alone, or in the shell on a phone.
     let tab = match (named, phone) {
         (None, true) => Some(sbr_gui::shell::Tab::Tunnel),
-        (Some(sbr_gui::shell::Tab::Tunnel), false) => None,
         (named, _) => named,
     };
     let (width, height) = if phone { (390.0, 844.0) } else { (880.0, 900.0) };
