@@ -96,6 +96,9 @@ pub struct AppModels(
     // Read only by the window-opening macOS commands (Settings, All Apps),
     // which iOS has no use for.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Option<koan_kit::app::WeakEntity<shell::Shell>>,
+    // The tab a window on its way starts on: a window opens as the app next
+    // turns, and until then another request to open it changes this alone.
+    Option<shell::Tab>,
 );
 
 #[cfg(target_vendor = "apple")]
@@ -118,6 +121,10 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
             return;
         }
     }
+    if cx.global::<AppModels>().3.is_some() {
+        return;
+    }
+    cx.update_global::<AppModels, _>(|m, _| m.3 = Some(shell::Tab::Tunnel));
     #[cfg(target_os = "macos")]
     dock::show(true);
     models.tunnel.update(cx, |t, cx| t.watch(true, cx));
@@ -138,18 +145,26 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
                 dock::show(false);
                 true
             });
-            let shell = cx.new(|cx| shell::Shell::new(opening, shell::Tab::Tunnel, window, cx));
+            let tab = cx.global::<AppModels>().3.unwrap_or(shell::Tab::Tunnel);
+            let shell = cx.new(|cx| shell::Shell::new(opening, tab, window, cx));
             let weak = shell.downgrade();
             cx.update_global::<AppModels, _>(|m, _| m.2 = Some(weak));
             shell
         });
-    match opened {
-        Ok(handle) => {
-            cx.update_global::<AppModels, _>(|m, _| m.1 = Some(handle));
-            cx.activate(true);
-        }
-        Err(e) => eprintln!("sbr's window did not open: {e}"),
-    }
+    cx.spawn(async move |cx| {
+        let opened = opened.await;
+        cx.update(|cx| {
+            cx.update_global::<AppModels, _>(|m, _| m.3 = None);
+            match opened {
+                Ok(handle) => {
+                    cx.update_global::<AppModels, _>(|m, _| m.1 = Some(handle));
+                    cx.activate(true);
+                }
+                Err(e) => eprintln!("sbr's window did not open: {e}"),
+            }
+        });
+    })
+    .detach();
 }
 
 /// Opens the window on `tab`: sbr → Settings… and ⌘, on settings, the menu
@@ -157,6 +172,8 @@ pub fn open_window(models: &Models, cx: &mut koan_kit::app::App) {
 /// its page under it: the window only comes forward.
 #[cfg(target_os = "macos")]
 pub fn open_tab(tab: shell::Tab, cx: &mut koan_kit::app::App) {
+    use koan_kit::app::BorrowAppContext as _;
+
     let models = cx.global::<AppModels>().0.clone();
     open_window(&models, cx);
     if koan_kit::components::sheet::showing(cx) {
@@ -164,6 +181,8 @@ pub fn open_tab(tab: shell::Tab, cx: &mut koan_kit::app::App) {
     }
     if let Some(shell) = cx.global::<AppModels>().2.as_ref().and_then(|s| s.upgrade()) {
         shell.update(cx, |s, cx| s.show(tab, cx));
+    } else {
+        cx.update_global::<AppModels, _>(|m, _| m.3 = m.3.and(Some(tab)));
     }
 }
 
@@ -231,7 +250,7 @@ pub fn run() {
     application.run(|cx: &mut App| {
         theme::init(cx);
         let models = Models::new(cx);
-        cx.set_global(AppModels(models.clone(), None, None));
+        cx.set_global(AppModels(models.clone(), None, None, None));
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
             while let Some(urls) = opened.next().await {
