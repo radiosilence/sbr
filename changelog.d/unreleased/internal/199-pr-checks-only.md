@@ -1,0 +1,1 @@
+- **Pull requests run the checks on Linux and build nothing.** The Apple job, the musl command line and the OpenWrt packages run on main alone, so a pull request no longer holds one of the few macOS runners ahead of main's TestFlight builds. The Mac test build runs only by hand, against a branch.
