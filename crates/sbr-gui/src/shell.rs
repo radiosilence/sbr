@@ -261,6 +261,8 @@ impl Render for Shell {
                         .left_0()
                         .right_0()
                         .h(insets.top)
+                        // A tap on the clock is not one on what is under it.
+                        .occlude()
                         .child(Frost::bar())
                         .child(bar_probe()),
                 )
