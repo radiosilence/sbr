@@ -756,6 +756,7 @@ mod tests {
         }
         assert!(r.degraded().is_some());
         assert!(!r.proven_within(t + 3 * S, ttl));
+        r.abort_probe(); // The one the first failure asked for.
         assert!(r.begin_probe(t + 3 * S, ttl), "only a probe readmits it");
 
         // After a long sleep the proofs' ages are unknown: forgotten, and a
