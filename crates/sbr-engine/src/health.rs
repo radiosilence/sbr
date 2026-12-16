@@ -816,7 +816,7 @@ mod tests {
 
         // Scheduled probes neither delay nor silence signal-driven ones.
         let mut r = Record::default();
-        assert!(r.begin_probe());
+        assert!(r.begin_probe(t, Duration::ZERO));
         r.probe_done(t, Verdict::Pass);
         assert!(r.report(t + S, Signal::MidRecord, "1", None).probe);
     }
@@ -838,8 +838,8 @@ mod tests {
     fn frozen_probe_degrades_and_backoff_doubles_to_a_cap() {
         let t = Instant::now();
         let mut r = Record::default();
-        assert!(r.begin_probe());
-        assert!(!r.begin_probe());
+        assert!(r.begin_probe(t, Duration::ZERO));
+        assert!(!r.begin_probe(t, Duration::ZERO));
         assert_eq!(r.probe_done(t, Verdict::Frozen), Change::Degraded);
         assert_eq!(r.degraded().unwrap().reason, Signal::Frozen);
         let mut now = t;
@@ -924,7 +924,7 @@ mod tests {
         }
         // Unreachable degrades only when it answers a burst.
         let mut r = Record::default();
-        assert!(r.begin_probe());
+        assert!(r.begin_probe(t, Duration::ZERO));
         assert_eq!(r.probe_done(t, Verdict::Unreachable), Change::None);
         assert!(r.degraded().is_none());
     }
