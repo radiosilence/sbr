@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.16.0
+
+### Added
+
+- **Builds from main for the Mac.** Each change to main, once its checks pass and its disk image is notarised, is published as a rolling prerelease that `brew install --cask radiosilence/tap/sbr@main` installs; the app says when a newer version is out under Settings › Updates and sbr › Check for Updates….
+
+### Changed
+
+- **Pages and sheets stretch at their ends.** In the app, one pulled past its first or last line by a finger or a trackpad stretches and springs back, where it stopped dead.
+
+### Fixed
+
+- **Pictures and motion in the app hold steady.** A picture still on screen no longer risks being replaced by another when it is let go, and animations no longer step back as the display speeds up.
+
+### Internal
+
+- **The Apple builds run on `xcode-27`.** The checks' `Apple` job, the macOS release, the macOS CLI, TestFlight and the Mac test build move to the larger macOS runner kōan and dither use, since GitHub's standard `macos-latest` runners kept leaving them unstarted. Notarising stays on `macos-latest`: it mostly waits on Apple's queue, which a runner billed by the minute would charge for.
+- **Pull requests run the checks on Linux and build nothing.** The Apple job, the musl command line and the OpenWrt packages run on main alone, so a pull request no longer holds one of the few macOS runners ahead of main's TestFlight builds. The Mac test build runs only by hand, against a branch.
+
 ## 0.15.0
 
 ### Changed
