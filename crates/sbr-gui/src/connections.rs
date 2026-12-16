@@ -203,15 +203,15 @@ fn demo(previous: &HashMap<String, Live>) -> Vec<Live> {
             Some("tls"),
             ["hk-01", "auto", "proxy"].as_slice(),
             "domain_suffix=youtube.com",
-            2_400_000.0,
+            28_000_000.0,
         ),
         (
-            "api.github.com",
+            "release-assets.githubusercontent.com",
             "tcp",
             Some("tls"),
             ["jp-02", "proxy"].as_slice(),
             "final",
-            18_000.0,
+            76_000_000.0,
         ),
         (
             "dns.google",
@@ -235,7 +235,7 @@ fn demo(previous: &HashMap<String, Live>) -> Vec<Live> {
             Some("quic"),
             ["direct"].as_slice(),
             "ip_is_private=false",
-            64_000.0,
+            19_000_000.0,
         ),
         (
             "news.ycombinator.com",
@@ -243,7 +243,7 @@ fn demo(previous: &HashMap<String, Live>) -> Vec<Live> {
             Some("http"),
             ["sg-01", "proxy"].as_slice(),
             "final",
-            3_000.0,
+            90_000.0,
         ),
     ];
     let now = Instant::now();
@@ -254,14 +254,20 @@ fn demo(previous: &HashMap<String, Live>) -> Vec<Live> {
             let id = format!("demo-{i}");
             let wave = ((t as f64 / (5.0 + i as f64)).sin() * 0.5 + 0.5).powi(2);
             let down = rate * wave;
-            let up = down * 0.08;
+            let up = down * 0.02;
             let p = previous.get(&id);
-            let (upload, download) = p.map_or((4_000 * i as u64, 90_000 * i as u64), |p| {
+            let (upload, download) = p.map_or(
                 (
-                    p.connection.upload + (up * POLL.as_secs_f64()) as u64,
-                    p.connection.download + (down * POLL.as_secs_f64()) as u64,
-                )
-            });
+                    4_000 * i as u64 + (rate * 0.4) as u64,
+                    90_000 * i as u64 + (rate * 20.0) as u64,
+                ),
+                |p| {
+                    (
+                        p.connection.upload + (up * POLL.as_secs_f64()) as u64,
+                        p.connection.download + (down * POLL.as_secs_f64()) as u64,
+                    )
+                },
+            );
             let ip = host.parse::<std::net::IpAddr>().is_ok();
             Live {
                 connection: Connection {
