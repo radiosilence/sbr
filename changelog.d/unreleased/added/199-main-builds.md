@@ -1,0 +1,1 @@
+- **Builds from main for the Mac.** Each change to main, once its checks pass and its disk image is notarised, is published as a rolling prerelease that `brew install --cask radiosilence/tap/sbr@main` installs; the app says when a newer version is out under Settings › Updates and sbr › Check for Updates….
