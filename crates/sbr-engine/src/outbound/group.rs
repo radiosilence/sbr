@@ -81,6 +81,8 @@ pub struct GroupEnv {
     /// the leaf's own server, reached through the leaf.
     pub(crate) targets: OnceLock<HashMap<String, Destination>>,
     pub health: Health,
+    /// Scheduled data probes skip a leaf proven within this.
+    pub proof_ttl: Duration,
     handle: OnceLock<tokio::runtime::Handle>,
     shutdown: watch::Sender<bool>,
     /// The device sleeps (`Engine::sleep`): scheduled probing waits for it
@@ -112,6 +114,7 @@ impl GroupEnv {
             outbounds: OnceLock::new(),
             targets: OnceLock::new(),
             health: Health::default(),
+            proof_ttl: health::PROOF_TTL,
             handle: OnceLock::new(),
             shutdown: watch::channel(false).0,
             asleep: AtomicBool::new(false),
@@ -210,24 +213,7 @@ impl GroupEnv {
     }
 
     /// Measure one outbound and record it under its real (leaf) tag.
-    /// `url` overrides the URL-less handshake measurement. A successful
-    /// measurement starts a data probe in the background.
-    pub async fn probe(self: &Arc<Self>, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
-        let r = self.measure(o, url).await;
-        if r.is_ok() {
-            let leaf = real_leaf(o);
-            // Recently proven (by traffic or a probe) on a phone: skip it.
-            let proven = self
-                .health
-                .with(leaf.tag(), |h| h.proven_within(Instant::now(), health::PROOF_TTL));
-            if !proven {
-                let (env, url) = (self.clone(), url.cloned());
-                self.spawn(async move { env.check(leaf, url, false).await });
-            }
-        }
-        r
-    }
-
+    /// `url` overrides the URL-less handshake measurement.
     async fn measure(&self, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
         let tag = real_tag(o.as_ref());
         let r = match url {
@@ -368,7 +354,9 @@ impl GroupEnv {
     }
 
     /// Data-probe `leaf`. `claimed`: the caller already holds the record's
-    /// probe slot. Dropping the future mid-probe releases the slot.
+    /// probe slot; without it this is a scheduled probe, which a leaf proven
+    /// within `proof_ttl` skips. Dropping the future mid-probe releases the
+    /// slot.
     async fn check(self: &Arc<Self>, leaf: Arc<dyn Outbound>, url: Option<Url>, claimed: bool) {
         let tag = leaf.tag().to_owned();
         let target = match url {
@@ -380,7 +368,11 @@ impl GroupEnv {
                 .cloned()
                 .map(Target::Server),
         };
-        if !claimed && !self.health.with(&tag, Record::begin_probe) {
+        if !claimed
+            && !self
+                .health
+                .with(&tag, |r| r.begin_probe(Instant::now(), self.proof_ttl))
+        {
             return;
         }
         let Some(target) = target else {

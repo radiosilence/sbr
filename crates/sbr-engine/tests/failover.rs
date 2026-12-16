@@ -6,13 +6,15 @@ mod common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{bulk_echo, echo, port, socks_connect, start};
 use sbr_engine::Instance;
-use sbr_engine::fetch::{HttpClient, Target};
+use sbr_engine::fetch::{HttpClient, Target, Url};
 use sbr_engine::health::{Degraded, PROOF_BYTES, STALL, Verdict};
+use sbr_engine::outbound::GroupEnv;
+use sbr_engine::outbound::group::test_outbounds;
 use sbr_engine::sbr_core::Destination;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,6 +32,8 @@ const FREEZE_AT: usize = 16 * 1024;
 struct Censor {
     port: u16,
     mode: Arc<AtomicU8>,
+    /// Flows opened through it so far.
+    flows: Arc<AtomicUsize>,
 }
 
 impl Censor {
@@ -42,10 +46,12 @@ async fn censor(upstream: u16) -> Censor {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let mode = Arc::new(AtomicU8::new(PASS));
-    let m = mode.clone();
+    let flows = Arc::new(AtomicUsize::new(0));
+    let (m, f) = (mode.clone(), flows.clone());
     tokio::spawn(async move {
         loop {
             let (c, _) = l.accept().await.unwrap();
+            f.fetch_add(1, Ordering::SeqCst);
             let mode = m.load(Ordering::SeqCst);
             if mode == REFUSE {
                 #[allow(deprecated)] // Linger 0 is the point: drop sends RST.
@@ -60,7 +66,7 @@ async fn censor(upstream: u16) -> Censor {
             });
         }
     });
-    Censor { port, mode }
+    Censor { port, mode, flows }
 }
 
 async fn flow(mut c: TcpStream, mut s: TcpStream, mode: u8) -> std::io::Result<()> {
@@ -526,6 +532,33 @@ async fn data_probe_of_own_server_pipelines_past_the_threshold() {
         Verdict::Inconclusive
     );
     const { assert!(PROOF_BYTES > 100 * 120, "the limit above is below the threshold") };
+    i.shutdown();
+}
+
+/// On a phone, where `proof_ttl` is an hour, a round still measures a member
+/// that proved itself lately but pulls no second 64 KiB through it.
+#[tokio::test]
+async fn a_round_spares_a_proven_member_the_data_probe() {
+    let a = censor(connect_proxy(Duration::ZERO).await).await;
+    let i = start(&format!(
+        r#"{{"log":{{"level":"warn"}},"outbounds":[{{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}}]}}"#,
+        a.port
+    ))
+    .await;
+    let members = [i.engine.outbound("a").unwrap().clone()];
+    let url = Url::parse(&format!("http://127.0.0.1:{}/big", web().await)).unwrap();
+    let mut env = GroupEnv::default();
+    env.proof_ttl = Duration::from_secs(3600);
+    let env = Arc::new(env);
+    let round = async || {
+        let before = a.flows.load(Ordering::SeqCst);
+        test_outbounds(&env, &members, Some(&url), Duration::ZERO, true, &|| {}).await;
+        a.flows.load(Ordering::SeqCst) - before
+    };
+    assert_eq!(round().await, 2, "a delay probe and a data probe");
+    assert_eq!(round().await, 1, "proven: the delay probe alone");
+    env.network_changed();
+    assert_eq!(round().await, 2, "a new network has proved nothing");
     i.shutdown();
 }
 

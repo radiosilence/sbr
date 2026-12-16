@@ -1,0 +1,1 @@
+- **Phones skip the data probe for servers that proved themselves.** On iOS and tvOS each scheduled check pulled 64 KiB through every member of a `urltest`, where it should have skipped those that moved that much, or passed a probe, within the hour.

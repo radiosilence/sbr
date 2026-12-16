@@ -286,9 +286,10 @@ impl Record {
         true
     }
 
-    /// Claim the probe slot for a scheduled probe. False if one is running.
-    pub fn begin_probe(&mut self) -> bool {
-        if self.probing {
+    /// Claim the probe slot for a scheduled probe. False if one is running,
+    /// or if the leaf was proven within `ttl` and it would learn nothing new.
+    pub fn begin_probe(&mut self, now: Instant, ttl: Duration) -> bool {
+        if self.probing || self.proven_within(now, ttl) {
             return false;
         }
         self.probing = true;
@@ -746,14 +747,16 @@ mod tests {
 
         // A passed probe proves too; a degraded leaf never counts as proven.
         let mut r = Record::default();
-        assert!(r.begin_probe());
+        assert!(r.begin_probe(t, ttl));
         r.probe_done(t, Verdict::Pass);
         assert!(r.proven_within(t + S, ttl));
+        assert!(!r.begin_probe(t + S, ttl), "nothing to learn yet");
         for d in ["1", "2", "3"] {
             r.report(t + 2 * S, Signal::Reset, d, None);
         }
         assert!(r.degraded().is_some());
         assert!(!r.proven_within(t + 3 * S, ttl));
+        assert!(r.begin_probe(t + 3 * S, ttl), "only a probe readmits it");
 
         // After a long sleep the proofs' ages are unknown: forgotten, and a
         // degradation stays.
