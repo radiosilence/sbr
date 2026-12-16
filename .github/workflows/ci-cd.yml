@@ -69,6 +69,7 @@ jobs:
     outputs:
       release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
+      main_version: ${{ steps.check.outputs.main_version }}
       deps: ${{ steps.deps.outputs.deps }}
       cli: ${{ steps.deps.outputs.cli }}
     steps:
@@ -109,6 +110,10 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          # A build from main is a prerelease of the next patch, numbered by
+          # the run: 0.15.0 < 0.15.1-main.412 < 0.15.1.
+          IFS=. read -r major minor patch <<< "$version"
+          echo "main_version=$major.$minor.$((patch + 1))-main.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           echo "v$version: release=$release"
       # A pull request audits when it changes what is in the lockfile or how
       # cargo resolves or builds it, and also builds the Linux command line
@@ -608,7 +613,9 @@ jobs:
 
 
   # The Developer ID macOS app, signed and packaged as a disk image, and
-  # notarised by `notarise` once the release is out. Started by `make-room`
+  # notarised by `notarise` once the release is out. On a push to main that
+  # releases nothing it builds the macOS app alone, as the build from main
+  # that `main-build` publishes, versioned with `changes`' main_version. Started by `make-room`
   # rather than after `Checks`: it is the longest job in a release and
   # publishes nothing, so it builds while the checks run, and the publishing
   # waits for both. It builds the xcframework itself, from the `Apple` job's
@@ -619,7 +626,10 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 120
     needs: [changes, make-room]
-    if: ${{ !cancelled() && needs.make-room.result == 'success' }}
+    if: ${{ !cancelled() && (needs.make-room.result == 'success' || (github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.changes.outputs.release != 'true')) }}
+    env:
+      SBR_VERSION: ${{ needs.changes.outputs.release != 'true' && needs.changes.outputs.main_version || '' }}
+      SBR_ONLY_MACOS: ${{ needs.changes.outputs.release != 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable
@@ -665,6 +675,134 @@ jobs:
           path: apple/build/macos/sbr-*.dmg
           if-no-files-found: error
           retention-days: 7
+      - if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+  # Builds from main: one rolling prerelease, tagged `main-build` and titled
+  # with the build's version, whose disk image each build replaces, rather
+  # than a release per push burying the numbered ones. GitHub's
+  # `releases/latest` never names a prerelease, so the stable cask and the
+  # app on the stable channel do not see it. The app is sandboxed, so it
+  # installs nothing itself: it says a newer build is out, and the `sbr@main`
+  # cask, moved here with each build, installs it.
+  #
+  # Notarised as a release's image is, and published only once the checks
+  # pass. One at a time and only forward, by the run number in the version,
+  # so an older run finishing late never replaces a newer build. A newer push
+  # to main cancels this run as it does the rest, so the prerelease follows
+  # main once it rests long enough to build and notarise.
+  main-build:
+    name: Publish the build from main
+    runs-on: macos-latest
+    timeout-minutes: 300
+    needs: [changes, checks, macos-release]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.changes.outputs.release != 'true' && needs.checks.result == 'success' && needs.macos-release.result == 'success' }}
+    concurrency:
+      group: main-build
+      cancel-in-progress: false
+    env:
+      SBR_VERSION: ${{ needs.changes.outputs.main_version }}
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sbr-macos
+          path: apple/build/macos
+      - name: Check the release token
+        run: test -n "$GH_TOKEN" || { echo "::error::RELEASE_TOKEN is not set"; exit 1; }
+      - name: Stage the App Store Connect key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          test -n "$APPLE_API_KEY_P8" || { echo "::error::set the APPLE_API_* secrets"; exit 1; }
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: ./.github/actions/developer-id
+        with:
+          certificate-p12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      - run: apple/macos-release.sh notarise-dmg
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - name: Publish
+        id: publish
+        run: |
+          set -euo pipefail
+          dmg="apple/build/macos/sbr-$SBR_VERSION.dmg"
+          run=${SBR_VERSION##*.}
+          # Only a 404 means there is no build from main yet.
+          title=
+          if ! out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/main-build" --jq .name 2>&1); then
+            if [[ "$out" != *"HTTP 404"* ]]; then
+              echo "::error::cannot read the main prerelease: $out"
+              exit 1
+            fi
+          else
+            title=$out
+          fi
+          if [[ "$title" == *-main.* ]] && [ "${title##*.}" -ge "$run" ]; then
+            echo "main-build already holds $title, not older than $SBR_VERSION"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          notes="Built from ${GITHUB_SHA::10} on main, ahead of the releases."
+          if [ -z "$title" ]; then
+            gh release create main-build "$dmg" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --target "$GITHUB_SHA" --title "$SBR_VERSION" --notes "$notes"
+          else
+            gh release upload main-build "$dmg" --repo "$GITHUB_REPOSITORY" --clobber
+            # The image is named by version, so the last build's is taken off.
+            gh release view main-build --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+              while read -r asset; do
+                if [ "$asset" != "sbr-$SBR_VERSION.dmg" ]; then
+                  gh release delete-asset main-build "$asset" --repo "$GITHUB_REPOSITORY" --yes
+                fi
+              done
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/main-build" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release edit main-build --repo "$GITHUB_REPOSITORY" --prerelease --title "$SBR_VERSION" --notes "$notes"
+          fi
+          echo "published=true" >> "$GITHUB_OUTPUT"
+      # The image is named by version, so the cask moves with each build.
+      - name: The sbr@main cask
+        if: steps.publish.outputs.published == 'true'
+        run: |
+          set -euo pipefail
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/radiosilence/homebrew-tap.git" "$RUNNER_TEMP/tap"
+          sha=$(shasum -a 256 "apple/build/macos/sbr-$SBR_VERSION.dmg" | awk '{print $1}')
+          cd "$RUNNER_TEMP/tap"
+          mkdir -p Casks
+          cat > "Casks/sbr@main.rb" <<CASK
+          cask "sbr@main" do
+            version "${SBR_VERSION}"
+            sha256 "${sha}"
+
+            url "https://github.com/radiosilence/sbr/releases/download/main-build/sbr-#{version}.dmg"
+            name "sbr"
+            desc "Proxy client compatible with sing-box configurations, built from main"
+            homepage "https://sbr.blit.cc"
+
+            conflicts_with cask: "sbr"
+            depends_on macos: :tahoe
+
+            app "sbr.app"
+
+            zap trash: [
+              "~/Library/Containers/cc.blit.sbr.mac",
+              "~/Library/Group Containers/2256Q92VF2.cc.blit.sbr",
+            ]
+          end
+          CASK
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "Update sbr@main to ${SBR_VERSION}"
+          git push
       - if: always()
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8"
@@ -944,6 +1082,7 @@ jobs:
             desc "Proxy client compatible with sing-box configurations"
             homepage "https://sbr.blit.cc"
 
+            conflicts_with cask: "sbr@main"
             depends_on macos: :tahoe
 
             app "sbr.app"
