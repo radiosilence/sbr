@@ -181,7 +181,7 @@ impl Render for TunnelPage {
             .child(toolbar)
             // The rest of the height under the toolbar, not the whole of it,
             // which would run its foot under the tab strip.
-            .child(ScrollArea::new("tunnel", content).shrinks())
+            .child(ScrollArea::new("tunnel", content).shrinks().gives())
     }
 }
 
