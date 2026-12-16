@@ -278,13 +278,19 @@ async fn until<F: AsyncFn() -> bool>(limit: Duration, f: F) -> Option<Duration> 
 /// Group `auto` over `a` (behind a censor, fast) and `b` (slower), probing a
 /// local URL; waits until `a` is selected.
 async fn setup() -> (Instance, Censor) {
+    setup_under("").await
+}
+
+/// [`setup`] with the outbounds in `first` listed before `auto`, so that the
+/// first of them takes the traffic.
+async fn setup_under(first: &str) -> (Instance, Censor) {
     let web = web().await;
     let a = censor(connect_proxy(Duration::ZERO).await).await;
     let b = connect_proxy(Duration::from_millis(150)).await;
     let cfg = format!(
         r#"{{"log":{{"level":"warn"}},
         "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
-        "outbounds":[
+        "outbounds":[{first}
             {{"type":"urltest","tag":"auto","outbounds":["a","b"],"url":"http://127.0.0.1:{web}/big","interval":"10m"}},
             {{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}},
             {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}]}}"#,
@@ -379,6 +385,42 @@ async fn freeze_mid_transfer_is_detected_and_switched() {
         .unwrap();
     assert!(got < FREEZE_AT, "{got}");
     works_through_b(&i).await;
+    i.shutdown();
+}
+
+/// Traffic through an outbound whose `detour` is the group: the member that
+/// froze is found out, the outbound itself is not blamed, and what a
+/// connection moves proves the member that carried it.
+#[tokio::test]
+async fn freeze_under_a_detour_is_traced_to_the_member() {
+    let exit = connect_proxy(Duration::ZERO).await;
+    let (i, a) = setup_under(&format!(
+        r#"{{"type":"http","tag":"exit","server":"127.0.0.1","server_port":{exit},"detour":"auto"}},"#
+    ))
+    .await;
+    a.set(FREEZE);
+    let records = tls_records().await;
+    let mut c = socks_connect(port(&i, "in"), records).await;
+    c.write_all(b"g").await.unwrap();
+    let reader = tokio::spawn(drain(c));
+
+    let bound = STALL + sbr_engine::fetch::PROBE_GAP + Duration::from_secs(6);
+    let (t, d) = degraded(&i, bound).await;
+    assert!(t.is_some(), "freeze not detected within {bound:?}");
+    assert_eq!(d.unwrap().reason.as_str(), "frozen");
+    assert!(i.engine.groups().degraded("exit").is_none());
+    assert_eq!(now(&i, "auto"), "b");
+
+    let env = i.engine.groups();
+    let proven = |tag| {
+        env.health
+            .with(tag, |r| r.proven_within(Instant::now(), Duration::from_secs(60)))
+    };
+    env.health.forget_proofs();
+    bulk_echo(socks_connect(port(&i, "in"), echo().await).await, 1 << 20).await;
+    let both = until(Duration::from_secs(2), async || proven("exit") && proven("b")).await;
+    assert!(both.is_some(), "b carried it there");
+    reader.abort();
     i.shutdown();
 }
 
@@ -557,6 +599,10 @@ async fn a_round_spares_a_proven_member_the_data_probe() {
     };
     assert_eq!(round().await, 2, "a delay probe and a data probe");
     assert_eq!(round().await, 1, "proven: the delay probe alone");
+    a.set(REFUSE);
+    assert_eq!(round().await, 1, "down");
+    a.set(PASS);
+    assert_eq!(round().await, 2, "back, which says nothing about how");
     env.network_changed();
     assert_eq!(round().await, 2, "a new network has proved nothing");
     i.shutdown();

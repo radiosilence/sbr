@@ -25,7 +25,7 @@ mod wireguard;
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use sbr_config::{Dial, DomainResolver, Outbound as OutboundConfig, OutboundKind};
 use sbr_core::dial::{self, DialOptions};
@@ -137,6 +137,7 @@ pub fn build_all(configs: &[OutboundConfig], ctx: &BuildContext) -> Result<Vec<A
         built: vec![None; configs.len()],
         visiting: vec![false; configs.len()],
         servers: HashMap::new(),
+        detours: HashMap::new(),
         urltests: HashMap::new(),
         current: None,
     };
@@ -144,6 +145,7 @@ pub fn build_all(configs: &[OutboundConfig], ctx: &BuildContext) -> Result<Vec<A
         b.build(i)?;
     }
     let _ = ctx.groups.servers.set(b.servers);
+    let _ = ctx.groups.detours.set(b.detours);
     let _ = ctx.groups.urltests.set(b.urltests);
     let _ = ctx.groups.outbounds.set(
         configs
@@ -169,6 +171,7 @@ struct Builder<'a> {
     visiting: Vec<bool>,
     /// Leaf tag → how to reach its own server (URL-less urltest probes).
     servers: HashMap<String, (Upstream, Destination)>,
+    detours: HashMap<String, Weak<dyn Outbound>>,
     urltests: HashMap<String, Arc<UrlTest>>,
     /// The outbound being built, whose tag DNS rules may match.
     current: Option<usize>,
@@ -257,6 +260,9 @@ impl Builder<'_> {
             None => None,
         };
         let tag = self.current.map(|i| self.configs[i].tag.as_str());
+        if let (Some(t), Some(o)) = (tag, &detour) {
+            self.detours.insert(t.to_owned(), Arc::downgrade(o));
+        }
         let ctx = BuildContext {
             dns: self.ctx.dns_for(tag, d),
             default_resolver: None,

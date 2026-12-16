@@ -80,6 +80,8 @@ pub struct GroupEnv {
     /// What a data probe through each leaf fetches when no `url` applies:
     /// the leaf's own server, reached through the leaf.
     pub(crate) targets: OnceLock<HashMap<String, Destination>>,
+    /// The `detour` of each leaf that has one.
+    pub(crate) detours: OnceLock<HashMap<String, Weak<dyn Outbound>>>,
     pub health: Health,
     /// Scheduled data probes skip a leaf proven within this
     /// ([`health::PROOF_TTL`]).
@@ -114,6 +116,7 @@ impl GroupEnv {
             urltests: OnceLock::new(),
             outbounds: OnceLock::new(),
             targets: OnceLock::new(),
+            detours: OnceLock::new(),
             health: Health::default(),
             proof_ttl: health::PROOF_TTL,
             handle: OnceLock::new(),
@@ -238,6 +241,8 @@ impl GroupEnv {
             Err(e) => {
                 debug!(outbound = %tag, error = %e, "unavailable");
                 self.forget(&tag);
+                // Nor does what it carried before say how it comes back.
+                self.health.with(&tag, |r| r.forget_proof(Instant::now()));
             }
         }
         r
@@ -290,6 +295,22 @@ impl GroupEnv {
         self.outbounds.get()?.get(tag)?.upgrade()
     }
 
+    /// The leaves that carry `leaf`'s connections to its server: the one its
+    /// `detour` selects now, that one's in turn, and so on.
+    pub(crate) fn carriers(&self, leaf: &str) -> Vec<Arc<str>> {
+        let mut carriers: Vec<Arc<str>> = Vec::new();
+        // Ends: the builder refuses a cycle of detours and groups.
+        while let Some(o) = self
+            .detours
+            .get()
+            .and_then(|m| m.get(carriers.last().map_or(leaf, |t| t)))
+            .and_then(Weak::upgrade)
+        {
+            carriers.push(real_tag(o.as_ref()).into());
+        }
+        carriers
+    }
+
     /// Why `tag` (a leaf) is out of selection, if it is.
     pub fn degraded(&self, tag: &str) -> Option<Degraded> {
         self.health.degraded(tag)
@@ -340,16 +361,49 @@ impl GroupEnv {
         }
     }
 
+    /// [`Self::report`], for a connection on `leaf` that `carriers` took to
+    /// its server. From here a fault in one of them looks like one beyond it,
+    /// so they are not counted as failing: a data probe of each tells.
+    pub(crate) fn suspect(
+        self: &Arc<Self>,
+        leaf: &str,
+        carriers: &[Arc<str>],
+        signal: Signal,
+        dest: &Destination,
+        conn: Option<u64>,
+    ) {
+        self.report(leaf, signal, dest, conn);
+        for c in carriers {
+            if !self.containing(c).is_empty() {
+                self.report(c, Signal::Waiting, dest, conn);
+            }
+        }
+    }
+
     /// A stalled connection on `leaf` started receiving again.
     pub(crate) fn retract(&self, leaf: &str, conn: u64) {
         self.health.with(leaf, |r| r.retract(conn));
     }
 
-    /// A relay on `leaf`, whose connection was dialed at `opened`, ended.
-    pub(crate) fn finished(self: &Arc<Self>, leaf: &str, conn: &Conn, dest: &Destination, opened: Instant) {
+    /// A relay on `leaf`, dialed at `opened` and taken there by `carriers`,
+    /// ended.
+    pub(crate) fn finished(
+        self: &Arc<Self>,
+        leaf: &str,
+        carriers: &[Arc<str>],
+        conn: &Conn,
+        dest: &Destination,
+        opened: Instant,
+    ) {
         match health::finish(conn) {
-            Some(Finish::Proven) => self.health.with(leaf, |r| r.success(Instant::now(), opened)),
-            Some(Finish::Failed(s)) => self.report(leaf, s, dest, Some(conn.id)),
+            Some(Finish::Proven) => {
+                let now = Instant::now();
+                self.health.with(leaf, |r| r.success(now, opened));
+                for c in carriers {
+                    self.health.with(c, |r| r.success(now, opened));
+                }
+            }
+            Some(Finish::Failed(s)) => self.suspect(leaf, carriers, s, dest, Some(conn.id)),
             None => {}
         }
     }
