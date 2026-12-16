@@ -53,7 +53,9 @@ if ! xcodebuild archive \
   -destination "generic/platform=$destination" \
   -archivePath "$out/sbr.xcarchive" \
   CURRENT_PROJECT_VERSION="$build" > "$out/archive.log" 2>&1; then
-  grep -E 'error:|warning: .*(sign|provision)' "$out/archive.log" || tail -n 60 "$out/archive.log"
+  # The linker names what is missing on lines that do not say "error:".
+  grep -E 'error:|warning: .*(sign|provision)|^(ld|Undefined symbols|duplicate symbol)|", referenced from:' "$out/archive.log" \
+    || tail -n 60 "$out/archive.log"
   exit 1
 fi
 

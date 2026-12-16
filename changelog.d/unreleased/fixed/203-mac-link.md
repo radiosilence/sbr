@@ -1,0 +1,1 @@
+- **The Mac app links again.** It lists SystemConfiguration, which the updater reads the system proxy settings through, and a failed archive now prints which symbols the linker could not find.
