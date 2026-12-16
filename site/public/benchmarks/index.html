@@ -330,7 +330,7 @@
 </figure>
 <!-- /chart -->
 <p>On the padded path sbr is 5–20% faster and uses 15–49% less CPU per GB. With TLS inside the tunnel, where Vision copies directly, the two are level. The rows with TLS inside the tunnel vary widely between rounds for both clients.</p>
-<p>The comparison uses Xray's TLS + Vision inbound because sing-box cannot connect to its REALITY inbound: sing-box removes X25519MLKEM768 from its REALITY ClientHello, which XTLS REALITY servers have refused since 2026-09-08. Over REALITY + Vision, sbr reached 8.9–9.3 Gbit/s up and 8.4–8.5 Gbit/s down in the same run.</p>
+<p>The comparison uses Xray's TLS + Vision inbound because sing-box 1.14.4 cannot connect to its REALITY inbound: it removes X25519MLKEM768 from its REALITY ClientHello, which XTLS REALITY servers have refused since 2026-09-08. 1.14.5 stopped removing it. Over REALITY + Vision, sbr reached 8.9–9.3 Gbit/s up and 8.4–8.5 Gbit/s down in the same run.</p>
 
 <h2>hysteria2 against apernet hysteria, macos</h2>
 <p class="fine">Same machine and rounds, apernet hysteria 2.13.0 with Salamander.</p>

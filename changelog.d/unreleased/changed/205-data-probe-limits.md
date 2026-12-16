@@ -1,0 +1,1 @@
+- **What the data probe does not catch.** The docs now say that it measures the download only and draws no conclusion from a path that goes silent before the first response byte, as under the six to ten packets Iran allows a flow. A `urltest` with a `url` notices that one in its delay probe.

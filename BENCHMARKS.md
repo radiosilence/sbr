@@ -191,9 +191,9 @@ hysteria2 rows are from 49331a3, the rest from 61c5b99.
 | hysteria2 (salamander), up | 1.31–1.38, 7.40–7.68 | 1.08–1.11, 13.52–13.75 |
 | hysteria2 (salamander), down | 0.84–0.85, 13.31–13.47 | 0.87–0.89, 21.05–21.52 |
 
-- sing-box strips X25519MLKEM768 from its REALITY ClientHello, which
+- sing-box 1.14.4 strips X25519MLKEM768 from its REALITY ClientHello, which
   XTLS/REALITY servers have refused since 2026-09-08, so it cannot use the
-  REALITY inbound at all. The TLS + Vision inbound (same Vision path, pinned
+  REALITY inbound at all; 1.14.5 stopped stripping it. The TLS + Vision inbound (same Vision path, pinned
   certificate) is where the two clients compare.
 - Vision: sbr is 5–20% faster on the padded path at 15–49% less CPU per GB;
   with TLS inside (direct copy) the two are level.
