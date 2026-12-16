@@ -116,11 +116,11 @@ jobs:
           echo "main_version=$major.$minor.$((patch + 1))-main.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           echo "v$version: release=$release"
       # A pull request audits when it changes what is in the lockfile or how
-      # cargo resolves or builds it, and also builds the Linux command line
-      # and the OpenWrt packages when it changes a crate or the packaging:
-      # the static musl builds are the only ones that compile for musl, whose
-      # libc types differ from glibc's. Its diff is against its base, the
-      # merge commit's first parent. Main and a manual run do everything every
+      # cargo resolves or builds it, and builds nothing: it is for review, and
+      # main is where a change is tested (koan's STANDARD §16), so the static
+      # musl command line and the OpenWrt packages, the only builds for musl,
+      # whose libc types differ from glibc's, are checked on main. Its diff is
+      # against its base, the merge commit's first parent. Main and a manual run do everything every
       # time: a new advisory can land on any day without a change here, and a
       # release attaches what its own run built. A diff that cannot be worked
       # out does everything. Steps run under `bash -eo pipefail`, so each grep
@@ -131,12 +131,11 @@ jobs:
         run: |
           deps=true
           cli=true
-          if [ "$EVENT" = pull_request ] && files=$(git diff --name-only HEAD^1 HEAD); then
-            if ! printf '%s\n' "$files" | grep -E '(^|/)Cargo\.lock$|(^|/)Cargo\.toml$|^\.cargo/|^\.github/' > /dev/null; then
+          if [ "$EVENT" = pull_request ]; then
+            cli=false
+            if files=$(git diff --name-only HEAD^1 HEAD) \
+              && ! printf '%s\n' "$files" | grep -E '(^|/)Cargo\.lock$|(^|/)Cargo\.toml$|^\.cargo/|^\.github/' > /dev/null; then
               deps=false
-              if ! printf '%s\n' "$files" | grep -E '^crates/|^openwrt/' > /dev/null; then
-                cli=false
-              fi
             fi
           fi
           echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
@@ -228,16 +227,15 @@ jobs:
   # `Release (macOS)` builds the xcframework TestFlight takes, so the release
   # holds one macOS runner while the checks run rather than two.
   #
-  # The owner's own pull requests skip it too: they are merged once reviewed
-  # and tested on main, whose run builds this anyway (CLAUDE.md), and the few
-  # macOS runners are better spent on main's TestFlight builds. Anyone
-  # else's pull request runs it.
+  # No pull request runs it: a pull request is for review and main is where
+  # a change is tested (koan's STANDARD §16), and a pull request holding one
+  # of the few macOS runners queues main's TestFlight builds behind it.
   apple:
     name: Apple
     runs-on: xcode-27
     timeout-minutes: 150
     needs: changes
-    if: ${{ !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true') && !(github.event_name == 'pull_request' && github.event.pull_request.author_association == 'OWNER') }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.release != 'true' }}
     env:
       # The app has no Catalyst target; the slices build for nothing.
       SBR_SKIP_CATALYST: "1"

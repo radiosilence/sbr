@@ -4,13 +4,12 @@ name: Mac test build
 # Mac app or its system extension on a real Mac before it is released. A
 # system extension loads only from a notarised Developer ID app, which needs
 # Xcode and the Developer ID certificate: both are here, and the tester
-# downloads only the app. It runs for pull requests labelled `mac-test-build`,
-# again on each push to them, and on demand; it releases nothing. The app is
-# the run's artifact: `gh run download <run> -n sbr-macos-test`.
+# downloads only the app. It runs only on demand, against a branch
+# (`gh workflow run mac-test.yml --ref <branch>`), since no pull request takes
+# a macOS runner by itself (koan's STANDARD §16); most changes are tried from
+# main's build instead. It releases nothing. The app is the run's artifact:
+# `gh run download <run> -n sbr-macos-test`.
 on:
-  pull_request:
-    branches: [main]
-    types: [labeled, opened, reopened, synchronize]
   workflow_dispatch:
 
 permissions:
@@ -19,15 +18,8 @@ permissions:
 jobs:
   build:
     name: Mac test build
-    # Another label being added is no reason to build again.
-    if: >-
-      github.event_name == 'workflow_dispatch'
-      || (github.event.action == 'labeled' && github.event.label.name == 'mac-test-build')
-      || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'mac-test-build'))
-    # On the job rather than the workflow: a run whose job is skipped, as
-    # one for another label is, then never cancels a build under way.
     concurrency:
-      group: mac-test-${{ github.event.pull_request.number || github.ref }}
+      group: mac-test-${{ github.ref }}
       cancel-in-progress: true
     runs-on: xcode-27
     timeout-minutes: 120

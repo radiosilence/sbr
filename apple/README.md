@@ -498,21 +498,16 @@ enough) and notarises and staples a remade image around it; the job replaces
 the release's copy with that one, and writes `Casks/sbr.rb` in radiosilence/homebrew-tap. See the root README's "Releases".
 
 `.github/workflows/mac-test.yml`, the **Mac test build**, makes a signed and
-notarised `sbr.app` from a pull request without releasing anything. A system
+notarised `sbr.app` from a branch without releasing anything. A system
 extension loads only from a notarised Developer ID app, so this is how a change
-to the Mac app or its extension is tried on a Mac that has no Xcode. It runs
-when a pull request gets the `mac-test-build` label, on each later push to it,
-and by hand. It builds the macOS slices alone (`SBR_ONLY_MACOS=1`), then
+to the Mac app or its extension is tried on a Mac before it merges. It runs only
+by hand (`gh workflow run mac-test.yml --ref <branch>`), since no pull request
+takes a macOS runner by itself; a merged change is tried from the build from
+main (`sbr@main`). It builds the macOS slices alone (`SBR_ONLY_MACOS=1`), then
 `apple/macos-release.sh build` and `notarise-app`, which notarises and staples
 the app by itself, and uploads `sbr.app.zip` as the run's `sbr-macos-test`
-artifact for 14 days: `gh run download <run> -n sbr-macos-test`. A newer push
-cancels a build under way; its concurrency group is on the job, so a run
-started by some other label, whose job is skipped, cancels nothing. Pull
-requests from forks get no secrets, so it cannot sign theirs. Closing or
-merging a pull request cancels its runs, this build included
-(`cancel-closed-pr.yml`), and sbr's changes merge as soon as they are reviewed,
-so a merged change's build comes from main instead:
-`gh workflow run mac-test.yml --ref main`.
+artifact for 14 days: `gh run download <run> -n sbr-macos-test`. A newer run
+on the same branch cancels one under way.
 
 These jobs use these repository secrets, the same names kōan uses:
 
