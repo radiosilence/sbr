@@ -76,7 +76,7 @@ pub fn page(toolbar: Toolbar, id: &'static str, content: Div) -> Div {
         .child(toolbar)
         // The rest of the height under the toolbar, not the whole of it,
         // which would run its foot under what stands below the page.
-        .child(koan_kit::components::ScrollArea::new(id, content).shrinks())
+        .child(koan_kit::components::ScrollArea::new(id, content).shrinks().gives())
 }
 
 /// A page's column of sections, on the kit's page margin.

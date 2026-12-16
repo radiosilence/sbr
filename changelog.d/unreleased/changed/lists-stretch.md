@@ -1,0 +1,1 @@
+- **Pages and sheets stretch at their ends.** In the app, one pulled past its first or last line by a finger or a trackpad stretches and springs back, where it stopped dead.

@@ -101,7 +101,7 @@ impl Render for SettingsPage {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(Form::new("settings").sections(sections).build(&look).shrinks())
+            .child(Form::new("settings").sections(sections).build(&look).shrinks().gives())
     }
 }
 
