@@ -4,7 +4,7 @@
 
 use koan_kit::app::*;
 use koan_kit::components::sheet::{self, Layer};
-use koan_kit::components::{Clear, TabStrip, system_insets};
+use koan_kit::components::{Frost, TabStrip, bar_probe, page_shown};
 use koan_kit::theme::wash::{Sleeve, Wash, WindowWash};
 use koan_kit::theme::{Icon, KoanTheme, Look};
 
@@ -228,10 +228,11 @@ impl Render for Shell {
                 })
             });
         }
-        // On a phone, as koan-gui's shell: the page clears the status bar
-        // and the notch, and the tab bar's surface runs on under the home
-        // indicator. A desktop window has no insets.
-        let insets = system_insets(Clear::System, window);
+        page_shown(self.tab.title(), window, cx);
+        // On a phone, as koan-gui's shell: the page scrolls under the status
+        // bar, which is frosted while it does, and the tab bar's surface runs
+        // on under the home indicator. A desktop window has no insets.
+        let insets = crate::ui::insets(window);
         let foot = if crate::ui::phone() {
             look.palette.surface.hsla()
         } else {
@@ -249,10 +250,21 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .pt(insets.top)
             .pl(insets.left)
             .pr(insets.right)
             .child(div().flex_1().min_h_0().overflow_hidden().child(page))
+            .when(crate::ui::phone(), |shell| {
+                shell.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(insets.top)
+                        .child(Frost::bar())
+                        .child(bar_probe()),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()

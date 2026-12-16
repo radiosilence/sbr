@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use koan_kit::app::*;
-use koan_kit::components::{Button, ButtonKind, Meter, ScrollArea, SectionHeading};
+use koan_kit::components::{Button, ButtonKind, Meter, SectionHeading};
 use koan_kit::raw::{Hsla, px};
 use koan_kit::theme::{Look, Space, Tone, TypeRole, label};
 
@@ -174,14 +174,7 @@ impl Render for TunnelPage {
             content = content.child(self.group(g, testing, &open, &this, narrow, &look));
         }
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(toolbar)
-            // The rest of the height under the toolbar, not the whole of it,
-            // which would run its foot under the tab strip.
-            .child(ScrollArea::new("tunnel", content).shrinks().gives())
+        crate::ui::page(toolbar, "tunnel", content)
     }
 }
 
