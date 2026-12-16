@@ -267,11 +267,12 @@ pub fn run() {
             dock::show(false);
             menubar::install(&models, cx);
             control::install(&models, cx);
-            koan_kit::menu_bar::MenuBar::new("sbr")
-                .version(update::VERSION)
-                .updates()
-                .settings()
-                .install(cx);
+            let mut menus = koan_kit::menu_bar::MenuBar::new("sbr").version(update::VERSION);
+            // The store updates its copies, so they offer no check.
+            if !update::from_store() {
+                menus = menus.updates();
+            }
+            menus.settings().install(cx);
             update::init(cx);
             // Answered once GPUI hands back the window the action came
             // through, which `open_window` brings to the front.

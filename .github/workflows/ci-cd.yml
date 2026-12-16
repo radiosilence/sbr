@@ -756,13 +756,6 @@ jobs:
               --target "$GITHUB_SHA" --title "$SBR_VERSION" --notes "$notes"
           else
             gh release upload main-build "$dmg" --repo "$GITHUB_REPOSITORY" --clobber
-            # The image is named by version, so the last build's is taken off.
-            gh release view main-build --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
-              while read -r asset; do
-                if [ "$asset" != "sbr-$SBR_VERSION.dmg" ]; then
-                  gh release delete-asset main-build "$asset" --repo "$GITHUB_REPOSITORY" --yes
-                fi
-              done
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/main-build" -f sha="$GITHUB_SHA" -F force=true >/dev/null
             gh release edit main-build --repo "$GITHUB_REPOSITORY" --prerelease --title "$SBR_VERSION" --notes "$notes"
           fi
@@ -802,7 +795,24 @@ jobs:
           git add -A
           git diff --cached --quiet && exit 0
           git commit -m "Update sbr@main to ${SBR_VERSION}"
-          git push
+          # Other repositories push to the tap too.
+          for _ in 1 2 3; do
+            git push && exit 0
+            git pull --rebase
+          done
+          exit 1
+      # The image is named by version, so the last build's is taken off, once
+      # the cask no longer names it.
+      - name: Take off the previous image
+        if: steps.publish.outputs.published == 'true'
+        run: |
+          set -euo pipefail
+          gh release view main-build --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+            while read -r asset; do
+              if [ "$asset" != "sbr-$SBR_VERSION.dmg" ]; then
+                gh release delete-asset main-build "$asset" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done
       - if: always()
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8"

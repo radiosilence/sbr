@@ -31,7 +31,7 @@ fn off() -> PathBuf {
 }
 
 /// Whether the store installed this copy: its receipt is in the bundle.
-fn from_store() -> bool {
+pub fn from_store() -> bool {
     std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.parent()?.join("_MASReceipt/receipt")))
@@ -50,27 +50,39 @@ pub fn init(cx: &mut App) {
             build: env!("SBR_BUILD"),
             dmg: "sbr-{version}.dmg",
             appimage: "",
-            casks: &[
-                Cask {
-                    token: "sbr",
-                    upgrade: "brew upgrade --cask radiosilence/tap/sbr",
-                },
-                Cask {
-                    token: "sbr@main",
-                    upgrade: "brew upgrade --cask radiosilence/tap/sbr@main",
-                },
-            ],
+            // A sandboxed copy is told the first cask's command, so a build
+            // from main names its own cask first.
+            casks: if VERSION.contains("-main.") {
+                &[MAIN, STABLE]
+            } else {
+                &[STABLE, MAIN]
+            },
             cache: library().join("Caches/sbr"),
             state: state(),
             window: |cx| cx.try_global::<crate::AppModels>().and_then(|m| m.1),
-            // sbr has no line to say a thing in passing; the settings tab
-            // shows what the check found.
-            notice: |_, cx| crate::open_tab(crate::shell::Tab::Settings, cx),
+            // sbr has no line to say a thing in passing, and lives in the
+            // menu bar: with its window open the settings tab shows what the
+            // check found, and with it closed nothing is opened unasked.
+            notice: |_, cx| {
+                if cx.try_global::<crate::AppModels>().is_some_and(|m| m.1.is_some()) {
+                    crate::open_tab(crate::shell::Tab::Settings, cx)
+                }
+            },
         },
         cx,
     );
     update::follow(prefs(), cx);
 }
+
+const STABLE: Cask = Cask {
+    token: "sbr",
+    upgrade: "brew upgrade --cask radiosilence/tap/sbr",
+};
+
+const MAIN: Cask = Cask {
+    token: "sbr@main",
+    upgrade: "brew upgrade --cask radiosilence/tap/sbr@main",
+};
 
 pub fn prefs() -> Prefs {
     Prefs {
