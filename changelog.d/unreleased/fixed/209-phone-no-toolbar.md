@@ -1,0 +1,1 @@
+- **No blank strip at the top of the iPhone app.** Every page sat under an empty toolbar, which left a gap below the clock and cut pages off as they scrolled. Pages now start there and scroll under the status bar, which blurs what passes behind it.
