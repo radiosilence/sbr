@@ -55,10 +55,9 @@ pub fn init(cx: &mut App) {
                     token: "sbr",
                     upgrade: "brew upgrade --cask radiosilence/tap/sbr",
                 },
-                // `version :latest`, which only --greedy upgrades.
                 Cask {
                     token: "sbr@main",
-                    upgrade: "brew upgrade --cask --greedy radiosilence/tap/sbr@main",
+                    upgrade: "brew upgrade --cask radiosilence/tap/sbr@main",
                 },
             ],
             cache: library().join("Caches/sbr"),
