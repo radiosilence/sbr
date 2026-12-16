@@ -182,6 +182,7 @@ impl Engine {
                 let dest = options.apply(&meta.destination);
                 debug!(inbound = %meta.inbound, dest = %meta.destination, domain = meta.sniffed_domain.as_deref().unwrap_or(""), outbound = out.tag(), "route");
                 let opened = Instant::now();
+                let dialed = self.chain(outbound).first().cloned();
                 let connected = tokio::time::timeout(CONNECT_DEADLINE, out.connect(&dest))
                     .await
                     .unwrap_or_else(|_| {
@@ -209,6 +210,9 @@ impl Engine {
                         let (reg, cancelled) = self.tracker.register(meta.clone(), self.chain(outbound), matched);
                         let conn = &reg.conn;
                         let leaf = conn.chain.first().cloned().unwrap_or_else(|| out.tag().into());
+                        // A group that switched during the connect leaves it
+                        // open which member carried the connection.
+                        let opened = (dialed.as_ref() == Some(&leaf)).then_some(opened);
                         let client = crate::track::Counted { inner: client, conn };
                         let remote = health::Observed::new(remote, &conn.activity);
                         let watch = health::watch(conn, |w| match w {

@@ -224,7 +224,7 @@ impl GroupEnv {
                 match leaf.probe_rtt() {
                     Some(rtt) => tokio::time::timeout(crate::fetch::TIMEOUT, rtt)
                         .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "probe timed out"))?
+                        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "probe timed out")))
                         .map(|d| d.as_millis().clamp(1, u16::MAX as u128) as u16),
                     None => self.handshake(leaf.tag()).await,
                 }
@@ -347,8 +347,9 @@ impl GroupEnv {
         self.health.with(leaf, |r| r.retract(conn));
     }
 
-    /// A relay on `leaf`, whose connection was dialed at `opened`, ended.
-    pub(crate) fn finished(self: &Arc<Self>, leaf: &str, conn: &Conn, dest: &Destination, opened: Instant) {
+    /// A relay on `leaf` ended. `opened` is when its connection was dialed,
+    /// if it is certain that `leaf` carried it.
+    pub(crate) fn finished(self: &Arc<Self>, leaf: &str, conn: &Conn, dest: &Destination, opened: Option<Instant>) {
         match health::finish(conn) {
             Some(Finish::Proven) => self.health.with(leaf, |r| r.success(Instant::now(), opened)),
             Some(Finish::Failed(s)) => self.report(leaf, s, dest, Some(conn.id)),

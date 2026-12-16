@@ -354,15 +354,18 @@ impl Record {
         }
     }
 
-    /// A connection opened at `opened` moved [`PROOF_BYTES`] downstream.
-    pub fn success(&mut self, now: Instant, opened: Instant) {
+    /// A connection moved [`PROOF_BYTES`] downstream. It proves the leaf if
+    /// `opened` says when it was opened.
+    pub fn success(&mut self, now: Instant, opened: Option<Instant>) {
         // Connections opened before the demotion still finish; they don't
         // speak for new ones (port-443 policing kills later flows only).
         if self.degraded.is_none() {
             self.events.clear();
             self.strikes = 0;
             self.last_carried = Some(now);
-            self.prove(opened);
+            if let Some(opened) = opened {
+                self.prove(opened);
+            }
         }
     }
 
@@ -777,15 +780,17 @@ mod tests {
         let ttl = Duration::from_secs(3600);
         let mut r = Record::default();
         assert!(!r.proven_within(t, ttl), "never proven");
-        r.success(t, t);
+        r.success(t, None);
+        assert!(!r.proven_within(t, ttl), "another leaf may have carried it");
+        r.success(t, Some(t));
         assert!(!r.begin_probe(t + 10 * S, ttl), "nothing to learn yet");
         assert!(!r.proven_within(t + ttl, ttl), "proof expires");
         assert!(!r.proven_within(t + S, Duration::ZERO), "a zero ttl spares nothing");
         // A long download that ends now was let through when it started.
-        r.success(t + ttl, t + S);
+        r.success(t + ttl, Some(t + S));
         assert!(r.proven_within(t + ttl, ttl));
         assert!(!r.proven_within(t + ttl + S, ttl));
-        r.success(t + ttl, t);
+        r.success(t + ttl, Some(t));
         assert!(r.proven_within(t + ttl, ttl), "an older one takes nothing back");
     }
 
@@ -805,9 +810,9 @@ mod tests {
         // Back on no evidence, and a connection that lasted from before the
         // demotion is none either.
         assert!(!r.proven_within(retry, ttl));
-        r.success(retry, t + S);
+        r.success(retry, Some(t + S));
         assert!(!r.proven_within(retry, ttl));
-        r.success(retry + S, retry);
+        r.success(retry + S, Some(retry));
         assert!(r.proven_within(retry + S, ttl));
     }
 
@@ -817,7 +822,7 @@ mod tests {
         let h = Health::default();
         let proven = |tag: &str| h.with(tag, |r| r.proven_within(Instant::now(), ttl));
         let opened = Instant::now();
-        let prove = |tag: &str, opened| h.with(tag, |r| r.success(Instant::now(), opened));
+        let prove = |tag: &str, opened| h.with(tag, |r| r.success(Instant::now(), Some(opened)));
         prove("a", opened);
         assert!(proven("a"));
         h.with("b", |r| {
@@ -937,7 +942,7 @@ mod tests {
         assert_eq!(r.degraded().unwrap().reason, Signal::Reset);
         let until = r.degraded().unwrap().until;
         // Success on an old connection while degraded changes nothing.
-        r.success(t, t);
+        r.success(t, Some(t));
         assert!(r.degraded().is_some());
         assert_eq!(r.probe_done(until, Verdict::Pass), Change::Readmitted);
         // Relapse: the second exclusion is twice as long.
@@ -947,7 +952,7 @@ mod tests {
         assert_eq!(r.degraded().unwrap().until, until + S + 2 * BACKOFF_BASE);
         let until = r.degraded().unwrap().until;
         assert_eq!(r.probe_done(until, Verdict::Inconclusive), Change::Readmitted);
-        r.success(t, t);
+        r.success(t, Some(t));
         r.probe_done(until + 10 * S, Verdict::Frozen);
         assert_eq!(
             r.degraded().unwrap().until,
@@ -1056,7 +1061,7 @@ mod tests {
         assert!(!r.report(t + 2 * S, Signal::Reset, "x", None).ignored);
         // A finished connection that moved PROOF_BYTES counts as carrying.
         let mut r = Record::default();
-        r.success(t, t);
+        r.success(t, Some(t));
         assert!(r.report(t + S, Signal::Closed, "a", Some(1)).ignored);
         assert!(!r.report(t + WINDOW, Signal::Closed, "a", Some(1)).ignored);
     }
