@@ -81,7 +81,8 @@ pub struct GroupEnv {
     /// the leaf's own server, reached through the leaf.
     pub(crate) targets: OnceLock<HashMap<String, Destination>>,
     pub health: Health,
-    /// Scheduled data probes skip a leaf proven within this.
+    /// Scheduled data probes skip a leaf proven within this
+    /// ([`health::PROOF_TTL`]).
     pub proof_ttl: Duration,
     handle: OnceLock<tokio::runtime::Handle>,
     shutdown: watch::Sender<bool>,
@@ -344,10 +345,10 @@ impl GroupEnv {
         self.health.with(leaf, |r| r.retract(conn));
     }
 
-    /// A relay on `leaf` ended.
-    pub(crate) fn finished(self: &Arc<Self>, leaf: &str, conn: &Conn, dest: &Destination) {
+    /// A relay on `leaf`, whose connection was dialed at `opened`, ended.
+    pub(crate) fn finished(self: &Arc<Self>, leaf: &str, conn: &Conn, dest: &Destination, opened: Instant) {
         match health::finish(conn) {
-            Some(Finish::Proven) => self.health.with(leaf, |r| r.success(Instant::now())),
+            Some(Finish::Proven) => self.health.with(leaf, |r| r.success(Instant::now(), opened)),
             Some(Finish::Failed(s)) => self.report(leaf, s, dest, Some(conn.id)),
             None => {}
         }
@@ -384,9 +385,13 @@ impl GroupEnv {
             health: &self.health,
             tag: &tag,
         };
+        let opened = Instant::now();
         let v = self.http.data_probe(leaf.as_ref(), &target).await;
         std::mem::forget(slot);
         debug!(outbound = %tag, verdict = ?v, "data probe");
+        if v == Verdict::Pass {
+            self.health.with(&tag, |r| r.prove(opened));
+        }
         self.probed(&tag, v);
     }
 

@@ -198,8 +198,11 @@ pub struct Record {
     /// this is the reason given should it fail.
     confirming: Option<Signal>,
     last_carried: Option<Instant>,
-    /// When the leaf last moved [`PROOF_BYTES`] or passed a data probe.
+    /// When the latest flow known to have moved [`PROOF_BYTES`] was opened.
     proven: Option<Instant>,
+    /// Flows opened before this prove nothing: the last demotion, network
+    /// change, long sleep or test by hand.
+    since: Option<Instant>,
 }
 
 impl Record {
@@ -312,7 +315,6 @@ impl Record {
                 if self.soft_probe {
                     self.false_alarm = Some(now);
                 }
-                self.proven = Some(now);
                 self.events.clear();
                 match self.degraded {
                     None => {
@@ -352,16 +354,30 @@ impl Record {
         }
     }
 
-    /// A connection moved [`PROOF_BYTES`] downstream.
-    pub fn success(&mut self, now: Instant) {
+    /// A connection opened at `opened` moved [`PROOF_BYTES`] downstream.
+    pub fn success(&mut self, now: Instant, opened: Instant) {
         // Connections opened before the demotion still finish; they don't
         // speak for new ones (port-443 policing kills later flows only).
         if self.degraded.is_none() {
             self.events.clear();
             self.strikes = 0;
             self.last_carried = Some(now);
-            self.proven = Some(now);
+            self.prove(opened);
         }
+    }
+
+    /// A flow opened at `opened` moved [`PROOF_BYTES`]. Censors act on a flow
+    /// as it starts, so it says what became of flows opened then, however
+    /// long it went on.
+    pub fn prove(&mut self, opened: Instant) {
+        if self.since.is_none_or(|t| opened > t) {
+            self.proven = self.proven.max(Some(opened));
+        }
+    }
+
+    fn forget_proof(&mut self, now: Instant) {
+        self.proven = None;
+        self.since = Some(now);
     }
 
     /// A stalled connection started receiving again: it wasn't frozen.
@@ -392,40 +408,60 @@ impl Record {
         });
         self.strikes = self.strikes.saturating_add(1);
         self.events.clear();
+        self.forget_proof(now);
     }
 }
 
 /// Every leaf's [`Record`], by tag.
 #[derive(Default)]
-pub struct Health(Mutex<HashMap<String, Record>>);
+pub struct Health(Mutex<Records>);
+
+#[derive(Default)]
+struct Records {
+    by_tag: HashMap<String, Record>,
+    /// [`Record::since`] for a leaf that has no record yet.
+    since: Option<Instant>,
+}
 
 impl Health {
     pub fn with<R>(&self, tag: &str, f: impl FnOnce(&mut Record) -> R) -> R {
         let mut m = self.0.lock().unwrap();
-        match m.get_mut(tag) {
+        let since = m.since;
+        match m.by_tag.get_mut(tag) {
             Some(r) => f(r),
-            None => f(m.entry(tag.to_owned()).or_default()),
+            None => f(m.by_tag.entry(tag.to_owned()).or_insert(Record {
+                since,
+                ..Record::default()
+            })),
         }
     }
 
     pub fn degraded(&self, tag: &str) -> Option<Degraded> {
-        self.0.lock().unwrap().get(tag).and_then(Record::degraded)
+        self.0.lock().unwrap().by_tag.get(tag).and_then(Record::degraded)
     }
 
     pub fn due(&self, tag: &str, now: Instant) -> bool {
-        self.0.lock().unwrap().get(tag).is_some_and(|r| r.due(now))
+        self.0.lock().unwrap().by_tag.get(tag).is_some_and(|r| r.due(now))
     }
 
-    /// A different network means a different censor: start over.
+    /// A different network means a different censor: start over. Connections
+    /// and probes still running on the old one prove nothing about this one.
     pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        *self.0.lock().unwrap() = Records {
+            since: Some(Instant::now()),
+            ..Records::default()
+        };
     }
 
-    /// After a long sleep: how long ago a member proved itself is unknown,
-    /// since `Instant` stops while the device sleeps.
+    /// From here on only flows opened later prove a member: after a long
+    /// sleep, since `Instant` stops while the device sleeps and the age of a
+    /// proof is unknown, and before a test the user asked for.
     pub fn forget_proofs(&self) {
-        for r in self.0.lock().unwrap().values_mut() {
-            r.proven = None;
+        let now = Instant::now();
+        let mut m = self.0.lock().unwrap();
+        m.since = Some(now);
+        for r in m.by_tag.values_mut() {
+            r.forget_proof(now);
         }
     }
 }
@@ -740,37 +776,71 @@ mod tests {
         let ttl = Duration::from_secs(3600);
         let mut r = Record::default();
         assert!(!r.proven_within(t, ttl), "never proven");
-        r.success(t);
-        assert!(r.proven_within(t + 10 * S, ttl));
+        r.success(t, t);
+        assert!(!r.begin_probe(t + 10 * S, ttl), "nothing to learn yet");
         assert!(!r.proven_within(t + ttl, ttl), "proof expires");
         assert!(!r.proven_within(t + S, Duration::ZERO), "a zero ttl spares nothing");
+        // A long download that ends now was let through when it started.
+        r.success(t + ttl, t + S);
+        assert!(r.proven_within(t + ttl, ttl));
+        assert!(!r.proven_within(t + ttl + S, ttl));
+        r.success(t + ttl, t);
+        assert!(r.proven_within(t + ttl, ttl), "an older one takes nothing back");
+    }
 
-        // A passed probe proves too; a degraded leaf never counts as proven.
+    #[test]
+    fn proof_ends_with_a_demotion() {
+        let t = Instant::now();
+        let ttl = Duration::from_secs(3600);
         let mut r = Record::default();
-        assert!(r.begin_probe(t, ttl));
-        r.probe_done(t, Verdict::Pass);
-        assert!(r.proven_within(t + S, ttl));
-        assert!(!r.begin_probe(t + S, ttl), "nothing to learn yet");
+        r.prove(t);
         for d in ["1", "2", "3"] {
             r.report(t + 2 * S, Signal::Reset, d, None);
         }
-        assert!(r.degraded().is_some());
-        assert!(!r.proven_within(t + 3 * S, ttl));
         r.abort_probe(); // The one the first failure asked for.
-        assert!(r.begin_probe(t + 3 * S, ttl), "only a probe readmits it");
+        let retry = r.degraded().unwrap().until;
+        assert!(r.begin_probe(retry, ttl), "only a probe readmits it");
+        assert_eq!(r.probe_done(retry, Verdict::Inconclusive), Change::Readmitted);
+        // Back on no evidence, and a connection that lasted from before the
+        // demotion is none either.
+        assert!(!r.proven_within(retry, ttl));
+        r.success(retry, t + S);
+        assert!(!r.proven_within(retry, ttl));
+        r.success(retry + S, retry);
+        assert!(r.proven_within(retry + S, ttl));
+    }
 
-        // After a long sleep the proofs' ages are unknown: forgotten, and a
-        // degradation stays.
+    #[test]
+    fn proof_does_not_outlive_its_network_or_a_long_sleep() {
+        let ttl = Duration::from_secs(3600);
         let h = Health::default();
-        h.with("a", |r| r.success(t));
+        let proven = |tag: &str| h.with(tag, |r| r.proven_within(Instant::now(), ttl));
+        let opened = Instant::now();
+        let prove = |tag: &str, opened| h.with(tag, |r| r.success(Instant::now(), opened));
+        prove("a", opened);
+        assert!(proven("a"));
         h.with("b", |r| {
             for d in ["1", "2", "3"] {
-                r.report(t, Signal::Reset, d, None);
+                r.report(opened, Signal::Reset, d, None);
             }
         });
+
         h.forget_proofs();
-        assert!(!h.with("a", |r| r.proven_within(t + S, ttl)));
-        assert!(h.degraded("b").is_some());
+        assert!(h.degraded("b").is_some(), "a demotion outlasts a sleep");
+        // "c" has no record before its connection ends.
+        for tag in ["a", "c"] {
+            prove(tag, opened);
+            assert!(!proven(tag), "{tag}: opened before the sleep");
+        }
+
+        h.clear();
+        assert!(h.degraded("b").is_none());
+        for tag in ["a", "c"] {
+            prove(tag, opened);
+            assert!(!proven(tag), "{tag}: opened on the old network");
+            prove(tag, Instant::now() + S);
+            assert!(proven(tag));
+        }
     }
 
     #[test]
@@ -866,7 +936,7 @@ mod tests {
         assert_eq!(r.degraded().unwrap().reason, Signal::Reset);
         let until = r.degraded().unwrap().until;
         // Success on an old connection while degraded changes nothing.
-        r.success(t);
+        r.success(t, t);
         assert!(r.degraded().is_some());
         assert_eq!(r.probe_done(until, Verdict::Pass), Change::Readmitted);
         // Relapse: the second exclusion is twice as long.
@@ -876,7 +946,7 @@ mod tests {
         assert_eq!(r.degraded().unwrap().until, until + S + 2 * BACKOFF_BASE);
         let until = r.degraded().unwrap().until;
         assert_eq!(r.probe_done(until, Verdict::Inconclusive), Change::Readmitted);
-        r.success(t);
+        r.success(t, t);
         r.probe_done(until + 10 * S, Verdict::Frozen);
         assert_eq!(
             r.degraded().unwrap().until,
@@ -985,7 +1055,7 @@ mod tests {
         assert!(!r.report(t + 2 * S, Signal::Reset, "x", None).ignored);
         // A finished connection that moved PROOF_BYTES counts as carrying.
         let mut r = Record::default();
-        r.success(t);
+        r.success(t, t);
         assert!(r.report(t + S, Signal::Closed, "a", Some(1)).ignored);
         assert!(!r.report(t + WINDOW, Signal::Closed, "a", Some(1)).ignored);
     }

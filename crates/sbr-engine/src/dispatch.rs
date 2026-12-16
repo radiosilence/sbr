@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sbr_core::router::{Action, RouteOptions};
 use sbr_core::sniff::{self, Sniffed};
@@ -181,6 +181,7 @@ impl Engine {
                 let out = &self.outbounds[outbound];
                 let dest = options.apply(&meta.destination);
                 debug!(inbound = %meta.inbound, dest = %meta.destination, domain = meta.sniffed_domain.as_deref().unwrap_or(""), outbound = out.tag(), "route");
+                let opened = Instant::now();
                 let connected = tokio::time::timeout(CONNECT_DEADLINE, out.connect(&dest))
                     .await
                     .unwrap_or_else(|_| {
@@ -220,7 +221,7 @@ impl Engine {
                             _ = cancelled.wait() => Ok(()),
                             never = watch => match never {},
                         };
-                        self.groups.finished(&leaf, conn, &dest);
+                        self.groups.finished(&leaf, conn, &dest, opened);
                         r
                     }
                     Err(e) => {

@@ -657,6 +657,9 @@ fn url_test(inst: &SbrInstance, group: &str) -> bool {
             .map(|m| m.tag().to_owned()),
     );
     let env = engine.groups().clone();
+    // Asked for by hand, often because something is wrong: no member is
+    // spared its data probe for having worked earlier.
+    env.health.forget_proofs();
     let mut started = false;
     for t in tags {
         if env.urltest(&t).is_some() {

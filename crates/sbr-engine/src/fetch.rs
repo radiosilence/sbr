@@ -161,7 +161,7 @@ impl HttpClient {
     }
 
     /// The same client, sending no `User-Agent`: for fetches whose server
-    /// should learn nothing about the client (a remote profile).
+    /// should learn nothing about the client (a remote profile, a probe).
     pub fn anonymous(&self) -> Self {
         Self {
             user_agent: None,
@@ -317,9 +317,12 @@ impl HttpClient {
 
     /// sing-box `urltest.URLTest`: time from dialing to the response head of a
     /// HEAD request (redirects are not followed). In milliseconds, at least 1.
+    /// Sends no User-Agent: the host sees a probe from every member's
+    /// address, and would learn that each is a server sbr uses.
     pub async fn probe(&self, via: &dyn Outbound, url: &Url) -> io::Result<u16> {
+        let client = self.anonymous();
         let start = Instant::now();
-        tokio::time::timeout(TIMEOUT, self.request(via, "HEAD", url, &[], 0))
+        tokio::time::timeout(TIMEOUT, client.request(via, "HEAD", url, &[], 0))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "probe timed out"))??;
         Ok(elapsed_ms(start))

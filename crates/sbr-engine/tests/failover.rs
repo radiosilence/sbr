@@ -562,6 +562,35 @@ async fn a_round_spares_a_proven_member_the_data_probe() {
     i.shutdown();
 }
 
+/// The host of a `urltest` `url` sees its probes arrive from every member's
+/// address, so neither kind may say that sbr sent it.
+#[tokio::test]
+async fn probes_do_not_name_the_client() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/big", l.local_addr().unwrap())).unwrap();
+    let i = start(r#"{"log":{"level":"warn"},"outbounds":[{"type":"direct","tag":"d"}]}"#).await;
+    let d = i.engine.outbound("d").unwrap().clone();
+    let http = HttpClient::new(None);
+    let head = async || {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap().to_ascii_lowercase()
+    };
+    let (_, delay) = tokio::join!(http.probe(d.as_ref(), &url), head());
+    let (_, data) = tokio::join!(http.data_probe(d.as_ref(), &Target::Url(url.clone())), head());
+    assert!(
+        delay.starts_with("head /big") && data.starts_with("get /big"),
+        "{delay}{data}"
+    );
+    for head in [delay, data] {
+        assert!(!head.contains("user-agent") && !head.contains("sbr"), "{head}");
+    }
+    i.shutdown();
+}
+
 /// Accepts connections and records when each arrived.
 async fn accept_log() -> (u16, Arc<std::sync::Mutex<Vec<Instant>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
