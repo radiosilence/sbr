@@ -4,12 +4,12 @@
 //! |------------------|---------------------------------------------------------------|
 //! | `chrome`         | Chrome 155 (macOS), captured from the browser                  |
 //! | `safari`, `ios`  | Apple Network.framework (macOS 27 URLSession), captured        |
-//! | `firefox`        | Firefox 148, uTLS `HelloFirefox_148` as Xray-core 26.10 uses it |
+//! | `firefox`        | Firefox 148, uTLS `HelloFirefox_148` as Xray-core uses it     |
 //!
 //! Chrome and Apple are transcribed from ClientHellos the real clients sent
-//! (October 2026). uTLS (and so sing-box and Xray) still sends Chrome 133;
-//! real Chrome has since added GREASE and ML-DSA signature algorithms and
-//! the Trust Anchor IDs extension, and a frozen profile increasingly marks a
+//! (October 2026). sing-box 1.14 sends uTLS's Chrome 133 profile; real
+//! Chrome has since added GREASE and ML-DSA signature algorithms and the
+//! Trust Anchor IDs extension, and a frozen profile increasingly marks a
 //! proxy client. The Apple capture matches uTLS `HelloSafari_26_3`. `ios`
 //! is the same stack, not uTLS `HelloIOS_14`: an iOS 14 hello is six years
 //! stale, and XTLS/REALITY servers since 2026-09-08 refuse a ClientHello

@@ -3,10 +3,10 @@
 //!
 //! The censors sbr is built against rarely refuse a connection any more.
 //! Russia's TSPU freezes a flow after roughly 16–20 KB downstream (or about
-//! 25 packets either way); Iran resets REALITY after its handshake; the GFW
-//! has reset all of TCP/443 for an hour at a time. A TCP handshake or one
-//! `HEAD` completes under all of them, so delay probes alone keep choosing a
-//! dead path.
+//! 25 packets either way); Iran drops one after its first six to ten
+//! packets; the GFW has reset all of TCP/443 for an hour at a time. A TCP
+//! handshake or one `HEAD` completes under all of them, so delay probes alone
+//! keep choosing a dead path.
 //!
 //! Two inputs feed a per-leaf [`Record`]:
 //!
