@@ -1,1 +1,0 @@
-- **A stall through a `detour` is traced to the server underneath.** A connection that froze or was reset on its way through an outbound with a `detour` counted against that outbound alone, so a blocked `urltest` member below it stayed selected until the group's next check. It now triggers a data probe of the member that carried it.

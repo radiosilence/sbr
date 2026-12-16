@@ -29,11 +29,6 @@
 //!   mid-transfer or is reset degrades the leaf at once: a freeze is
 //!   deterministic per flow, so one conclusive probe is enough.
 //!
-//! A connection through an outbound with a `detour` speaks for the leaf the
-//! detour selected as well. What it moved proves that leaf too; a signal
-//! from it only asks for a data probe of that leaf, since the fault may lie
-//! with the outbound's own server beyond it.
-//!
 //! A degraded leaf is out of `urltest` selection for a back-off that starts
 //! at the residual-block length (120 s) and doubles on each repeat, then
 //! comes back only after a probe started after the back-off. A connection
