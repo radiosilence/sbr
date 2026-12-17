@@ -89,8 +89,12 @@ fn c_program_links_and_runs() {
         cc.args(["-lpthread", "-ldl", "-lm", "-lrt"]);
     }
     if cfg!(target_vendor = "apple") {
-        // rustls' platform verifier goes through Security.framework.
-        cc.args(["-framework", "CoreFoundation", "-framework", "Security", "-liconv"]);
+        // rustls' platform verifier goes through Security.framework, and the
+        // HTTP client reads the system's proxies from SystemConfiguration.
+        for framework in ["CoreFoundation", "Security", "SystemConfiguration"] {
+            cc.args(["-framework", framework]);
+        }
+        cc.arg("-liconv");
     }
     let st = cc.status().unwrap();
     assert!(st.success(), "cc failed");
