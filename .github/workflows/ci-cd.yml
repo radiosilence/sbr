@@ -682,9 +682,8 @@ jobs:
   # with the build's version, whose disk image each build replaces, rather
   # than a release per push burying the numbered ones. GitHub's
   # `releases/latest` never names a prerelease, so the stable cask and the
-  # app on the stable channel do not see it. The app is sandboxed, so it
-  # installs nothing itself: it says a newer build is out, and the `sbr@main`
-  # cask, moved here with each build, installs it.
+  # app on the stable channel do not see it. The app installs
+  # these by itself where Settings has it follow main.
   #
   # Notarised as a release's image is, and published only once the checks
   # pass. One at a time and only forward, by the run number in the version,
@@ -758,49 +757,7 @@ jobs:
             gh release edit main-build --repo "$GITHUB_REPOSITORY" --prerelease --title "$SBR_VERSION" --notes "$notes"
           fi
           echo "published=true" >> "$GITHUB_OUTPUT"
-      # The image is named by version, so the cask moves with each build.
-      - name: The sbr@main cask
-        if: steps.publish.outputs.published == 'true'
-        run: |
-          set -euo pipefail
-          git clone "https://x-access-token:${GH_TOKEN}@github.com/radiosilence/homebrew-tap.git" "$RUNNER_TEMP/tap"
-          sha=$(shasum -a 256 "apple/build/macos/sbr-$SBR_VERSION.dmg" | awk '{print $1}')
-          cd "$RUNNER_TEMP/tap"
-          mkdir -p Casks
-          cat > "Casks/sbr@main.rb" <<CASK
-          cask "sbr@main" do
-            version "${SBR_VERSION}"
-            sha256 "${sha}"
-
-            url "https://github.com/radiosilence/sbr/releases/download/main-build/sbr-#{version}.dmg"
-            name "sbr"
-            desc "Proxy client compatible with sing-box configurations, built from main"
-            homepage "https://sbr.blit.cc"
-
-            conflicts_with cask: "sbr"
-            depends_on macos: :tahoe
-
-            app "sbr.app"
-
-            zap trash: [
-              "~/Library/Containers/cc.blit.sbr.mac",
-              "~/Library/Group Containers/2256Q92VF2.cc.blit.sbr",
-            ]
-          end
-          CASK
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet && exit 0
-          git commit -m "Update sbr@main to ${SBR_VERSION}"
-          # Other repositories push to the tap too.
-          for _ in 1 2 3; do
-            git push && exit 0
-            git pull --rebase
-          done
-          exit 1
-      # The image is named by version, so the last build's is taken off, once
-      # the cask no longer names it.
+      # The image is named by version, so the last build's is taken off.
       - name: Take off the previous image
         if: steps.publish.outputs.published == 'true'
         run: |
@@ -1090,7 +1047,9 @@ jobs:
             desc "Proxy client compatible with sing-box configurations"
             homepage "https://sbr.blit.cc"
 
-            conflicts_with cask: "sbr@main"
+            # The app replaces itself with each release, so \`brew upgrade\`
+            # leaves it alone unless asked with --greedy.
+            auto_updates true
             depends_on macos: :tahoe
 
             app "sbr.app"

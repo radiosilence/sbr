@@ -236,6 +236,10 @@ pub fn run() {
     use koan_kit::app::*;
     use koan_kit::theme;
 
+    // First: a process started to finish an update does that and exits here.
+    // A release reads what a build from main keeps, so nothing is copied.
+    #[cfg(target_os = "macos")]
+    let entered = koan_kit::update::enter(None);
     let application = koan_kit::raw::application().with_assets(theme::icons::Assets);
     // `sing-box://` and `sbr://` profile links, and https links handed to
     // sbr, arrive here before the app is running as often as after.
@@ -273,7 +277,7 @@ pub fn run() {
                 menus = menus.updates();
             }
             menus.settings().install(cx);
-            update::init(cx);
+            update::init(entered, cx);
             // Answered once GPUI hands back the window the action came
             // through, which `open_window` brings to the front.
             cx.on_action(|_: &koan_kit::menu_bar::Settings, cx| cx.defer(|cx| open_tab(shell::Tab::Settings, cx)));

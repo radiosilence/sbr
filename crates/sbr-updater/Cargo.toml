@@ -1,0 +1,12 @@
+[package]
+name = "sbr-updater"
+description = "Who sbr's Mac app is to koan-kit's updater, and the helper that updates it from outside its sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Nothing of it exists elsewhere, where the binary is empty.
+[target.'cfg(target_os = "macos")'.dependencies]
+# The revision of koan that sbr-gui takes koan-kit from: bump them together.
+koan-update = { git = "https://github.com/radiosilence/koan", rev = "a4e1dee908d0076288998078a3f3c633eac0d53d" }

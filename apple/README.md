@@ -503,7 +503,7 @@ extension loads only from a notarised Developer ID app, so this is how a change
 to the Mac app or its extension is tried on a Mac before it merges. It runs only
 by hand (`gh workflow run mac-test.yml --ref <branch>`), since no pull request
 takes a macOS runner by itself; a merged change is tried from the build from
-main (`sbr@main`). It builds the macOS slices alone (`SBR_ONLY_MACOS=1`), then
+main (Settings › Updates › "Get builds from main"). It builds the macOS slices alone (`SBR_ONLY_MACOS=1`), then
 `apple/macos-release.sh build` and `notarise-app`, which notarises and staples
 the app by itself, and uploads `sbr.app.zip` as the run's `sbr-macos-test`
 artifact for 14 days: `gh run download <run> -n sbr-macos-test`. A newer run

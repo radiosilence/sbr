@@ -336,6 +336,47 @@ targets:
             codesign --force --sign "$identity" --identifier "$SBR_CTL_IDENTIFIER" \
               --options runtime --timestamp "$dest/sbrctl"
           fi
+      # The helper that updates the app (crates/sbr-updater): an XPC service,
+      # signed without the sandbox entitlement, since what it is for is
+      # replacing the bundle the sandboxed app cannot write to.
+      - name: Embed the updater
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/../build/sbr-updater
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/XPCServices/$(PRODUCT_BUNDLE_IDENTIFIER).updater.xpc/Contents/MacOS/sbr-updater
+        script: |
+          set -eu
+          src="$SRCROOT/../build/sbr-updater"
+          [ -f "$src" ] || { echo "error: apple/build/sbr-updater is missing: run apple/build-xcframework.sh"; exit 1; }
+          id="$PRODUCT_BUNDLE_IDENTIFIER.updater"
+          xpc="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/XPCServices/$id.xpc"
+          rm -rf "$xpc"
+          mkdir -p "$xpc/Contents/MacOS"
+          cp "$src" "$xpc/Contents/MacOS/sbr-updater"
+          cat > "$xpc/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>$id</string>
+            <key>CFBundleName</key><string>sbr updater</string>
+            <key>CFBundleExecutable</key><string>sbr-updater</string>
+            <key>CFBundlePackageType</key><string>XPC!</string>
+            <key>CFBundleShortVersionString</key><string>$MARKETING_VERSION</string>
+            <key>CFBundleVersion</key><string>$CURRENT_PROJECT_VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+            <key>XPCService</key><dict><key>ServiceType</key><string>Application</string></dict>
+          </dict>
+          </plist>
+          PLIST
+          [ "${CODE_SIGNING_ALLOWED:-YES}" = NO ] && exit 0
+          identity="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+          if [ "$identity" = "-" ]; then
+            codesign --force --sign - "$xpc"
+          else
+            codesign --force --sign "$identity" --options runtime --timestamp "$xpc"
+          fi
 
   SbrTunnelSystemExtension:
     type: system-extension

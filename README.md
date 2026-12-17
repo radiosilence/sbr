@@ -336,13 +336,7 @@ brew install --cask radiosilence/tap/sbr
 
 or download `sbr-<version>.dmg` from the [latest release](https://github.com/radiosilence/sbr/releases/latest) and drag sbr to Applications. Either way, approve the network extension under System Settings › General › Login Items & Extensions on first connect. macOS 26 or later. The cask moves to a release once its disk image is notarised, which can lag the release by Apple's queue.
 
-Builds from main, ahead of the releases, are a rolling prerelease whose cask is `sbr@main`:
-
-```sh
-brew install --cask radiosilence/tap/sbr@main
-```
-
-The two casks conflict, so `brew uninstall --cask sbr` comes first (and the reverse to go back); `brew upgrade` moves it to the newest build. The app is sandboxed, so it cannot replace itself: Settings › Updates and sbr › Check for Updates… say when a newer version is out, on whichever of the two it came from, and how to take it.
+The app downloads new versions from GitHub, checks them and installs them when it quits; Settings › Updates turns that off. "Get builds from main" there follows each change to main once its checks pass, ahead of the releases. Turned off again, it offers to go back to the latest release, and otherwise the build stays until a release passes it. The app is sandboxed and cannot replace itself, so a helper inside it does, outside the sandbox: see [docs/threat-model.md](docs/threat-model.md).
 
 The Mac app also has an app filter, separate from the tunnel: it counts each app's traffic by the day and month, and its app firewall lets only the apps you tick reach the network, for a Mac on a metered connection such as a phone's hotspot. Tools follow the app they run in, so allowing a terminal allows what runs in it. See apple/App/README.md, "App filter". Its App Intents and the `sbrctl` helper inside the app drive the filter, the tunnel and the logs from Shortcuts and scripts, and a rule can be set to lapse after a given time (apple/App/README.md, "Automation on the Mac").
 
