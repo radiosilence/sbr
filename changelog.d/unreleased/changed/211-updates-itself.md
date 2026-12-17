@@ -1,0 +1,1 @@
+- **The Mac app updates itself.** New versions are downloaded, checked and installed when sbr quits, which Settings › Updates turns off. "Get builds from main" there follows each change to main, and turned off again offers to go back to the latest release. A helper inside the app, outside its sandbox, does the replacing. This replaces the `sbr@main` cask.

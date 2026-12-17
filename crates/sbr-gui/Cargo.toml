@@ -30,7 +30,7 @@ uuid = { version = "1.18", features = ["v4"] }
 # koan-kit and GPUI pinned together: koan-kit's revision of koan, and the
 # radiosilence/gpui revision that koan's workspace pins, so Cargo builds a
 # single GPUI. Bump them together.
-koan-kit = { git = "https://github.com/radiosilence/koan", rev = "022a23735c3a0df85be080a7153d9edddab778f4" }
+koan-kit = { git = "https://github.com/radiosilence/koan", rev = "a4e1dee908d0076288998078a3f3c633eac0d53d" }
 gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "4057e483f9addd199231b5cd9c86fb5e0532731b" }
 gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "4057e483f9addd199231b5cd9c86fb5e0532731b", features = ["font-kit"] }
 futures = "0.3"
@@ -62,6 +62,7 @@ sbr-apple = { path = "../sbr-apple" }
 
 # The menu bar item, the Dock, launch at login, and the app filter.
 [target.'cfg(target_os = "macos")'.dependencies]
+sbr-updater = { path = "../sbr-updater" }
 sbr-filter = { path = "../sbr-filter" }
 sbr-control = { path = "../sbr-control" }
 objc2-app-kit = { version = "0.3.2", features = [

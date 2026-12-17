@@ -13,6 +13,8 @@
 #                                (arm64) and macOS (arm64 + x86_64).
 #   apple/build/sbrctl           the command-line helper the Developer ID Mac
 #                                app embeds (crates/sbr-control), universal.
+#   apple/build/sbr-updater      the helper that updates that app from outside
+#                                its sandbox (crates/sbr-updater), universal.
 #
 # Run on macOS with Xcode and rustup. SBR_SKIP_TVOS=1 skips tvOS,
 # SBR_SKIP_CATALYST=1 skips Catalyst, and SBR_ONLY_MACOS=1 builds the macOS
@@ -68,14 +70,16 @@ rustup target add "${TARGETS[@]}"
 cargo build --release -p sbr-apple -p sbr-tunnel-ext "${TARGETS[@]/#/--target=}"
 IPHONEOS_DEPLOYMENT_TARGET=26.0 MACOSX_DEPLOYMENT_TARGET=26.0 \
   cargo build --release -p sbr-gui --lib "${GUI_TARGETS[@]/#/--target=}"
-cargo build --release -p sbr-control --bin sbrctl "${MACOS[@]/#/--target=}"
+cargo build --release -p sbr-control --bin sbrctl -p sbr-updater --bin sbr-updater "${MACOS[@]/#/--target=}"
 
 OUT=apple/build
 rm -rf "$OUT" apple/SbrCore.xcframework apple/SbrTunnel.xcframework apple/SbrGui.xcframework
 mkdir -p "$OUT/headers"
-sbrctl=()
-for t in "${MACOS[@]}"; do sbrctl+=("target/$t/release/sbrctl"); done
-lipo -create "${sbrctl[@]}" -output "$OUT/sbrctl"
+for bin in sbrctl sbr-updater; do
+  slices=()
+  for t in "${MACOS[@]}"; do slices+=("target/$t/release/$bin"); done
+  lipo -create "${slices[@]}" -output "$OUT/$bin"
+done
 cp crates/sbr-apple/include/sbr.h "$OUT/headers/"
 cat > "$OUT/headers/module.modulemap" <<'MAP'
 module SbrCore {

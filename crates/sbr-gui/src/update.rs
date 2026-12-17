@@ -1,21 +1,19 @@
 //! sbr on koan-kit's updater. The Mac app is sandboxed, so it can neither
 //! write over its own bundle nor run the tools that check and swap one: the
-//! updater finds that, and tells of a new version and how to take it (the
-//! cask, or the release's disk image) rather than installing it. A copy from
-//! the App Store or TestFlight is updated by the store, so the updater is
-//! left out there.
+//! helper inside it (crates/sbr-updater), which is not, does that. A copy
+//! from the App Store or TestFlight is updated by the store, so the updater
+//! is left out there.
 //!
-//! The one preference, whether to look for new versions, is a file in the
-//! app's container: present, sbr does not look.
+//! The two preferences are files in the app's container: `updates-off`,
+//! present when sbr does not look for new versions, and `updates-channel`,
+//! holding `main` or `stable` once the person has chosen.
 
 use std::path::PathBuf;
 
 use koan_kit::app::*;
-use koan_kit::update::{self, Cask, Prefs, Updater};
+use koan_kit::update::{self, Channel, Entered, Prefs, Updater};
 
-/// This build's version: the crate's, or `SBR_VERSION` where CD builds from
-/// main (`0.15.1-main.412`), which the updater orders between the releases.
-pub const VERSION: &str = env!("SBR_VERSION");
+pub use sbr_updater::VERSION;
 
 fn library() -> PathBuf {
     // The sandbox points HOME at the app's container.
@@ -30,6 +28,10 @@ fn off() -> PathBuf {
     state().join("updates-off")
 }
 
+fn chosen() -> PathBuf {
+    state().join("updates-channel")
+}
+
 /// Whether the store installed this copy: its receipt is in the bundle.
 pub fn from_store() -> bool {
     std::env::current_exe()
@@ -38,25 +40,16 @@ pub fn from_store() -> bool {
         .is_some_and(|receipt| receipt.exists())
 }
 
-pub fn init(cx: &mut App) {
+pub fn init(entered: Entered, cx: &mut App) {
     if from_store() {
         return;
     }
     update::init(
         Updater {
-            name: "sbr",
-            repo: "radiosilence/sbr",
-            version: VERSION,
+            product: sbr_updater::PRODUCT,
             build: env!("SBR_BUILD"),
-            dmg: "sbr-{version}.dmg",
-            appimage: "",
-            // A sandboxed copy is told the first cask's command, so a build
-            // from main names its own cask first.
-            casks: if VERSION.contains("-main.") {
-                &[MAIN, STABLE]
-            } else {
-                &[STABLE, MAIN]
-            },
+            entered,
+            helper: Some(sbr_updater::HELPER_ID),
             cache: library().join("Caches/sbr"),
             state: state(),
             window: |cx| cx.try_global::<crate::AppModels>().and_then(|m| m.1),
@@ -74,20 +67,14 @@ pub fn init(cx: &mut App) {
     update::follow(prefs(), cx);
 }
 
-const STABLE: Cask = Cask {
-    token: "sbr",
-    upgrade: "brew upgrade --cask radiosilence/tap/sbr",
-};
-
-const MAIN: Cask = Cask {
-    token: "sbr@main",
-    upgrade: "brew upgrade --cask radiosilence/tap/sbr@main",
-};
-
 pub fn prefs() -> Prefs {
     Prefs {
         auto: !off().exists(),
-        channel: None,
+        channel: match std::fs::read_to_string(chosen()).as_deref().map(str::trim) {
+            Ok("main") => Some(Channel::Main),
+            Ok("stable") => Some(Channel::Stable),
+            _ => None,
+        },
     }
 }
 
@@ -110,9 +97,17 @@ pub fn section(look: &koan_kit::theme::Look, cx: &App) -> Option<AnyElement> {
             update::follow(prefs(), cx);
             cx.refresh_windows();
         },
-        // A sandboxed copy is only told, and the kit offers no channel then:
-        // main is followed by installing its cask.
-        |_, _| {},
+        |channel, cx| {
+            let name = match channel {
+                Channel::Main => "main",
+                Channel::Stable => "stable",
+            };
+            if let Err(e) = std::fs::create_dir_all(state()).and_then(|()| std::fs::write(chosen(), name)) {
+                eprintln!("cannot keep the update channel: {e}");
+            }
+            update::follow(prefs(), cx);
+            cx.refresh_windows();
+        },
         look,
         cx,
     )
