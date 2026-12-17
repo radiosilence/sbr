@@ -1,0 +1,1 @@
+- **The C ABI test links SystemConfiguration.** It failed to link on macOS, since the HTTP client reads the system's proxies through that framework.
