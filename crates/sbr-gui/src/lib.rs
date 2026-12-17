@@ -253,7 +253,7 @@ pub fn run() {
             open_window(&models, cx);
         }
     });
-    application.run(|cx: &mut App| {
+    application.run(move |cx: &mut App| {
         theme::init(cx);
         let models = Models::new(cx);
         cx.set_global(AppModels(models.clone(), None, None, None));
