@@ -1,6 +1,6 @@
 mod rule_set;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -13,7 +13,7 @@ use sbr_engine::{Instance, Settings};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
-    /// Configuration file path
+    /// Configuration path, HTTP(S) URL or - for standard input
     #[arg(short = 'c', long = "config", global = true, default_value = "config.json")]
     config: PathBuf,
     /// Working directory (relative paths in the config resolve against it)
@@ -29,7 +29,10 @@ enum Cmd {
     /// Run service
     Run,
     /// Check configuration
-    Check,
+    Check {
+        /// Configuration path, HTTP(S) URL or - for standard input. Overrides -c.
+        source: Option<PathBuf>,
+    },
     /// Print version
     Version,
     /// Manage rule-sets
@@ -39,9 +42,21 @@ enum Cmd {
     },
 }
 
-fn load(cli: &Cli) -> Result<Options> {
-    let text = std::fs::read_to_string(&cli.config).with_context(|| format!("read {}", cli.config.display()))?;
-    Options::parse(&text).with_context(|| format!("decode config at {}", cli.config.display()))
+fn load(source: &Path) -> Result<Options> {
+    if source == Path::new("-") {
+        let text = std::io::read_to_string(std::io::stdin().lock()).context("read config from stdin")?;
+        return Options::parse(&text).context("decode config from stdin");
+    }
+    if let Some((scheme, rest)) = source.to_str().and_then(|raw| raw.split_once("://"))
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+    {
+        let raw = format!("{}://{rest}", scheme.to_ascii_lowercase());
+        let url = sbr_engine::fetch::Url::parse(&raw).context("invalid profile URL")?;
+        let text = sbr_engine::profile::fetch_direct(url).map_err(anyhow::Error::msg)?;
+        return Options::parse(&text).context("decode downloaded config");
+    }
+    let text = std::fs::read_to_string(source).with_context(|| format!("read {}", source.display()))?;
+    Options::parse(&text).with_context(|| format!("decode config at {}", source.display()))
 }
 
 fn init_log(o: &Options, no_color: bool) {
@@ -79,8 +94,8 @@ fn main() -> Result<()> {
             println!("sbr version {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Cmd::Check => {
-            let o = load(&cli)?;
+        Cmd::Check { source } => {
+            let o = load(source.as_deref().unwrap_or(&cli.config))?;
             for w in &o.warnings {
                 eprintln!("WARN {w}");
             }
@@ -90,7 +105,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Run => {
-            let o = load(&cli)?;
+            let o = load(&cli.config)?;
             init_log(&o, cli.disable_color);
             let run = move || {
                 // SBR_THREADS=1 runs everything on one thread, as the iOS

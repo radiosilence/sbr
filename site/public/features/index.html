@@ -24,6 +24,7 @@
 <p class="lede">The details behind each of these are in the <a href="https://github.com/radiosilence/sbr#readme">README</a>, which also lists what is not supported yet.</p>
 
 <h2>configuration</h2>
+<p>Use <code>sbr check https://example.org/profile.json</code> to validate a remote profile, or pipe it to <code>sbr check -</code>. Both <code>run</code> and <code>check</code> accept a path, HTTP(S) URL or standard input with <code>-c</code>.</p>
 <p>sbr takes a sing-box JSON config as it is, with sing-box's flags: <code>sbr run -c config.json</code>, <code>sbr check</code>, and the <code>rule-set compile</code>, <code>decompile</code>, <code>match</code> and <code>format</code> subcommands. Routing follows sing-box's rule semantics, and binary rule-sets (<code>.srs</code> v1–5) are read and written in sing-box's format.</p>
 <p>The parser is as strict as sing-box's: an unknown field is an error reported with its JSON path. A field sing-box accepts and sbr has not implemented is also an error, unless it cannot change where traffic goes, in which case it is a warning. The app runs every profile through this parser when it is imported, and lists the active profile's warnings, including DNS servers that would resolve outside the tunnel.</p>
 

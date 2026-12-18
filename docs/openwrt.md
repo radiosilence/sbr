@@ -17,6 +17,8 @@ The configuration goes in `/etc/sbr/config.json`; `sbr check -c /etc/sbr/config.
 logread -e sbr
 ```
 
+To validate a profile before installing it, use `sbr check https://example.org/profile.json` or pipe it to `sbr check -`. Both `check` and `run` accept the same sources with `-c`. The service still reads the local file.
+
 procd starts sbr again five seconds after it exits, however often it does, and `/etc/init.d/sbr reload` restarts it only when the configuration has changed. Relative paths in the configuration, such as `cache_file`, resolve against `/etc/sbr`, which is on flash. With `store_fakeip`, sbr rewrites the cache file as new names are looked up; on a router with raw flash rather than eMMC, put `cache_file` under `/tmp`, which is RAM, at the cost of forgetting selections and fake addresses at reboot.
 
 ## A proxy for devices that choose it

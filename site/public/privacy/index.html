@@ -31,6 +31,7 @@
 <h2>what the app connects to</h2>
 <p>The app makes network connections only to addresses named in the profiles you add:</p>
 <ul>
+<li>the profile URL you supply to <code>sbr run</code> or <code>sbr check</code>, fetched once per invocation over the system route without a User-Agent or cookies. The host sees your IP address and an HTTP link exposes the profile in transit. Use HTTPS.</li>
 <li>the URL of a remote profile, when you add it and when it is refreshed, with no User-Agent or cookies;</li>
 <li>the proxy servers, DNS servers, rule-set URLs and test URLs the profile lists.</li>
 </ul>

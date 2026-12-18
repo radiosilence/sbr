@@ -5,7 +5,11 @@ A [sing-box](https://github.com/SagerNet/sing-box)-compatible proxy core in Rust
 ```
 sbr run -c config.json        # same flags, same config as sing-box
 sbr check -c config.json
+sbr check https://example.org/profile.json
+sbr check - < config.json
 ```
+
+Both commands accept a path, an HTTP(S) URL or `-` for standard input with `-c`. The positional argument to `check` overrides `-c`. A URL is fetched directly once, before the proxy starts. Use HTTPS and a trusted source. A subscription URL can appear in shell history and process listings, so pipe the profile to stdin to keep credentials out of arguments.
 
 ## Why Rust core + thin Swift shell (and not pure Swift)
 
