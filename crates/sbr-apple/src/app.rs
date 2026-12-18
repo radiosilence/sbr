@@ -47,20 +47,7 @@ pub fn fetch_profile(url: &str) -> Result<String, String> {
     fetch(url)
 }
 
-/// Outside a running tunnel there are no route rules to follow: the engine
-/// of an empty config dials directly, by whatever route the system gives.
-pub(crate) fn fetch(url: Url) -> Result<String, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    runtime.block_on(async move {
-        let options = Options::parse("{}").map_err(|e| e.to_string())?;
-        let engine = Engine::new(&options, &Settings::default()).map_err(|e| e.to_string())?;
-        let inbound = profile::host_inbound(&options);
-        profile::fetch(&engine, inbound, &url).await
-    })
-}
+pub(crate) use sbr_engine::profile::fetch_direct as fetch;
 
 /// GET `url` (http or https) the same way, for the app's diagnostics. A
 /// body larger than `max` bytes fails. Errors name no host. Blocks.

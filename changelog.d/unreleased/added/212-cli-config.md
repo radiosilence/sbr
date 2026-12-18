@@ -1,0 +1,1 @@
+- **Check a profile without saving it.** Both `sbr check` and `sbr run -c` accept HTTP(S) URLs and `-` for standard input. A positional argument to `check` overrides `-c`.

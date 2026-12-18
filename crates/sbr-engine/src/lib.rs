@@ -9,6 +9,7 @@ pub mod health;
 mod httpx;
 pub mod inbound;
 pub mod outbound;
+pub mod profile;
 pub mod resume;
 mod ruleset;
 #[cfg(unix)]
