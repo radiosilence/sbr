@@ -47,10 +47,11 @@ fn load(source: &Path) -> Result<Options> {
         let text = std::io::read_to_string(std::io::stdin().lock()).context("read config from stdin")?;
         return Options::parse(&text).context("decode config from stdin");
     }
-    if let Some(raw) = source.to_str()
-        && (raw.starts_with("https://") || raw.starts_with("http://"))
+    if let Some((scheme, rest)) = source.to_str().and_then(|raw| raw.split_once("://"))
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
     {
-        let url = sbr_engine::fetch::Url::parse(raw).context("invalid profile URL")?;
+        let raw = format!("{}://{rest}", scheme.to_ascii_lowercase());
+        let url = sbr_engine::fetch::Url::parse(&raw).context("invalid profile URL")?;
         let text = sbr_engine::profile::fetch_direct(url).map_err(anyhow::Error::msg)?;
         return Options::parse(&text).context("decode downloaded config");
     }

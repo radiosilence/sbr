@@ -16,11 +16,11 @@ fn positional_stdin_overrides_config() {
 #[test]
 fn remote_config_has_no_user_agent() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/profile", listener.local_addr().unwrap());
+    let url = format!("hTtP://{}/Profile", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
-        assert!(lines.next().unwrap().starts_with("GET /profile "));
+        assert!(lines.next().unwrap().starts_with("GET /Profile "));
         for line in lines.take_while(|line| !line.is_empty()) {
             assert!(!line.to_ascii_lowercase().starts_with("user-agent:"));
         }
@@ -40,10 +40,12 @@ fn remote_config_has_no_user_agent() {
 
 #[test]
 fn invalid_url_keeps_subscription_private() {
-    let output = Command::new(env!("CARGO_BIN_EXE_sbr"))
-        .args(["check", "https:///private-token"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-token"));
+    for url in ["https:///private-token", "HTTPS:///private-token"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sbr"))
+            .args(["check", url])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-token"));
+    }
 }
