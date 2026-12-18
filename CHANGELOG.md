@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.17.0
+
+### Added
+
+- **Check a profile without saving it.** Both `sbr check` and `sbr run -c` accept HTTP(S) URLs and `-` for standard input. A positional argument to `check` overrides `-c`.
+
+### Changed
+
+- **Threat model as of December 2026.** `docs/threat-model.md` now covers Iran, Central Asia, Turkey, Pakistan, Myanmar, the EU, North America and Australia, separates what censors deploy from what only research has shown, and re-ranks the open gaps. Address bans lead: failover does not yet know which members share an address. `docs/china.md` has the 2026 blocking waves.
+- **What the data probe does not catch.** The docs now say that it measures the download only and draws no conclusion from a path that goes silent before the first response byte, as under the six to ten packets Iran allows a flow. A `urltest` with a `url` notices that one in its delay probe.
+- **The delay probe sends no `User-Agent`.** It named sbr and its version to the host of the `urltest` `url`, which sees a probe arrive from every server's address. The data probe already sent none.
+- **Where to host the `urltest` file.** The README and the threat model now advise a host that is none of the servers being probed: with the file on one of several servers, that server going down fails every member's probe and the group has nothing to move to.
+- **The Mac app updates itself.** New versions are downloaded, checked and installed when sbr quits, which Settings › Updates turns off. "Get builds from main" there follows each change to main, and turned off again offers to go back to the latest release. A helper inside the app, outside its sandbox, does the replacing. This replaces the `sbr@main` cask.
+
+### Fixed
+
+- **The Mac app links again.** It lists SystemConfiguration, which the updater reads the system proxy settings through, and a failed archive now prints which symbols the linker could not find.
+- **Phones skip the data probe for servers that proved themselves.** On iOS and tvOS each scheduled check pulled 64 KiB through every member of a `urltest`, where it should have skipped those that a connection opened within the hour had moved that much through. Nothing from before a network change or a demotion counts, and a latency test started by hand probes every member.
+- **No blank strip at the top of the iPhone app.** Every page sat under an empty toolbar, which left a gap below the clock and cut pages off as they scrolled. Pages now start there and scroll under the status bar, which blurs what passes behind it.
+
+### Internal
+
+- **The C ABI test links SystemConfiguration.** It failed to link on macOS, since the HTTP client reads the system's proxies through that framework.
+
 ## 0.16.0
 
 ### Added
