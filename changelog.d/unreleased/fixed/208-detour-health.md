@@ -1,0 +1,1 @@
+- **Detour health.** Traffic through a TCP detour now proves the entry that carried it. A stalled stream requests a data probe without counting against the entry.

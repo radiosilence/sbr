@@ -38,6 +38,8 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::Upstream;
+mod carrier;
+tokio::task_local! { pub(super) static DETOUR: (); }
 use crate::cache::CacheFile;
 use crate::fetch::{HttpClient, Target, Url, elapsed_ms};
 use crate::health::{self, Change, Degraded, FREEZE_GRACE, Finish, Health, Record, Signal, Verdict};
@@ -611,7 +613,7 @@ impl Outbound for Selector {
     }
     fn connect<'a>(&'a self, dest: &'a Destination) -> BoxFuture<'a, io::Result<Stream>> {
         let member = self.current();
-        Box::pin(async move { member.connect(dest).await })
+        Box::pin(async move { self.env.connect_member(&member, dest).await })
     }
     fn connect_udp<'a>(&'a self, dest: &'a Destination) -> BoxFuture<'a, io::Result<BoxPacketConn>> {
         let member = self.current();
@@ -1051,7 +1053,7 @@ impl Outbound for UrlTest {
             // sing-box drops the member's history so the next check re-probes
             // it. A connect cut short by the caller's deadline counts too.
             let mut failed = ForgetOnDrop(Some((&self.env, member.tag())));
-            let err = match member.connect(dest).await {
+            let err = match self.env.connect_member(&member, dest).await {
                 Ok(s) => {
                     failed.0 = None;
                     return Ok(s);
@@ -1073,7 +1075,7 @@ impl Outbound for UrlTest {
             };
             // The leaf that failed, before a nested group can move on.
             let failed_leaf = real_tag(member.as_ref());
-            match self.members[i].connect(dest).await {
+            match self.env.connect_member(&self.members[i], dest).await {
                 Ok(s) => {
                     // The member that failed is not otherwise reported: the
                     // connection as a whole succeeded.
