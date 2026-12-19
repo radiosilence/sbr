@@ -275,6 +275,16 @@ impl Record {
         self.events.retain(|e| e.signal != Signal::Closed);
     }
 
+    /// A detoured connection can ask for a probe but cannot establish a failure.
+    pub(crate) fn carrier_probe(&mut self, now: Instant, signal: Signal) -> bool {
+        if self.degraded.is_some()
+            || (signal == Signal::Closed && self.last_carried.is_some_and(|t| now.duration_since(t) < WINDOW))
+        {
+            return false;
+        }
+        self.claim_probe(now, !signal.hard())
+    }
+
     fn claim_probe(&mut self, now: Instant, soft: bool) -> bool {
         let recent = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
         if self.probing
@@ -556,8 +566,16 @@ pub enum Watched {
 
 /// Runs beside a relay and never returns. Sleeps only while the connection
 /// is busy or owed a reply; a quiet keep-alive connection costs no wakeups.
-pub async fn watch(conn: &Conn, mut on: impl FnMut(Watched)) -> Infallible {
-    let a = &conn.activity;
+pub async fn watch(conn: &Conn, on: impl FnMut(Watched)) -> Infallible {
+    watch_activity(&conn.activity, &conn.up, &conn.down, on).await
+}
+
+pub(crate) async fn watch_activity(
+    a: &Activity,
+    sent: &AtomicU64,
+    received: &AtomicU64,
+    mut on: impl FnMut(Watched),
+) -> Infallible {
     loop {
         if !a.armed.load(Ordering::Relaxed) {
             a.notify.notified().await;
@@ -570,7 +588,7 @@ pub async fn watch(conn: &Conn, mut on: impl FnMut(Watched)) -> Infallible {
             tokio::time::sleep(STALL - quiet).await;
             continue;
         }
-        let signal = if conn.down.load(Ordering::Relaxed) == 0 && conn.up.load(Ordering::Relaxed) > 0 {
+        let signal = if received.load(Ordering::Relaxed) == 0 && sent.load(Ordering::Relaxed) > 0 {
             Some(Signal::NoResponse)
         } else if up > down {
             Some(Signal::Waiting)
@@ -603,29 +621,35 @@ pub enum Finish {
 
 pub fn finish(conn: &Conn) -> Option<Finish> {
     let (up, down) = (conn.up.load(Ordering::Relaxed), conn.down.load(Ordering::Relaxed));
-    if down >= PROOF_BYTES {
-        return Some(Finish::Proven);
-    }
-    if down > 0 || up == 0 {
-        return None;
-    }
-    match conn.activity.remote_end.load(Ordering::Relaxed) {
-        EOF => Some(Finish::Failed(Signal::Closed)),
-        RESET => Some(Finish::Failed(Signal::Reset)),
-        _ => None,
+    conn.activity.finish(up, down)
+}
+
+impl Activity {
+    pub(crate) fn finish(&self, up: u64, down: u64) -> Option<Finish> {
+        if down >= PROOF_BYTES {
+            return Some(Finish::Proven);
+        }
+        if down > 0 || up == 0 {
+            return None;
+        }
+        match self.remote_end.load(Ordering::Relaxed) {
+            EOF => Some(Finish::Failed(Signal::Closed)),
+            RESET => Some(Finish::Failed(Signal::Reset)),
+            _ => None,
+        }
     }
 }
 
 /// The outbound side of a relay: records how the remote ends and whether it
 /// stopped inside a TLS record.
-pub struct Observed<'a, S> {
+pub struct Observed<S, A> {
     inner: S,
-    activity: &'a Activity,
+    activity: A,
     framing: Framing,
 }
 
-impl<'a, S> Observed<'a, S> {
-    pub fn new(inner: S, activity: &'a Activity) -> Self {
+impl<S, A> Observed<S, A> {
+    pub fn new(inner: S, activity: A) -> Self {
         Self {
             inner,
             activity,
@@ -634,7 +658,7 @@ impl<'a, S> Observed<'a, S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Observed<'_, S> {
+impl<S: AsyncRead + Unpin, A: std::ops::Deref<Target = Activity> + Unpin> AsyncRead for Observed<S, A> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
@@ -665,7 +689,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Observed<'_, S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Observed<'_, S> {
+impl<S: AsyncWrite + Unpin, A: Unpin> AsyncWrite for Observed<S, A> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
@@ -868,6 +892,21 @@ mod tests {
         r.report(t + 10 * S, Signal::Reset, "2", None);
         assert!(!r.report(t + WINDOW + S, Signal::Reset, "3", None).degraded);
         assert!(r.report(t + WINDOW + 2 * S, Signal::Reset, "4", None).degraded);
+    }
+
+    #[test]
+    fn carrier_suspicion_never_counts_as_failure() {
+        let t = Instant::now();
+        let mut r = Record::default();
+        assert!(r.carrier_probe(t, Signal::Waiting));
+        r.probe_done(t + S, Verdict::Pass);
+        assert!(!r.carrier_probe(t + 50 * S, Signal::Waiting));
+        assert!(r.carrier_probe(t + 50 * S, Signal::Reset));
+        r.probe_done(t + 51 * S, Verdict::Pass);
+        r.carrying(t + 100 * S);
+        assert!(!r.carrier_probe(t + 101 * S, Signal::Closed));
+        assert!(r.suspects().is_empty());
+        assert!(r.degraded().is_none());
     }
 
     #[test]

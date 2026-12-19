@@ -87,7 +87,7 @@ impl Upstream {
     pub async fn connect(&self, dest: &Destination) -> io::Result<Stream> {
         match self {
             Upstream::System(opts, dns) => Ok(Box::new(dial::connect(dest, opts, dns.as_ref()).await?)),
-            Upstream::Detour(o) => o.connect(dest).await,
+            Upstream::Detour(o) => group::DETOUR.scope((), o.connect(dest)).await,
         }
     }
 
@@ -103,7 +103,7 @@ impl Upstream {
                 let fd = None;
                 Ok((Box::new(s), fd))
             }
-            Upstream::Detour(o) => Ok((o.connect(dest).await?, None)),
+            Upstream::Detour(_) => Ok((self.connect(dest).await?, None)),
         }
     }
 
