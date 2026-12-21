@@ -115,16 +115,12 @@ jobs:
           IFS=. read -r major minor patch <<< "$version"
           echo "main_version=$major.$minor.$((patch + 1))-main.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           echo "v$version: release=$release"
-      # A pull request audits when it changes what is in the lockfile or how
-      # cargo resolves or builds it, and builds nothing: it is for review, and
-      # main is where a change is tested (koan's STANDARD §16), so the static
-      # musl command line and the OpenWrt packages, the only builds for musl,
-      # whose libc types differ from glibc's, are checked on main. Its diff is
-      # against its base, the merge commit's first parent. Main and a manual run do everything every
-      # time: a new advisory can land on any day without a change here, and a
-      # release attaches what its own run built. A diff that cannot be worked
-      # out does everything. Steps run under `bash -eo pipefail`, so each grep
-      # is asked in a condition rather than left to fail the step.
+      # A pull request audits and builds nothing: it is for review, and main is
+      # where a change is tested (koan's STANDARD §16), so the static musl
+      # command line and the OpenWrt packages, the only builds for musl, whose
+      # libc types differ from glibc's, are checked on main. Main and a manual
+      # run do everything every time: a new advisory can land on any day
+      # without a change here, and a release attaches what its own run built.
       - id: deps
         env:
           EVENT: ${{ github.event_name }}
@@ -132,11 +128,7 @@ jobs:
           deps=true
           cli=true
           if [ "$EVENT" = pull_request ]; then
-            cli=false
-            if files=$(git diff --name-only HEAD^1 HEAD) \
-              && ! printf '%s\n' "$files" | grep -E '(^|/)Cargo\.lock$|(^|/)Cargo\.toml$|^\.cargo/|^\.github/' > /dev/null; then
-              deps=false
-            fi
+            deps=false cli=false
           fi
           echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
           echo "cli=$cli" | tee -a "$GITHUB_OUTPUT"

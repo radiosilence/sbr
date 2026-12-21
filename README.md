@@ -346,7 +346,7 @@ The Mac app also has an app filter, separate from the tunnel: it counts each app
 
 ## CI
 
-Every push and pull request to `main` runs `cargo fmt`, clippy and the tests on Linux and macOS, with the interop tests running against sing-box, Xray and hysteria on macOS, and builds the xcframework and the Apple app. Each push to `main` uploads an iOS build to TestFlight's internal testers at once, without waiting for the checks; a release's iOS and tvOS builds go to the public group only once every check has passed. See [`apple/README.md`](apple/README.md#ci).
+A pull request runs `cargo fmt`, clippy and the tests on Linux alone. Every push to `main` also runs them on macOS, with the interop tests running against sing-box, Xray and hysteria, audits the dependencies, and builds the xcframework and the Apple app. Each push to `main` uploads an iOS build to TestFlight's internal testers at once, without waiting for the checks; a release's iOS and tvOS builds go to the public group only once every check has passed. See [`apple/README.md`](apple/README.md#ci).
 
 ## Releases
 
