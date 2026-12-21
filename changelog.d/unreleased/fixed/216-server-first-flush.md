@@ -1,0 +1,1 @@
+- **Server-first connections no longer hang on a busy transport.** When an app waits for the server to speak first (SSH, SMTP), sbr sends the VLESS, Trojan or multiplex request on the first read, but if the transport could not take it at once, as XHTTP over HTTP/2 sometimes cannot, the request was never sent. It is now retried until it goes out.
