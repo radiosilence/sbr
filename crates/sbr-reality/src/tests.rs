@@ -205,7 +205,9 @@ async fn unauthenticated_client_browses_the_cover_site_over_h2() {
 #[tokio::test]
 async fn unauthenticated_client_browses_the_cover_site_over_http1() {
     let ck = rcgen::generate_simple_self_signed(vec![SNI.into()]).unwrap();
-    let mut cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(ck.cert.der().to_vec())],
