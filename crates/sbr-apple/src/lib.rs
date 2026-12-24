@@ -404,7 +404,7 @@ pub unsafe extern "C" fn sbr_start_ex(
         // SAFETY: NULL or valid per the contract.
         let o = unsafe { options.as_ref() }
             .copied()
-            .unwrap_or_else(|| sbr_start_options_default());
+            .unwrap_or_else(sbr_start_options_default);
         let launch = Launch {
             base_dir: unsafe { str_arg(o.base_dir) }.map(Into::into),
             tun_fd: (o.tun_fd >= 0).then_some(o.tun_fd),
