@@ -973,12 +973,10 @@ jobs:
   # waits on the submission already made (apple/tools/notarise.sh) rather than
   # submitting again.
   #
-  # The one macOS job left on GitHub's standard runner (the rest run on
-  # `xcode-27`, the larger runner kōan uses, since the standard ones kept
-  # leaving jobs unstarted): it spends most of its time waiting on Apple's
-  # queue, which a runner billed by the minute would charge for, and the
-  # release is already out when it starts, so waiting for a runner only
-  # delays the stapled image.
+  # On `macos-latest`, as `main-build` is: neither compiles anything, so
+  # neither needs the Xcode the builds use `xcode-27` for. The release is
+  # already out when this starts, so waiting for a runner only delays the
+  # stapled image.
   notarise:
     name: Notarise (macOS)
     runs-on: macos-latest

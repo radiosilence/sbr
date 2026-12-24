@@ -1,0 +1,1 @@
+- **The notarising job's comment gives the right reason for its runner.** `xcode-27` is one of GitHub's standard runners, not a larger one billed by the minute; the job stays on `macos-latest` because it compiles nothing.
