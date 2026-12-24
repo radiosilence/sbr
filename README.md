@@ -1,3 +1,5 @@
+<img alt="" src="site/public/apple-touch-icon.png" width="96">
+
 # sbr
 
 A [sing-box](https://github.com/SagerNet/sing-box)-compatible proxy core in Rust, built to be embedded in iOS and macOS apps.
