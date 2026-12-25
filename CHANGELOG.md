@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.17.2
+
+### Changed
+
+- **The app's pages scroll under a header.** It is clear while a page is at its top, and blurs what passes under it as the page scrolls. On the desktop a page used to be cut off below an empty strip.
+
+### Internal
+
+- **Dependencies are updated.** Every crate moves to its newest compatible release that is at least three days old.
+- **Pull requests skip the security audit.** Pull requests run formatting, lint and tests; the security audit runs on `main`.
+- **The notarising job's comment gives the right reason for its runner.** `xcode-27` is one of GitHub's standard runners, not a larger one billed by the minute; the job stays on `macos-latest` because it compiles nothing.
+- **Clippy passes on Rust 1.101.** CI follows stable Rust, whose new release reports a closure that only wraps `sbr_start_options_default`.
+
 ## 0.17.1
 
 ### Fixed
