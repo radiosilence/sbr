@@ -21,7 +21,7 @@ use crate::graph;
 use crate::install::Vpn;
 use crate::proto::Connection;
 use crate::tunnel::POLL;
-use crate::ui::{Chrome, age, chrome, column, narrow, page, problem, row_height, text};
+use crate::ui::{age, column, header, narrow, page, problem, row_height, text};
 
 pub struct ConnectionsPage {
     connections: Entity<Connections>,
@@ -93,7 +93,7 @@ fn matches(c: &Connection, filter: &str) -> bool {
 impl Render for ConnectionsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::of(window, cx);
-        let Chrome { toolbar, header } = chrome("connections", Vec::new(), window, cx);
+        let header = header("connections", Vec::new());
         let c = self.connections.read(cx);
         let connected = c.connected(cx);
         let filter = self.filter.read(cx).value().to_string();
@@ -152,7 +152,7 @@ impl Render for ConnectionsPage {
             list = list.child(self.row(live, peak, narrow, &look));
         }
         content = content.child(list);
-        page(toolbar, "connections", content)
+        page("connections", content)
     }
 }
 

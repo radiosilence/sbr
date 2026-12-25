@@ -12,7 +12,7 @@ use crate::install::Vpn;
 use crate::profile::Profile;
 use crate::profiles::Profiles;
 use crate::swift::Date;
-use crate::ui::{Chrome, chrome, column, narrow, page, problem, row_height, text};
+use crate::ui::{column, header, narrow, page, problem, row_height, text};
 
 pub struct ProfilesPage {
     profiles: Entity<Profiles>,
@@ -53,7 +53,7 @@ impl ProfilesPage {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+        let Some(text) = cx.read_clipboard(ClipboardKind::Standard).and_then(|c| c.text()) else {
             return;
         };
         self.profiles.update(cx, |p, cx| p.add_input(&text, cx));
@@ -95,7 +95,7 @@ impl Render for ProfilesPage {
         let refresh = Button::new("refresh-all", ButtonKind::Bordered)
             .label("update")
             .on_click(move |_, _, cx| vpn.update(cx, |v, cx| v.refresh_profiles(cx)));
-        let Chrome { toolbar, header } = chrome("profiles", vec![refresh.into_any_element()], window, cx);
+        let header = header("profiles", vec![refresh.into_any_element()]);
 
         let mut content = column(&look).child(header);
         let store = self.profiles.read(cx);
@@ -141,7 +141,7 @@ impl Render for ProfilesPage {
             .child(list)
             .child(self.add_section(store.adding, &look, cx.entity()))
             .child(self.rules_section(&look, cx));
-        page(toolbar, "profiles", content)
+        page("profiles", content)
     }
 }
 

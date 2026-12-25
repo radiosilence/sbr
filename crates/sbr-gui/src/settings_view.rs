@@ -14,7 +14,7 @@ use crate::diagnose::Diagnose;
 use crate::install::Vpn;
 use crate::logs::Logs;
 use crate::profiles::Profiles;
-use crate::ui::{Chrome, chrome, problem};
+use crate::ui::{header, problem};
 
 pub struct SettingsPage {
     vpn: Entity<Vpn>,
@@ -78,7 +78,7 @@ fn note(s: &str, look: &Look) -> AnyElement {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::of(window, cx);
-        let Chrome { toolbar, header } = chrome("settings", Vec::new(), window, cx);
+        let header = header("settings", Vec::new());
         let mut sections: Vec<AnyElement> = vec![header.into_any_element()];
         if let Some(e) = self.vpn.read(cx).error.clone() {
             let vpn = self.vpn.clone();
@@ -98,7 +98,7 @@ impl Render for SettingsPage {
         #[cfg(target_os = "macos")]
         sections.extend(crate::update::section(&look, cx));
         sections.push(self.erase(&look));
-        div().size_full().flex().flex_col().children(toolbar).child(
+        div().size_full().flex().flex_col().child(
             Form::new("settings")
                 .sections(sections)
                 .build(&look)
