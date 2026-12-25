@@ -3926,7 +3926,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "koan-kit"
 version = "0.86.0"
-source = "git+https://github.com/radiosilence/koan?rev=2d55fd99448a0455183f01623239fb96bb3808de#2d55fd99448a0455183f01623239fb96bb3808de"
+source = "git+https://github.com/radiosilence/koan?rev=dadd6594b1200a700ddf5676c2558b52f1e85eb7#dadd6594b1200a700ddf5676c2558b52f1e85eb7"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
@@ -3948,7 +3948,7 @@ dependencies = [
 [[package]]
 name = "koan-update"
 version = "0.86.0"
-source = "git+https://github.com/radiosilence/koan?rev=2d55fd99448a0455183f01623239fb96bb3808de#2d55fd99448a0455183f01623239fb96bb3808de"
+source = "git+https://github.com/radiosilence/koan?rev=dadd6594b1200a700ddf5676c2558b52f1e85eb7#dadd6594b1200a700ddf5676c2558b52f1e85eb7"
 dependencies = [
  "block2 0.6.2",
  "libc",
