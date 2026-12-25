@@ -11,7 +11,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
-    use gpui::{AppContext, HeadlessAppContext, px, size};
+    use gpui::{AppContext, TestAppContext, px, size};
     use koan_kit::theme;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,12 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (named, _) => named,
     };
     let (width, height) = if phone { (390.0, 844.0) } else { (880.0, 900.0) };
-    let text_system = gpui_platform::current_platform(true).text_system();
-    let mut cx = HeadlessAppContext::with_platform(
-        text_system,
-        Arc::new(theme::icons::Assets),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_platform(true).text_system())
+        .with_assets(Arc::new(theme::icons::Assets))
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     cx.update(|cx| {
         theme::init(cx);
         if phone {
@@ -69,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut shots = Vec::new();
     for dark in [true, false] {
         let models = models.clone();
-        let window = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let window = cx.open_headless_window(size(px(width), px(height)), |window, cx| {
             if let Some(tab) = tab {
                 let page = cx.new(|cx| sbr_gui::shell::Shell::new(models, tab, window, cx));
                 return koan_kit::components::host(page, window, cx);
@@ -80,8 +79,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cx.update_window(window.into(), |_, window, cx| {
             theme::pin_appearance(Some(dark), window, cx)
         })?;
-        cx.update_window(window.into(), |_, window, _| window.refresh())?;
-        cx.run_until_parked();
+        // The wash is coloured once it is first drawn, and drawn once it is.
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked_with_frame();
+        }
         for (click, at) in &inputs {
             let [x, y, rest @ ..] = at.as_slice() else { continue };
             let position = gpui::point(px(*x), px(*y));
@@ -122,11 +124,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cx.update_window(window.into(), |_, window, cx| {
                     window.dispatch_event(event, cx);
                 })?;
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             cx.advance_clock(std::time::Duration::from_secs(1));
             cx.update_window(window.into(), |_, window, _| window.refresh())?;
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
         shots.push(koan_kit::rgba(cx.capture_screenshot(window.into())?));
     }

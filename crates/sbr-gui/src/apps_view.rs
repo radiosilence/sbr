@@ -17,7 +17,7 @@ use sbr_filter::proto::{AppEntry, AppKind, FirewallSnapshot, Totals, Usage};
 
 use crate::firewall::Firewall;
 use crate::graph::{bytes, rate};
-use crate::ui::{Chrome, age, chrome, column, narrow, page, problem, row_height, text};
+use crate::ui::{age, column, header, narrow, page, problem, row_height, text};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Period {
@@ -240,7 +240,7 @@ impl Render for AppsPage {
                     .into_any_element(),
             );
         }
-        let Chrome { toolbar, header } = chrome("apps", verbs, window, cx);
+        let header = header("apps", verbs);
         let f = self.firewall.read(cx);
         let mut content = column(&look).child(header);
         if let Some(e) = f.error.clone() {
@@ -317,7 +317,7 @@ impl Render for AppsPage {
                     &look,
                 ));
             }
-            return page(toolbar, "apps", content);
+            return page("apps", content);
         };
         content = content.child(self.totals(&s, &look));
 
@@ -373,7 +373,7 @@ impl Render for AppsPage {
             list = list.child(self.row(a, *depth, &names, s.trip, peak, narrow, &look));
         }
         content = content.child(list).child(diagnostics(&s));
-        page(toolbar, "apps", content)
+        page("apps", content)
     }
 }
 

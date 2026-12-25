@@ -1,0 +1,1 @@
+- **The app's pages scroll under a header.** It is clear while a page is at its top, and blurs what passes under it as the page scrolls. On the desktop a page used to be cut off below an empty strip.

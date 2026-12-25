@@ -50,8 +50,7 @@ impl Render for TunnelPage {
         let connect = Button::new("connect", ButtonKind::Bordered)
             .label(if on { "disconnect" } else { "connect" })
             .on_click(move |_, _, cx| tunnel.update(cx, |t, cx| t.set_on(!on, cx)));
-        let crate::ui::Chrome { toolbar, header } =
-            crate::ui::chrome("sbr", vec![connect.into_any_element()], window, cx);
+        let header = crate::ui::header("sbr", vec![connect.into_any_element()]);
 
         let t = self.tunnel.read(cx);
         let samples: Vec<Sample> = t.history.iter().copied().collect();
@@ -174,7 +173,7 @@ impl Render for TunnelPage {
             content = content.child(self.group(g, testing, &open, &this, narrow, &look));
         }
 
-        crate::ui::page(toolbar, "tunnel", content)
+        crate::ui::page("tunnel", content)
     }
 }
 

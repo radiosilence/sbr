@@ -10,7 +10,7 @@ use koan_kit::theme::{Look, Space, Tone, TypeRole, label};
 
 use crate::install::Vpn;
 use crate::logs::{Level, Logs, level};
-use crate::ui::{Chrome, chrome, column, page, text};
+use crate::ui::{column, header, page, text};
 
 pub struct LogsPage {
     logs: Entity<Logs>,
@@ -42,8 +42,10 @@ impl Render for LogsPage {
         let copy = Button::new("copy-logs", ButtonKind::Bordered)
             .label("copy")
             .disabled(empty)
-            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone())));
-        let Chrome { toolbar, header } = chrome("logs", vec![copy.into_any_element()], window, cx);
+            .on_click(move |_, _, cx| {
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(all.clone()))
+            });
+        let header = header("logs", vec![copy.into_any_element()]);
         let logs = self.logs.read(cx);
         let connected = logs.connected(cx);
 
@@ -74,6 +76,6 @@ impl Render for LogsPage {
             lines = lines.child(text(line.clone(), TypeRole::Meta, tone, &look));
         }
         content = content.child(lines);
-        page(toolbar, "logs", content)
+        page("logs", content)
     }
 }

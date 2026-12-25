@@ -30,9 +30,9 @@ uuid = { version = "1.18", features = ["v4"] }
 # koan-kit and GPUI pinned together: koan-kit's revision of koan, and the
 # radiosilence/gpui revision that koan's workspace pins, so Cargo builds a
 # single GPUI. Bump them together.
-koan-kit = { git = "https://github.com/radiosilence/koan", rev = "a4e1dee908d0076288998078a3f3c633eac0d53d" }
-gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "4057e483f9addd199231b5cd9c86fb5e0532731b" }
-gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "4057e483f9addd199231b5cd9c86fb5e0532731b", features = ["font-kit"] }
+koan-kit = { git = "https://github.com/radiosilence/koan", rev = "dadd6594b1200a700ddf5676c2558b52f1e85eb7" }
+gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "8c3fe1fda433b39b3191ca5b1165521d0d60fa52" }
+gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "8c3fe1fda433b39b3191ca5b1165521d0d60fa52", features = ["font-kit"] }
 futures = "0.3"
 block2 = "0.6"
 objc2 = "0.6"
@@ -91,6 +91,6 @@ dispatch2 = "0.3"
 mimalloc = "0.1.52"
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
-gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "4057e483f9addd199231b5cd9c86fb5e0532731b", features = ["test-support"] }
-gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "4057e483f9addd199231b5cd9c86fb5e0532731b", features = ["font-kit", "test-support"] }
+gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "8c3fe1fda433b39b3191ca5b1165521d0d60fa52", features = ["test-support"] }
+gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "8c3fe1fda433b39b3191ca5b1165521d0d60fa52", features = ["font-kit", "test-support"] }
 image = { version = "0.25.1", default-features = false, features = ["png"] }

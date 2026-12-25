@@ -4,7 +4,7 @@
 
 use koan_kit::app::*;
 use koan_kit::components::sheet::{self, Layer};
-use koan_kit::components::{Frost, TabStrip, bar_probe, page_shown};
+use koan_kit::components::{BlurHeader, TabStrip, Toolbar, moves_window, page_shown};
 use koan_kit::theme::wash::{Sleeve, Wash, WindowWash};
 use koan_kit::theme::{Icon, KoanTheme, Look};
 
@@ -229,10 +229,21 @@ impl Render for Shell {
             });
         }
         page_shown(self.tab.title(), window, cx);
-        // On a phone, as koan-gui's shell: the page scrolls under the status
-        // bar, which is frosted while it does, and the tab bar's surface runs
-        // on under the home indicator. A desktop window has no insets.
+        // The page scrolls under the header: on a phone the status bar's
+        // ground, and on a desktop, which has no insets, a bare toolbar under
+        // the window's buttons that moves the window. A phone's tab bar runs
+        // its surface on under the home indicator.
         let insets = crate::ui::insets(window);
+        let header = BlurHeader::new("header").clear_of(Edges {
+            top: insets.top,
+            ..Edges::default()
+        });
+        let header = if crate::ui::phone() {
+            header
+        } else {
+            let strip = moves_window(div().id("title").size_full(), window, cx);
+            header.toolbar(Toolbar::new().under_window_buttons(true).principal(strip))
+        };
         let foot = if crate::ui::phone() {
             look.palette.surface.hsla()
         } else {
@@ -253,20 +264,7 @@ impl Render for Shell {
             .pl(insets.left)
             .pr(insets.right)
             .child(div().flex_1().min_h_0().overflow_hidden().child(page))
-            .when(crate::ui::phone(), |shell| {
-                shell.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(insets.top)
-                        // A tap on the clock is not one on what is under it.
-                        .occlude()
-                        .child(Frost::bar())
-                        .child(bar_probe()),
-                )
-            })
+            .child(header)
             .child(
                 div()
                     .flex_shrink_0()
