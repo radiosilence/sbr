@@ -23,7 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 regex = "1.13"
 aho-corasick = "1.1"
 ipnet = "2"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 flate2 = "1"
 arc-swap = "1"
