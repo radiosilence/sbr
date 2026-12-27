@@ -49,7 +49,7 @@ redb = "4"
 # ShadowTLS, AnyTLS, WireGuard.
 quinn-udp = { version = "0.6", default-features = false }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
-md-5 = "0.10"
+md-5 = "0.11"
 boringtun = { package = "defguard_boringtun", version = "0.7", default-features = false }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-ipv4-fragmentation", "socket-udp", "async"] }
 
