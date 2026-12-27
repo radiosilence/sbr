@@ -44,7 +44,7 @@ futures-util.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-redb = "4"
+redb = "5"
 
 # ShadowTLS, AnyTLS, WireGuard.
 quinn-udp = { version = "0.6", default-features = false }
