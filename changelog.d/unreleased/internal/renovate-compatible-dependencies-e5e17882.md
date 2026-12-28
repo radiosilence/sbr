@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `h3`, `h3-quinn`, `libc`, `tokio`.
