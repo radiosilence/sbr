@@ -1,0 +1,1 @@
+- **SHAKE128 comes from the `shake` crate.** `sha3` 0.12 moved it there. VMess is the only user.

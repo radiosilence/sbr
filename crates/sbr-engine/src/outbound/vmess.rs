@@ -13,7 +13,7 @@ use aws_lc_rs::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, U
 use aws_lc_rs::digest;
 use sbr_config::{PacketEncoding, VmessOutbound};
 use sbr_core::{BoxFuture, BoxPacketConn, Destination, Outbound, Stream};
-use sha3::digest::{ExtendableOutput, Update, XofReader};
+use shake::digest::{ExtendableOutput, Update, XofReader};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::proto::{Framing, PacketHandle, StreamPacketConn, put_vmess_addr};
@@ -218,13 +218,13 @@ fn seal(key: &LessSafeKey, nonce: [u8; 12], aad: &[u8], buf: &mut Vec<u8>, start
     buf.extend_from_slice(tag.as_ref());
 }
 
-fn shake(seed: &[u8]) -> sha3::Shake128Reader {
-    let mut h = sha3::Shake128::default();
+fn shake(seed: &[u8]) -> shake::Shake128Reader {
+    let mut h = shake::Shake128::default();
     h.update(seed);
     h.finalize_xof()
 }
 
-fn next_u16(r: &mut sha3::Shake128Reader) -> u16 {
+fn next_u16(r: &mut shake::Shake128Reader) -> u16 {
     let mut b = [0u8; 2];
     r.read(&mut b);
     u16::from_be_bytes(b)
@@ -266,7 +266,7 @@ struct Codec {
     body: Option<LessSafeKey>,
     nonce: [u8; 16],
     count: u32,
-    mask: Option<sha3::Shake128Reader>,
+    mask: Option<shake::Shake128Reader>,
     /// Authenticated length: key and its own counter (nonce base = request nonce).
     len_key: Option<(LessSafeKey, [u8; 16], u32)>,
     /// Counters may pass [`MAX_CHUNKS`] and repeat nonces.
