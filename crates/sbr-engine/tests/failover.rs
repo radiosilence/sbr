@@ -677,3 +677,110 @@ async fn network_change_reselects_by_member_order() {
     assert!(on_a.is_some(), "a selected again after the network change");
     i.shutdown();
 }
+
+/// An exit that dials through a group: when a member is demoted, the exit's
+/// session stuck on it ends at once instead of holding its connection until
+/// the connect deadline. One that works stays.
+#[tokio::test]
+async fn an_exits_session_leaves_a_demoted_entry() {
+    let web = web().await;
+    let a = censor(connect_proxy(Duration::ZERO).await).await;
+    let b = connect_proxy(Duration::from_millis(150)).await;
+    let x = connect_proxy(Duration::ZERO).await;
+    let cfg = format!(
+        r#"{{"log":{{"level":"warn"}},
+        "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+        "outbounds":[
+            {{"type":"http","tag":"x","server":"127.0.0.1","server_port":{x},"detour":"auto"}},
+            {{"type":"urltest","tag":"auto","outbounds":["a","b"],"url":"http://127.0.0.1:{web}/big","interval":"10m"}},
+            {{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}},
+            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}]}}"#,
+        a.port
+    );
+    let i = start(&cfg).await;
+    let groups = i.engine.groups();
+    let ready = until(Duration::from_secs(10), async || {
+        now(&i, "auto") == "a" && groups.history("b").is_some()
+    })
+    .await;
+    assert!(ready.is_some(), "a selected at start");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (target, inbound) = (echo().await, port(&i, "in"));
+    let mut open = socks_connect(inbound, target).await;
+    open.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    open.read_exact(&mut buf).await.unwrap();
+
+    // `a` answers, and swallows what `x` sends its server through it.
+    a.set(BLACKHOLE);
+    let mut stuck = TcpStream::connect(("127.0.0.1", inbound)).await.unwrap();
+    stuck
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let stuck = tokio::spawn(async move {
+        let mut head = [0u8; 12];
+        stuck.read_exact(&mut head).await.map(|_| head)
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stuck.is_finished());
+
+    a.set(FREEZE);
+    groups.urltest("auto").unwrap().url_test(true).await;
+    assert!(groups.degraded("a").is_some());
+    assert_eq!(now(&i, "auto"), "b");
+    let head = tokio::time::timeout(Duration::from_secs(2), stuck)
+        .await
+        .expect("the session stuck on a was closed")
+        .unwrap();
+    assert!(!matches!(head, Ok(h) if &h[9..] == b"200"), "{head:?}");
+    assert!(groups.degraded("x").is_none(), "the exit is not blamed");
+
+    open.write_all(b"ping").await.unwrap();
+    open.read_exact(&mut buf).await.unwrap();
+    bulk_echo(socks_connect(inbound, target).await, 1 << 20).await;
+    i.shutdown();
+}
+
+/// What an outbound carried through a group's old member proves nothing
+/// about the new one.
+#[tokio::test]
+async fn a_switch_ends_the_proofs_of_what_dials_through_the_group() {
+    let socks = |tag: &str, detour: &str| {
+        format!(r#"{{"type":"socks","tag":"{tag}","server":"127.0.0.1","server_port":1{detour}}}"#)
+    };
+    let via = |tag: &str, detour: &str| socks(tag, &format!(r#","detour":"{detour}""#));
+    let select = |tag: &str, members: &str| format!(r#"{{"type":"selector","tag":"{tag}","outbounds":[{members}]}}"#);
+    let i = start(&format!(
+        r#"{{"log":{{"level":"warn"}},"outbounds":[{}]}}"#,
+        [
+            socks("a", ""),
+            socks("b", ""),
+            select("group", r#""a","b""#),
+            select("outer", r#""group","b""#),
+            select("elsewhere", r#""b","group""#),
+            via("direct", "group"),
+            via("chained", "direct"),
+            via("nested", "outer"),
+            via("other", "elsewhere"),
+        ]
+        .join(",")
+    ))
+    .await;
+    let groups = i.engine.groups();
+    let tags = ["a", "b", "direct", "chained", "nested", "other"];
+    let proven = || {
+        let hour = Duration::from_secs(3600);
+        tags.map(|t| groups.health.with(t, |r| r.proven_within(Instant::now(), hour)))
+    };
+    for t in tags {
+        groups.health.with(t, |r| r.prove(Instant::now()));
+    }
+    let group = i.engine.outbound("group").unwrap().as_group().unwrap();
+    assert!(group.select("a"));
+    assert_eq!(proven(), [true; 6], "no change");
+    assert!(group.select("b"));
+    assert_eq!(proven(), [true, true, false, false, false, true]);
+    i.shutdown();
+}

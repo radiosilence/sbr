@@ -181,7 +181,7 @@ impl Engine {
                 let out = &self.outbounds[outbound];
                 let dest = options.apply(&meta.destination);
                 debug!(inbound = %meta.inbound, dest = %meta.destination, domain = meta.sniffed_domain.as_deref().unwrap_or(""), outbound = out.tag(), "route");
-                let opened = Instant::now();
+                let began = Instant::now();
                 let dialed = self.chain(outbound).first().cloned();
                 let connected = tokio::time::timeout(CONNECT_DEADLINE, out.connect(&dest))
                     .await
@@ -212,11 +212,11 @@ impl Engine {
                         let leaf = conn.chain.first().cloned().unwrap_or_else(|| out.tag().into());
                         // A group that switched during the connect leaves it
                         // open which member carried the connection.
-                        let opened = (dialed.as_ref() == Some(&leaf)).then_some(opened);
+                        let certain = dialed.as_ref() == Some(&leaf);
                         let client = crate::track::Counted { inner: client, conn };
                         let remote = health::Observed::new(remote, &conn.activity);
                         let watch = health::watch(conn, |w| match w {
-                            health::Watched::Stalled(s) => self.groups.report(&leaf, s, &dest, Some(conn.id)),
+                            health::Watched::Stalled(s) => self.groups.report(&leaf, s, &dest, Some(conn.id), began),
                             health::Watched::Recovered => self.groups.retract(&leaf, conn.id),
                         });
                         let r = tokio::select! {
@@ -225,7 +225,7 @@ impl Engine {
                             _ = cancelled.wait() => Ok(()),
                             never = watch => match never {},
                         };
-                        self.groups.finished(&leaf, conn, &dest, opened);
+                        self.groups.finished(&leaf, conn, &dest, began, certain);
                         r
                     }
                     Err(e) => {
@@ -234,7 +234,7 @@ impl Engine {
                         if out.kind() != "block"
                             && let Some(leaf) = self.chain(outbound).first()
                         {
-                            self.groups.report(leaf, health::Signal::Connect, &dest, None);
+                            self.groups.report(leaf, health::Signal::Connect, &dest, None, began);
                         }
                         let err = OpenError::Io(e);
                         client.inner.fail(&err).await?;

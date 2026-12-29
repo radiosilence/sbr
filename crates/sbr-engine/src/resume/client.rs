@@ -131,6 +131,7 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
     // and the wait before the next attempt.
     let mut since = Instant::now();
     let mut backoff = Duration::ZERO;
+    let mut connected = since.into_std();
     loop {
         let end = std::future::poll_fn(|cx| core.poll_link(&mut link, cx)).await;
         let why = match end {
@@ -170,7 +171,8 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
             _ => None,
         };
         if let Some(s) = signal {
-            ctx.groups.report(&ctx.blame(link.leaf.as_ref()), s, &core.dest, None);
+            ctx.groups
+                .report(&ctx.blame(link.leaf.as_ref()), s, &core.dest, None, connected);
         }
         if answered {
             since = Instant::now();
@@ -182,7 +184,10 @@ async fn run(ctx: Arc<Ctx>, mut core: Core, mut link: Link, key: u64) {
         let tried = link.leaf.take();
         drop(link);
         match reconnect(&ctx, &mut core, &mut seq, since, &mut backoff, tried).await {
-            Some(l) => link = l,
+            Some(l) => {
+                link = l;
+                connected = std::time::Instant::now();
+            }
             None => break,
         }
     }
@@ -236,6 +241,7 @@ async fn reconnect(
         let leaf = ctx.leaf();
         tried = leaf.clone();
         let dest = super::dest();
+        let began = std::time::Instant::now();
         let attempt = tokio::time::timeout(CONNECT_TIMEOUT, ctx.inner.connect(&dest));
         tokio::pin!(attempt);
         let result = loop {
@@ -253,12 +259,12 @@ async fn reconnect(
             Some(Ok(Err(e))) => {
                 debug!(outbound = ctx.inner.tag(), error = %e, "resume: reconnect failed");
                 ctx.groups
-                    .report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
+                    .report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None, began);
             }
             Some(Err(_)) => {
                 debug!(outbound = ctx.inner.tag(), "resume: reconnect timed out");
                 ctx.groups
-                    .report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None);
+                    .report(&ctx.blame(leaf.as_ref()), Signal::Connect, &core.dest, None, began);
             }
             None => *backoff = Duration::ZERO,
         }

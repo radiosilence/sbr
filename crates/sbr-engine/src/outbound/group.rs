@@ -27,6 +27,8 @@
 //! in parallel, adopts the first member that answers instead of waiting for
 //! all of them, and varies each period by up to [`JITTER`] either way.
 
+mod detour;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,10 +39,13 @@ use sbr_core::{BoxFuture, BoxPacketConn, Destination, Group, Outbound, Stream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+#[cfg(test)]
+pub(super) use self::detour::gone;
+pub(super) use self::detour::{Detoured, Udp, is_gone};
 use super::Upstream;
 use crate::cache::CacheFile;
 use crate::fetch::{HttpClient, Target, Url, elapsed_ms};
-use crate::health::{self, Change, Degraded, FREEZE_GRACE, Finish, Health, Record, Signal, Verdict};
+use crate::health::{self, Change, Degraded, FREEZE_GRACE, Finish, Health, Outcome, Record, Signal, Verdict};
 use crate::track::{Conn, Tracker};
 
 /// sing-box defaults.
@@ -80,6 +85,12 @@ pub struct GroupEnv {
     /// What a data probe through each leaf fetches when no `url` applies:
     /// the leaf's own server, reached through the leaf.
     pub(crate) targets: OnceLock<HashMap<String, Destination>>,
+    /// The `detour` of each outbound that has one.
+    pub(crate) detours: OnceLock<HashMap<String, String>>,
+    /// Open sessions dialled through a `detour`.
+    sessions: Arc<detour::Sessions>,
+    /// How long a session over a demoted member may wait for a reply.
+    freeze_grace: Duration,
     pub health: Health,
     /// Scheduled data probes skip a leaf proven within this
     /// ([`health::PROOF_TTL`]).
@@ -114,6 +125,9 @@ impl GroupEnv {
             urltests: OnceLock::new(),
             outbounds: OnceLock::new(),
             targets: OnceLock::new(),
+            detours: OnceLock::new(),
+            sessions: Arc::default(),
+            freeze_grace: FREEZE_GRACE,
             health: Health::default(),
             proof_ttl: health::PROOF_TTL,
             handle: OnceLock::new(),
@@ -129,10 +143,46 @@ impl GroupEnv {
         self.on_switch.lock().unwrap_or_else(|e| e.into_inner()).push(f);
     }
 
-    fn switched(&self) {
+    /// `group` selects another member.
+    fn switched(&self, group: &str) {
+        self.end_proofs(group);
+        self.sessions.switched();
         for f in self.on_switch.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             f();
         }
+    }
+
+    /// What outbounds that dial through `group` carried says nothing about
+    /// the member it selects now.
+    fn end_proofs(&self, group: &str) {
+        let now = Instant::now();
+        for exit in self.detours.get().into_iter().flat_map(HashMap::keys) {
+            if self.dials_through(exit, group) {
+                self.health.with(exit, |r| r.forget_proof(now));
+            }
+        }
+    }
+
+    /// Whether `group` is on the path `exit` reaches its server by.
+    fn dials_through(&self, exit: &str, group: &str) -> bool {
+        let Some(detours) = self.detours.get() else {
+            return false;
+        };
+        let mut at = exit.to_owned();
+        // Configs whose detours and groups form a cycle are refused.
+        while let Some(mut cur) = detours.get(&at).and_then(|d| self.leaf(d)) {
+            loop {
+                if cur.tag() == group {
+                    return true;
+                }
+                match cur.as_group().map(|g| g.selected()) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            at = cur.tag().to_owned();
+        }
+        false
     }
 
     /// The device is going to sleep: probe loops stop at their next round
@@ -217,17 +267,23 @@ impl GroupEnv {
     /// `url` overrides the URL-less handshake measurement.
     async fn measure(&self, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
         let tag = real_tag(o.as_ref());
-        let r = match url {
-            Some(u) => self.http.probe(o.as_ref(), u).await,
-            None => {
-                let leaf = real_leaf(o);
-                match leaf.probe_rtt() {
-                    Some(rtt) => tokio::time::timeout(crate::fetch::TIMEOUT, rtt)
-                        .await
-                        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "probe timed out")))
-                        .map(|d| d.as_millis().clamp(1, u16::MAX as u128) as u16),
-                    None => self.handshake(leaf.tag()).await,
+        let r = loop {
+            let began = Instant::now();
+            let r = match url {
+                Some(u) => self.http.probe(o.as_ref(), u).await,
+                None => {
+                    let leaf = real_leaf(o);
+                    match leaf.probe_rtt() {
+                        Some(rtt) => tokio::time::timeout(crate::fetch::TIMEOUT, rtt)
+                            .await
+                            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "probe timed out")))
+                            .map(|d| d.as_millis().clamp(1, u16::MAX as u128) as u16),
+                        None => self.handshake(leaf.tag()).await,
+                    }
                 }
+            };
+            if r.is_ok() || !self.cut_short(&tag, began) {
+                break r;
             }
         };
         match &r {
@@ -297,15 +353,35 @@ impl GroupEnv {
         self.health.degraded(tag)
     }
 
-    /// A passive signal from a connection carried by `leaf`.
-    pub(crate) fn report(self: &Arc<Self>, leaf: &str, signal: Signal, dest: &Destination, conn: Option<u64>) {
+    /// Whether a probe of `tag` that began at `began` and has just failed ran
+    /// over a session sbr closed. It is then made again.
+    fn cut_short(&self, tag: &str, began: Instant) -> bool {
+        self.health.with(tag, |r| r.excused(Instant::now(), began))
+    }
+
+    /// A passive signal from a connection carried by `leaf`, dialed at `began`.
+    pub(crate) fn report(
+        self: &Arc<Self>,
+        leaf: &str,
+        signal: Signal,
+        dest: &Destination,
+        conn: Option<u64>,
+        began: Instant,
+    ) {
         let carrying = signal == Signal::Closed && self.tracker.carrying(leaf, conn);
         let (out, suspects) = self.health.with(leaf, |r| {
             let now = Instant::now();
             if carrying {
                 r.carrying(now);
             }
-            let out = r.report(now, signal, &dest.to_string(), conn);
+            let out = if r.excused(now, began) {
+                Outcome {
+                    ignored: true,
+                    ..Outcome::default()
+                }
+            } else {
+                r.report(now, signal, &dest.to_string(), conn)
+            };
             let suspects = out.confirm.then(|| r.suspects().join(", "));
             (out, suspects)
         });
@@ -347,12 +423,21 @@ impl GroupEnv {
         self.health.with(leaf, |r| r.retract(conn));
     }
 
-    /// A relay on `leaf` ended. `opened` is when its connection was dialed,
-    /// if it is certain that `leaf` carried it.
-    pub(crate) fn finished(self: &Arc<Self>, leaf: &str, conn: &Conn, dest: &Destination, opened: Option<Instant>) {
+    /// A relay on `leaf` ended. Its connection was dialed at `began`, and
+    /// `certain` says that it was `leaf` that carried it.
+    pub(crate) fn finished(
+        self: &Arc<Self>,
+        leaf: &str,
+        conn: &Conn,
+        dest: &Destination,
+        began: Instant,
+        certain: bool,
+    ) {
         match health::finish(conn) {
-            Some(Finish::Proven) => self.health.with(leaf, |r| r.success(Instant::now(), opened)),
-            Some(Finish::Failed(s)) => self.report(leaf, s, dest, Some(conn.id)),
+            Some(Finish::Proven) => self
+                .health
+                .with(leaf, |r| r.success(Instant::now(), certain.then_some(began))),
+            Some(Finish::Failed(s)) => self.report(leaf, s, dest, Some(conn.id), began),
             None => {}
         }
     }
@@ -388,13 +473,18 @@ impl GroupEnv {
             health: &self.health,
             tag: &tag,
         };
-        let opened = Instant::now();
-        let v = self.http.data_probe(leaf.as_ref(), &target).await;
+        let v = loop {
+            let opened = Instant::now();
+            let v = self.http.data_probe(leaf.as_ref(), &target).await;
+            debug!(outbound = %tag, verdict = ?v, "data probe");
+            if v == Verdict::Pass {
+                self.health.with(&tag, |r| r.prove(opened));
+            } else if self.cut_short(&tag, opened) {
+                continue;
+            }
+            break v;
+        };
         std::mem::forget(slot);
-        debug!(outbound = %tag, verdict = ?v, "data probe");
-        if v == Verdict::Pass {
-            self.health.with(&tag, |r| r.prove(opened));
-        }
         self.probed(&tag, v);
     }
 
@@ -420,6 +510,8 @@ impl GroupEnv {
             "outbound degraded"
         );
         self.recheck_containing(tag);
+        // After the switch, so that what is dialled again takes the new member.
+        self.leave(tag);
         // Connections that were carrying data get the grace a WAN stall
         // needs to pass; those still stalled after it are frozen.
         let env = self.clone();
@@ -591,7 +683,7 @@ impl Group for Selector {
             return true;
         }
         info!(group = %self.tag, outbound = tag, "selector switched");
-        self.env.switched();
+        self.env.switched(&self.tag);
         if let Some(c) = &self.env.cache {
             c.store_selected(&self.tag, tag);
         }
@@ -849,7 +941,7 @@ impl UrlTest {
             return;
         }
         info!(group = %self.tag, outbound = self.members[i].tag(), "urltest switched");
-        self.env.switched();
+        self.env.switched(&self.tag);
         if self.interrupt {
             self.env.tracker.close_through(&self.tag);
         }
@@ -867,6 +959,7 @@ impl UrlTest {
         let cur = self.selected.load(Ordering::Relaxed);
         if cur == usize::MAX {
             self.selected.store(i, Ordering::Relaxed);
+            self.env.end_proofs(&self.tag);
         } else if measured && i != cur {
             self.switch_to(i);
             return (true, measured);
@@ -1049,6 +1142,7 @@ impl Outbound for UrlTest {
         self.touch();
         let member = self.current();
         Box::pin(async move {
+            let began = Instant::now();
             // sing-box drops the member's history so the next check re-probes
             // it. A connect cut short by the caller's deadline counts too.
             let mut failed = ForgetOnDrop(Some((&self.env, member.tag())));
@@ -1074,11 +1168,12 @@ impl Outbound for UrlTest {
             };
             // The leaf that failed, before a nested group can move on.
             let failed_leaf = real_tag(member.as_ref());
+            detour::falls_back_to(self.members[i].as_ref());
             match self.members[i].connect(dest).await {
                 Ok(s) => {
                     // The member that failed is not otherwise reported: the
                     // connection as a whole succeeded.
-                    self.env.report(&failed_leaf, Signal::Connect, dest, None);
+                    self.env.report(&failed_leaf, Signal::Connect, dest, None, began);
                     // Before the caller registers the connection, whose chain
                     // is read from the group's selection.
                     let _g = self.update.lock().unwrap();
