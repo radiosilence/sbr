@@ -1445,6 +1445,17 @@ mod tests {
             self.env.report(exit, signal, &dest, None, Instant::now());
         }
 
+        /// Enough failures to demote `exit`, which was probed too lately to be
+        /// probed again: the first dial is its entry's check.
+        fn accuse(&self, exit: &str) {
+            let now = Instant::now();
+            self.env.health.with(exit, |r| {
+                r.report(now, Signal::Reset, "0", None);
+                r.absolve(now);
+            });
+            (1..=3).for_each(|i| self.signal(exit, Signal::NoResponse, i));
+        }
+
         /// Enough failures to demote `exit`, and the end of the check.
         async fn burst(&self, exit: &str) {
             for n in 1..=3 {
@@ -1586,7 +1597,7 @@ mod tests {
         let n = Entries::simple();
         n.take_down("b");
         let closed = n.net.gate.write().await;
-        (1..=3).for_each(|i| n.signal("x", Signal::NoResponse, i));
+        n.accuse("x");
         n.dialling().await;
         // `a` passes, but the group has moved to `b`, where `x` fails anew.
         n.env.store("a", 900);
@@ -1605,7 +1616,7 @@ mod tests {
         let before = Instant::now();
         n.env.network_changed();
         let closed = n.net.gate.write().await;
-        (1..=3).for_each(|i| n.signal("x", Signal::NoResponse, i));
+        n.accuse("x");
         n.dialling().await;
         n.env.probed("a", Verdict::Reset, before, Probe::Signalled);
         drop(closed);
@@ -1637,7 +1648,7 @@ mod tests {
                     env.conclude("x", v, Instant::now(), Probe::Signalled).await;
                 }),
                 None => {
-                    (1..=3).for_each(|i| n.signal("x", Signal::NoResponse, i));
+                    n.accuse("x");
                     tokio::spawn(async {})
                 }
             };
