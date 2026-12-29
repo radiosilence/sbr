@@ -87,6 +87,10 @@ pub const PROOF_TTL: Duration = if crate::MOBILE {
 /// keep the radio up with probes.
 pub const QUIET_AFTER_FALSE_ALARM: Duration = Duration::from_secs(300);
 
+/// How long after sbr closed sessions of a leaf its failures are put down to
+/// that.
+const EXCUSED: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     /// Reset before the remote sent anything (or a data probe was reset).
@@ -172,7 +176,8 @@ pub struct Outcome {
     /// Like `probe`, for a burst of closes that degrades only if the leaf's
     /// delay probe or data probe then fails.
     pub confirm: bool,
-    /// A close while the leaf carries data elsewhere; not counted.
+    /// A close while the leaf carries data elsewhere, or a failure sbr caused
+    /// by closing the leaf's sessions; not counted.
     pub ignored: bool,
 }
 
@@ -203,6 +208,8 @@ pub struct Record {
     /// Flows opened before this prove nothing: the last demotion, failed
     /// delay probe, network change, long sleep or test by hand.
     since: Option<Instant>,
+    /// When sbr last closed sessions of the leaf.
+    excused: Option<Instant>,
 }
 
 impl Record {
@@ -212,7 +219,10 @@ impl Record {
         if self.degraded.is_some() {
             return out;
         }
-        if signal == Signal::Closed && self.last_carried.is_some_and(|t| now.duration_since(t) < WINDOW) {
+        let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
+        let carrying = signal == Signal::Closed && within(self.last_carried, WINDOW);
+        let excused = signal.hard() && within(self.excused, EXCUSED);
+        if carrying || excused {
             out.ignored = true;
             return out;
         }
@@ -382,6 +392,11 @@ impl Record {
     pub fn forget_proof(&mut self, now: Instant) {
         self.proven = None;
         self.since = Some(now);
+    }
+
+    /// sbr is closing sessions of the leaf, which its connections see fail.
+    pub fn excuse(&mut self, now: Instant) {
+        self.excused = Some(now);
     }
 
     /// A stalled connection started receiving again: it wasn't frozen.

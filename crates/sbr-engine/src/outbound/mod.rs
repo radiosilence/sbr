@@ -32,6 +32,7 @@ use sbr_core::dial::{self, DialOptions};
 use sbr_core::dns::{Dns, ResolverSpec};
 use sbr_core::{BoxPacketConn, Destination, Stream};
 
+use group::Detoured;
 pub use group::{GroupEnv, Selector, UrlTest};
 #[doc(hidden)]
 pub use mux::fuzz_session as fuzz_mux_session;
@@ -138,6 +139,7 @@ pub fn build_all(configs: &[OutboundConfig], ctx: &BuildContext) -> Result<Vec<A
         visiting: vec![false; configs.len()],
         servers: HashMap::new(),
         urltests: HashMap::new(),
+        detours: HashMap::new(),
         current: None,
     };
     for i in 0..configs.len() {
@@ -145,6 +147,7 @@ pub fn build_all(configs: &[OutboundConfig], ctx: &BuildContext) -> Result<Vec<A
     }
     let _ = ctx.groups.servers.set(b.servers);
     let _ = ctx.groups.urltests.set(b.urltests);
+    let _ = ctx.groups.detours.set(b.detours);
     let _ = ctx.groups.outbounds.set(
         configs
             .iter()
@@ -170,6 +173,8 @@ struct Builder<'a> {
     /// Leaf tag → how to reach its own server (URL-less urltest probes).
     servers: HashMap<String, (Upstream, Destination)>,
     urltests: HashMap<String, Arc<UrlTest>>,
+    /// Outbound tag → its `detour`.
+    detours: HashMap<String, String>,
     /// The outbound being built, whose tag DNS rules may match.
     current: Option<usize>,
 }
@@ -252,11 +257,19 @@ impl Builder<'_> {
     }
 
     fn upstream(&mut self, d: &Dial) -> Result<Upstream, BuildError> {
-        let detour = match &d.detour {
-            Some(t) => Some(self.dep(t)?),
-            None => None,
-        };
-        let tag = self.current.map(|i| self.configs[i].tag.as_str());
+        let current = self.current.map(|i| &self.configs[i]);
+        let tag = current.map(|c| c.tag.as_str());
+        let mut detour = d.detour.as_deref().map(|t| self.dep(t)).transpose()?;
+        if let (Some(o), Some(c), Some(t)) = (&mut detour, current, &d.detour) {
+            self.detours.insert(c.tag.clone(), t.clone());
+            // Every other protocol's UDP associations carry QUIC, which
+            // closes its connection by itself when the path goes silent.
+            let ends_udp = matches!(
+                c.kind,
+                OutboundKind::WireGuard(_) | OutboundKind::Shadowsocks(_) | OutboundKind::Socks(_)
+            );
+            *o = Arc::new(Detoured::new(o.clone(), &c.tag, self.ctx.groups.clone(), ends_udp));
+        }
         let ctx = BuildContext {
             dns: self.ctx.dns_for(tag, d),
             default_resolver: None,

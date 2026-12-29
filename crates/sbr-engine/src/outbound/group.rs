@@ -27,6 +27,8 @@
 //! in parallel, adopts the first member that answers instead of waiting for
 //! all of them, and varies each period by up to [`JITTER`] either way.
 
+mod detour;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +39,7 @@ use sbr_core::{BoxFuture, BoxPacketConn, Destination, Group, Outbound, Stream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub(super) use self::detour::Detoured;
 use super::Upstream;
 use crate::cache::CacheFile;
 use crate::fetch::{HttpClient, Target, Url, elapsed_ms};
@@ -80,6 +83,12 @@ pub struct GroupEnv {
     /// What a data probe through each leaf fetches when no `url` applies:
     /// the leaf's own server, reached through the leaf.
     pub(crate) targets: OnceLock<HashMap<String, Destination>>,
+    /// The `detour` of each outbound that has one.
+    pub(crate) detours: OnceLock<HashMap<String, String>>,
+    /// Open sessions dialled through a `detour`.
+    sessions: detour::Sessions,
+    /// How long a session over a demoted member may wait for a reply.
+    freeze_grace: Duration,
     pub health: Health,
     /// Scheduled data probes skip a leaf proven within this
     /// ([`health::PROOF_TTL`]).
@@ -114,6 +123,9 @@ impl GroupEnv {
             urltests: OnceLock::new(),
             outbounds: OnceLock::new(),
             targets: OnceLock::new(),
+            detours: OnceLock::new(),
+            sessions: detour::Sessions::default(),
+            freeze_grace: FREEZE_GRACE,
             health: Health::default(),
             proof_ttl: health::PROOF_TTL,
             handle: OnceLock::new(),
@@ -129,10 +141,45 @@ impl GroupEnv {
         self.on_switch.lock().unwrap_or_else(|e| e.into_inner()).push(f);
     }
 
-    fn switched(&self) {
+    /// `group` selects another member.
+    fn switched(&self, group: &str) {
+        self.end_proofs(group);
         for f in self.on_switch.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             f();
         }
+    }
+
+    /// What outbounds that dial through `group` carried says nothing about
+    /// the member it selects now.
+    fn end_proofs(&self, group: &str) {
+        let now = Instant::now();
+        for exit in self.detours.get().into_iter().flat_map(HashMap::keys) {
+            if self.dials_through(exit, group) {
+                self.health.with(exit, |r| r.forget_proof(now));
+            }
+        }
+    }
+
+    /// Whether `group` is on the path `exit` reaches its server by.
+    fn dials_through(&self, exit: &str, group: &str) -> bool {
+        let Some(detours) = self.detours.get() else {
+            return false;
+        };
+        let mut at = exit.to_owned();
+        // Configs whose detours and groups form a cycle are refused.
+        while let Some(mut cur) = detours.get(&at).and_then(|d| self.leaf(d)) {
+            loop {
+                if cur.tag() == group {
+                    return true;
+                }
+                match cur.as_group().map(|g| g.selected()) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            at = cur.tag().to_owned();
+        }
+        false
     }
 
     /// The device is going to sleep: probe loops stop at their next round
@@ -403,6 +450,7 @@ impl GroupEnv {
             Change::Degraded => self.on_degraded(tag),
             Change::Readmitted => {
                 info!(outbound = tag, "outbound readmitted");
+                self.sessions.readmitted(tag);
                 self.recheck_containing(tag);
             }
             Change::None => {}
@@ -420,6 +468,8 @@ impl GroupEnv {
             "outbound degraded"
         );
         self.recheck_containing(tag);
+        // After the switch, so that what is dialled again takes the new member.
+        self.leave(tag);
         // Connections that were carrying data get the grace a WAN stall
         // needs to pass; those still stalled after it are frozen.
         let env = self.clone();
@@ -474,6 +524,7 @@ impl GroupEnv {
     /// See `Engine::network_changed`.
     pub fn network_changed(&self) {
         self.health.clear();
+        self.sessions.clear();
         // Delays measured on the old path: none may count as fresh, so the
         // next check of any group measures every member on the new one.
         self.history.lock().unwrap().clear();
@@ -591,7 +642,7 @@ impl Group for Selector {
             return true;
         }
         info!(group = %self.tag, outbound = tag, "selector switched");
-        self.env.switched();
+        self.env.switched(&self.tag);
         if let Some(c) = &self.env.cache {
             c.store_selected(&self.tag, tag);
         }
@@ -849,7 +900,7 @@ impl UrlTest {
             return;
         }
         info!(group = %self.tag, outbound = self.members[i].tag(), "urltest switched");
-        self.env.switched();
+        self.env.switched(&self.tag);
         if self.interrupt {
             self.env.tracker.close_through(&self.tag);
         }
@@ -867,6 +918,7 @@ impl UrlTest {
         let cur = self.selected.load(Ordering::Relaxed);
         if cur == usize::MAX {
             self.selected.store(i, Ordering::Relaxed);
+            self.env.end_proofs(&self.tag);
         } else if measured && i != cur {
             self.switch_to(i);
             return (true, measured);
