@@ -6,6 +6,7 @@
 //! and UDP association, so that a member's demotion can end the sessions
 //! stuck on it, and so that what they receive proves the member.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -21,7 +22,17 @@ use tokio::sync::Notify;
 use tracing::info;
 
 use super::{GroupEnv, real_tag};
-use crate::health::{PROOF_BYTES, STALL, now_ms};
+use crate::health::{PROOF_BYTES, now_ms};
+
+tokio::task_local! {
+    /// The leaf that carries the dial in progress.
+    static CARRIER: RefCell<String>;
+}
+
+/// A group is about to dial `member` in place of one that failed.
+pub(super) fn falls_back_to(member: &dyn Outbound) {
+    let _ = CARRIER.try_with(|c| c.replace(real_tag(member)));
+}
 
 /// Every open session, by the leaf it was dialled through.
 #[derive(Default)]
@@ -32,22 +43,17 @@ pub(super) struct Sessions {
     watched: AtomicBool,
     /// It has no deadline and waits for `changed`.
     parked: AtomicBool,
-    /// A group switched, a member was demoted, or a held session is newly
-    /// owed a reply.
+    /// A group switched, a leaf was demoted, or a session over a demoted one
+    /// is newly owed a reply.
     changed: Notify,
 }
 
 /// A leaf that detours were dialled through.
 #[derive(Default)]
 struct Member {
-    open: Mutex<HashMap<u64, Entry>>,
-}
-
-struct Entry {
-    session: Arc<Session>,
-    /// When the member was demoted with the session open ([`now_ms`]). One
-    /// dialled later is left alone.
-    demoted: Option<u64>,
+    open: Mutex<HashMap<u64, Arc<Session>>>,
+    /// When the leaf was demoted ([`now_ms`]); 0 while it is not.
+    demoted: AtomicU64,
 }
 
 struct Session {
@@ -55,14 +61,10 @@ struct Session {
     exit: Arc<str>,
     /// Ended with its member. QUIC has an idle timeout of its own.
     closable: bool,
-    /// A member was demoted with the session open.
-    held: AtomicBool,
     /// Something was received.
     heard: AtomicBool,
-    /// When the write that waits for a reply went out ([`now_ms`]); 0 if none
-    /// does. Each write moves it, until [`STALL`] has passed without one: an
-    /// upload is not silent, and a request on a dead session does not hide
-    /// that the one before it was never answered.
+    /// When the last write went out, if nothing was received since
+    /// ([`now_ms`]); 0 otherwise.
     owed: AtomicU64,
     closed: AtomicBool,
     reader: AtomicWaker,
@@ -92,29 +94,19 @@ impl Sessions {
 }
 
 impl Member {
-    fn hold(&self, now: u64) {
-        for e in self.open.lock().unwrap().values_mut().filter(|e| e.session.closable) {
-            e.demoted = Some(now);
-            e.session.held.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn release(&self) {
-        self.open.lock().unwrap().values_mut().for_each(|e| e.demoted = None);
-    }
-
-    fn held(&self) -> Vec<(Arc<Session>, u64)> {
+    /// The sessions a demotion may end.
+    fn closable(&self) -> Vec<Arc<Session>> {
         let open = self.open.lock().unwrap();
         open.values()
-            .filter(|e| !e.session.is_closed())
-            .filter_map(|e| Some((e.session.clone(), e.demoted?)))
+            .filter(|s| s.closable && !s.is_closed())
+            .cloned()
             .collect()
     }
 
     /// The outbounds with a session over the member.
     fn exits(&self) -> Vec<Arc<str>> {
         let open = self.open.lock().unwrap();
-        open.values().map(|e| e.session.exit.clone()).collect()
+        open.values().map(|s| s.exit.clone()).collect()
     }
 }
 
@@ -123,7 +115,6 @@ impl Session {
         Self {
             exit,
             closable,
-            held: AtomicBool::new(false),
             heard: AtomicBool::new(false),
             owed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -148,11 +139,9 @@ impl Session {
 
     /// Whether no reply was owed before.
     fn sent(&self, now: u64) -> bool {
-        let owed = self.owed.load(Ordering::Relaxed);
-        if owed == 0 || now.saturating_sub(owed) < STALL.as_millis() as u64 {
-            self.owed.store(now, Ordering::SeqCst);
-        }
-        owed == 0
+        let first = self.owed.load(Ordering::Relaxed) == 0;
+        self.owed.store(now, Ordering::SeqCst);
+        first
     }
 
     fn received(&self) {
@@ -160,13 +149,9 @@ impl Session {
         self.owed.store(0, Ordering::SeqCst);
     }
 
-    /// When the session, open as its member was demoted, counts as frozen:
-    /// what `Tracker::close_broken` and `Tracker::close_frozen` go by for
-    /// connections, with the wait counted from the write that began it.
+    /// When the session will have been silent both ways for `grace`, counted
+    /// from its member's demotion at the earliest, if it waits for a reply.
     fn due(&self, demoted: u64, grace: Duration) -> Option<u64> {
-        if !self.heard.load(Ordering::Relaxed) {
-            return Some(demoted);
-        }
         match self.owed.load(Ordering::SeqCst) {
             0 => None,
             owed => Some(owed.max(demoted) + grace.as_millis() as u64),
@@ -228,8 +213,11 @@ impl GroupEnv {
     /// out a session that was idle at the demotion, and a WireGuard device
     /// keeps its own for good.
     pub(super) fn leave(self: &Arc<Self>, tag: &str) {
-        self.sessions.member(tag).hold(now_ms());
-        self.close_frozen();
+        if self.health.degraded(tag).is_none() {
+            return;
+        }
+        self.sessions.member(tag).demoted.store(now_ms(), Ordering::SeqCst);
+        self.close_left(tag, |s| !s.heard.load(Ordering::Relaxed));
         if self.sessions.watched.swap(true, Ordering::SeqCst) {
             self.sessions.changed.notify_one();
         } else {
@@ -260,35 +248,52 @@ impl GroupEnv {
     }
 
     /// Closes the frozen sessions held through demoted members, and returns
-    /// how long until the next may be. One whose outbound would dial through
-    /// the same member again stays: its replacement would be no better off.
+    /// how long until the next may be.
     fn close_frozen(&self) -> Option<Duration> {
         let now = now_ms();
         let mut next: Option<u64> = None;
         for (tag, member) in self.sessions.all() {
-            if self.health.degraded(&tag).is_none() {
-                member.release();
+            let demoted = member.demoted.load(Ordering::SeqCst);
+            if demoted == 0 {
                 continue;
             }
-            let mut closed = 0;
-            for (s, demoted) in member.held() {
-                match s.due(demoted, self.freeze_grace) {
-                    Some(due) if due > now => next = Some(next.map_or(due, |n| n.min(due))),
-                    Some(_) if self.entry(&s.exit).is_some_and(|e| e != tag) => {
-                        self.excuse(&s.exit);
-                        closed += usize::from(s.close());
-                    }
-                    _ => {}
-                }
+            if self.health.degraded(&tag).is_none() {
+                // Unless it was demoted again just now.
+                let _ = member
+                    .demoted
+                    .compare_exchange(demoted, 0, Ordering::SeqCst, Ordering::SeqCst);
+                continue;
             }
-            if closed > 0 {
-                info!(
-                    outbound = %tag,
-                    closed, "closed sessions held through a demoted outbound"
-                );
-            }
+            let due = |s: &Session| s.due(demoted, self.freeze_grace);
+            self.close_left(&tag, |s| due(s).is_some_and(|d| d <= now));
+            let later = member
+                .closable()
+                .iter()
+                .filter_map(|s| due(s))
+                .filter(|d| *d > now)
+                .min();
+            next = next.into_iter().chain(later).min();
         }
         next.map(|n| Duration::from_millis(n - now))
+    }
+
+    /// Closes the sessions over `tag` that `end` picks. One whose outbound
+    /// would dial through `tag` again stays: its replacement would be no
+    /// better off.
+    fn close_left(&self, tag: &str, end: impl Fn(&Session) -> bool) {
+        let mut closed = 0;
+        for s in self.sessions.member(tag).closable() {
+            if end(&s) && self.entry(&s.exit).is_some_and(|e| e != tag) {
+                self.excuse(&s.exit);
+                closed += usize::from(s.close());
+            }
+        }
+        if closed > 0 {
+            info!(
+                outbound = %tag,
+                closed, "closed sessions held through a demoted outbound"
+            );
+        }
     }
 
     /// The leaf `exit` dials through now.
@@ -361,32 +366,18 @@ impl Detoured {
         s
     }
 
-    /// Register a session dialled while the detour's leaf was `before`: under
-    /// two leaves if the group switched meanwhile. Also returns the leaf that
-    /// carries it, if that is certain.
-    fn open(&self, env: &GroupEnv, before: String, session: Arc<Session>) -> (Open, Option<String>) {
-        let after = real_tag(self.detour.as_ref());
+    /// Register a session that was dialled through `leaf`.
+    fn open(&self, env: &GroupEnv, leaf: &str, session: Arc<Session>) -> Open {
         let sessions = env.sessions.clone();
-        let mut members = vec![sessions.member(&after)];
-        let certain = before == after;
-        if !certain {
-            members.push(sessions.member(&before));
-        }
+        let member = sessions.member(leaf);
         let id = sessions.next.fetch_add(1, Ordering::Relaxed);
-        for m in &members {
-            let entry = Entry {
-                session: session.clone(),
-                demoted: None,
-            };
-            m.open.lock().unwrap().insert(id, entry);
-        }
-        let open = Open {
+        member.open.lock().unwrap().insert(id, session.clone());
+        Open {
             session,
             id,
-            members,
+            member,
             sessions,
-        };
-        (open, certain.then_some(after))
+        }
     }
 }
 
@@ -399,15 +390,17 @@ impl Outbound for Detoured {
     }
     fn connect<'a>(&'a self, dest: &'a Destination) -> BoxFuture<'a, io::Result<Stream>> {
         Box::pin(async move {
-            let before = real_tag(self.detour.as_ref());
             let opened = Instant::now();
-            let inner = self.detour.connect(dest).await?;
+            let selected = RefCell::new(real_tag(self.detour.as_ref()));
+            let dial = async { (self.detour.connect(dest).await, CARRIER.with(RefCell::take)) };
+            let (inner, leaf) = CARRIER.scope(selected, dial).await;
+            let inner = inner?;
             let Some(env) = self.env.upgrade() else {
                 return Ok(inner);
             };
             let session = Arc::new(Session::new(self.exit.clone(), true));
-            let (open, leaf) = self.open(&env, before, session);
-            let proof = leaf.map(|leaf| Proof {
+            let open = self.open(&env, &leaf, session);
+            let proof = Some(Proof {
                 env: self.env.clone(),
                 leaf,
                 opened,
@@ -418,7 +411,7 @@ impl Outbound for Detoured {
     }
     fn connect_udp<'a>(&'a self, dest: &'a Destination) -> BoxFuture<'a, io::Result<BoxPacketConn>> {
         Box::pin(async move {
-            let before = real_tag(self.detour.as_ref());
+            let leaf = real_tag(self.detour.as_ref());
             let inner = self.detour.connect_udp(dest).await?;
             let Some(env) = self.env.upgrade() else {
                 return Ok(inner);
@@ -427,7 +420,7 @@ impl Outbound for Detoured {
                 Udp::Device => self.device(),
                 udp => Arc::new(Session::new(self.exit.clone(), udp == Udp::Flow)),
             };
-            let (open, _) = self.open(&env, before, session);
+            let open = self.open(&env, &leaf, session);
             Ok(Box::new(DetouredPackets { inner, open }) as BoxPacketConn)
         })
     }
@@ -437,15 +430,19 @@ impl Outbound for Detoured {
 struct Open {
     session: Arc<Session>,
     id: u64,
-    /// The leaf it was dialled through; two if the group switched meanwhile.
-    members: Vec<Arc<Member>>,
+    /// The leaf it was dialled through.
+    member: Arc<Member>,
     sessions: Arc<Sessions>,
 }
 
 impl Open {
     fn sent(&self) {
         let s = &self.session;
-        if s.sent(now_ms()) && s.held.load(Ordering::Relaxed) && self.sessions.parked.load(Ordering::SeqCst) {
+        if s.sent(now_ms())
+            && s.closable
+            && self.member.demoted.load(Ordering::SeqCst) != 0
+            && self.sessions.parked.load(Ordering::SeqCst)
+        {
             self.sessions.changed.notify_one();
         }
     }
@@ -453,9 +450,7 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        for m in &self.members {
-            m.open.lock().unwrap().remove(&self.id);
-        }
+        self.member.open.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -788,31 +783,47 @@ mod tests {
     }
 
     #[test]
-    fn a_later_write_does_not_hide_an_unanswered_one() {
+    fn every_write_restarts_the_wait() {
         let s = Session::new("x".into(), true);
-        s.received();
-        let stall = STALL.as_millis() as u64;
+        assert_eq!(s.due(500, GRACE), None);
         assert!(s.sent(1000));
-        assert!(!s.sent(1000 + stall - 1), "still moving");
-        let from = 1000 + stall - 1;
-        assert_eq!(s.due(0, GRACE), Some(from + 300));
-        for later in [stall, stall + 1, stall * 3] {
-            assert!(!s.sent(from + later));
-            assert_eq!(s.due(0, GRACE), Some(from + 300));
+        assert_eq!(s.due(500, GRACE), Some(1300));
+        assert_eq!(s.due(2000, GRACE), Some(2300), "from the demotion at the earliest");
+        // An upload that pauses, however long, and resumes.
+        for at in [1001, 9000, 60_000] {
+            assert!(!s.sent(at));
+            assert_eq!(s.due(500, GRACE), Some(at + 300));
         }
         s.received();
-        assert_eq!(s.due(0, GRACE), None);
-        assert!(s.sent(from + stall * 4), "a new wait");
+        assert_eq!(s.due(500, GRACE), None);
+        assert!(s.sent(61_000), "a new wait");
     }
 
     #[tokio::test]
-    async fn sessions_dialled_after_the_demotion_are_left_alone() {
+    async fn a_session_dialled_over_a_demoted_member_ends_like_the_others() {
         let mut rig = Rig::new();
         rig.demote("a", "a");
         let (mut s, _far) = rig.used().await;
-        s.write_all(b"slow").await.unwrap();
         rig.group.select("b");
-        assert_eq!(closed(&mut s, GRACE * 3).await, None);
+        assert_eq!(closed(&mut s, GRACE * 2).await, None, "idle");
+        s.write_all(b"anyone?").await.unwrap();
+        assert_eq!(closed(&mut s, GRACE * 3).await, Some(io::ErrorKind::BrokenPipe));
+    }
+
+    #[tokio::test]
+    async fn a_dial_the_demotion_overtakes_ends_like_the_others() {
+        let mut rig = Rig::new();
+        rig.dials.forget_permits(100);
+        let exit = rig.exit(Udp::Flow);
+        let dial = tokio::spawn(async move { exit.connect(&dest()).await.unwrap() });
+        tokio::task::yield_now().await;
+        rig.demote("a", "b");
+        rig.dials.add_permits(1);
+        let mut s = dial.await.unwrap();
+        let _far = rig.far.recv().await.unwrap();
+        s.write_all(b"hello").await.unwrap();
+        assert_eq!(closed(&mut s, GRACE / 2).await, None, "not at once");
+        assert_eq!(closed(&mut s, GRACE * 2).await, Some(io::ErrorKind::BrokenPipe));
     }
 
     #[tokio::test]
@@ -821,6 +832,7 @@ mod tests {
         let (mut used, _far) = rig.used().await;
         used.write_all(b"slow").await.unwrap();
         let (mut unheard, _far) = rig.dial().await;
+        unheard.write_all(b"hello").await.unwrap();
         rig.demote("a", "a");
         assert_eq!(closed(&mut unheard, GRACE * 2).await, None);
         assert_eq!(closed(&mut used, GRACE).await, None);
@@ -950,7 +962,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dial_the_group_switched_during_belongs_to_both_members() {
+    async fn a_dial_the_group_switched_during_belongs_to_the_member_it_began_with() {
         let mut rig = Rig::new();
         rig.dials.forget_permits(100);
         let exit = rig.exit(Udp::Flow);
@@ -960,18 +972,84 @@ mod tests {
         rig.dials.add_permits(1);
         let mut s = dial.await.unwrap();
         let mut far = rig.far.recv().await.unwrap();
-        assert_eq!((rig.open("a"), rig.open("b")), (1, 1));
+        assert_eq!((rig.open("a"), rig.open("b")), (1, 0));
 
         let mut buf = vec![0u8; PROOF_BYTES as usize];
         far.write_all(&buf).await.unwrap();
         s.read_exact(&mut buf).await.unwrap();
-        assert!(!rig.proven("a") && !rig.proven("b"), "either may have carried it");
-
-        rig.demote("a", "b");
-        s.write_all(b"anyone?").await.unwrap();
-        assert_eq!(closed(&mut s, GRACE * 3).await, Some(io::ErrorKind::BrokenPipe));
+        assert!(rig.proven("a") && !rig.proven("b"));
         drop(s);
-        assert_eq!((rig.open("a"), rig.open("b")), (0, 0));
+        assert_eq!(rig.open("a"), 0);
+    }
+
+    /// A member that cannot be reached.
+    struct Refuses(&'static str);
+
+    impl Outbound for Refuses {
+        fn tag(&self) -> &str {
+            self.0
+        }
+        fn kind(&self) -> &'static str {
+            "refuses"
+        }
+        fn connect<'a>(&'a self, _: &'a Destination) -> BoxFuture<'a, io::Result<Stream>> {
+            Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
+        }
+        fn connect_udp<'a>(&'a self, _: &'a Destination) -> BoxFuture<'a, io::Result<BoxPacketConn>> {
+            Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_falls_back_belongs_to_the_member_that_took_it() {
+        for up in ["b", "c"] {
+            let env = Arc::new(GroupEnv::default());
+            let (far, mut dialled) = mpsc::unbounded_channel();
+            let member = |tag: &'static str, delay| -> Arc<dyn Outbound> {
+                env.store(tag, delay);
+                if tag != up {
+                    return Arc::new(Refuses(tag));
+                }
+                Arc::new(Fake {
+                    tag,
+                    far: far.clone(),
+                    dials: Arc::new(Semaphore::new(1)),
+                })
+            };
+            let group = |tag: &str, members| -> Arc<dyn Outbound> {
+                let cfg = sbr_config::UrlTest {
+                    outbounds: Vec::new(),
+                    url: None,
+                    interval: None,
+                    tolerance: 0,
+                    idle_timeout: None,
+                    interrupt_exist_connections: false,
+                };
+                let g = super::super::UrlTest::new(tag.into(), members, &cfg, env.clone()).unwrap();
+                g.perform_update_check();
+                g
+            };
+            // `a` fails, then `b` within the inner group or `c` in the outer.
+            let inner = group("inner", vec![member("a", 10), member("b", 300)]);
+            let outer = group("outer", vec![inner, member("c", 600)]);
+            let outbounds = HashMap::from([("outer".into(), Arc::downgrade(&outer))]);
+            assert!(env.outbounds.set(outbounds).is_ok());
+            env.detours.set([("x".into(), "outer".into())].into()).unwrap();
+            let mut s = Detoured::new(outer.clone(), "x", &env, Udp::Flow)
+                .connect(&dest())
+                .await
+                .unwrap();
+            let _far = dialled.recv().await.unwrap();
+            let open = |tag| env.sessions.member(tag).open.lock().unwrap().len();
+            for tag in ["a", "b", "c"] {
+                assert_eq!(open(tag), usize::from(tag == up), "{tag} with {up} up");
+            }
+
+            s.write_all(b"hello").await.unwrap();
+            env.health.with("a", |r| r.probe_done(Instant::now(), Verdict::Frozen));
+            env.leave("a");
+            assert_eq!(closed(&mut s, Duration::from_millis(20)).await, None);
+        }
     }
 
     /// The kind of error a receive on `c` ends with, or `None` if it waits on.
@@ -1026,13 +1104,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quic_does_not_wake_the_watch() {
-        for (udp, wakes) in [(Udp::Flow, true), (Udp::Quic, false)] {
+    async fn only_what_a_demotion_may_end_wakes_the_watch() {
+        for (udp, readmitted, wakes) in [
+            (Udp::Flow, false, true),
+            (Udp::Flow, true, false),
+            (Udp::Quic, false, false),
+        ] {
             let rig = Rig::new();
             let c = rig.exit(udp).connect_udp(&dest()).await.unwrap();
             // As a demotion leaves them, with no watch running to see it.
             let sessions = &rig.env.sessions;
-            sessions.member("a").hold(now_ms());
+            sessions.member("a").demoted.store(now_ms(), Ordering::SeqCst);
+            if readmitted {
+                rig.env.close_frozen();
+            }
             sessions.parked.store(true, Ordering::SeqCst);
             c.send_to(b"hello", &dest()).await.unwrap();
             let woken = tokio::time::timeout(GRACE / 10, sessions.changed.notified()).await;

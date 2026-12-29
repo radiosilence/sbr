@@ -1168,6 +1168,7 @@ impl Outbound for UrlTest {
             };
             // The leaf that failed, before a nested group can move on.
             let failed_leaf = real_tag(member.as_ref());
+            detour::falls_back_to(self.members[i].as_ref());
             match self.members[i].connect(dest).await {
                 Ok(s) => {
                     // The member that failed is not otherwise reported: the
