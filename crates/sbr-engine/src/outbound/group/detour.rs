@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use super::{GroupEnv, Probe, real_tag};
 use crate::fetch::PROBE_GAP;
-use crate::health::{PROOF_BYTES, Record, WINDOW, ms, now_ms};
+use crate::health::{PROOF_BYTES, WINDOW, ms, now_ms};
 
 tokio::task_local! {
     /// The leaf that carries the dial in progress.
@@ -334,7 +334,7 @@ impl GroupEnv {
     /// The entries to check when `exit` fails: the one it dials through now,
     /// and those of open sessions used lately, which may be others. One it
     /// has left that is demoted already is [`Self::end_silent`]'s. What failed
-    /// before the last switch no longer counts ([`Record::moved`]).
+    /// before the last switch no longer counts ([`crate::health::Record::moved`]).
     fn suspects(&self, exit: &str) -> Vec<String> {
         let now = now_ms();
         let mut tags: Vec<String> = Vec::from_iter(self.entry(exit));
