@@ -784,3 +784,161 @@ async fn a_switch_ends_the_proofs_of_what_dials_through_the_group() {
     assert_eq!(proven(), [true, true, false, false, false, true]);
     i.shutdown();
 }
+
+const SS_KEY: &str = "Ixi/xBrzF3Nnrel2vh8Dsg==";
+
+/// An exit's server, itself sbr.
+async fn exit_server() -> Instance {
+    start(&format!(
+        r#"{{"log":{{"level":"warn"}},
+        "inbounds":[{{"type":"shadowsocks","tag":"in","listen":"127.0.0.1","listen_port":0,
+            "method":"2022-blake3-aes-128-gcm","password":"{SS_KEY}"}}],
+        "outbounds":[{{"type":"direct","tag":"d"}}]}}"#
+    ))
+    .await
+}
+
+/// Exit `x`, on `exit_port`, through a group over the entries `a` (behind a
+/// censor, selected) and `b`. With `probed`, `x` is in a group with a `url`
+/// of its own; without, a data probe of it has nothing to fetch.
+async fn behind_entries(exit_port: u16, probed: bool) -> (Instance, Censor) {
+    let web = web().await;
+    let a = censor(connect_proxy(Duration::ZERO).await).await;
+    let b = connect_proxy(Duration::from_millis(150)).await;
+    let exits = if probed {
+        format!(
+            r#"{{"type":"urltest","tag":"exits","outbounds":["x"],"url":"http://127.0.0.1:{web}/big","interval":"10m"}},"#
+        )
+    } else {
+        String::new()
+    };
+    let i = start(&format!(
+        r#"{{"log":{{"level":"warn"}},
+        "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+        "outbounds":[{exits}
+            {{"type":"shadowsocks","tag":"x","server":"127.0.0.1","server_port":{exit_port},"detour":"auto",
+              "method":"2022-blake3-aes-128-gcm","password":"{SS_KEY}"}},
+            {{"type":"urltest","tag":"auto","outbounds":["a","b"],"url":"http://127.0.0.1:{web}/big","interval":"10m"}},
+            {{"type":"http","tag":"a","server":"127.0.0.1","server_port":{}}},
+            {{"type":"http","tag":"b","server":"127.0.0.1","server_port":{b}}}]}}"#,
+        a.port
+    ))
+    .await;
+    let ready = until(Duration::from_secs(10), async || {
+        now(&i, "auto") == "a" && i.engine.groups().history("b").is_some()
+    })
+    .await;
+    assert!(ready.is_some(), "a selected at start");
+    // Let the start-up data probes finish.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    (i, a)
+}
+
+/// `a` was demoted for what `x` saw, `x` was not, and `x` works again.
+async fn entry_was_blamed(i: &Instance, reason: &str) {
+    assert_eq!(i.engine.groups().degraded("a").unwrap().reason.as_str(), reason);
+    assert_eq!(now(i, "auto"), "b");
+    let c = socks_connect(port(i, "in"), echo().await).await;
+    bulk_echo(c, 1 << 20).await;
+    // Whatever is still being decided about `x` has been by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(i.engine.groups().degraded("x").is_none());
+}
+
+/// An entry that freezes flows is found through the traffic of the exit
+/// behind it, whether or not the exit can be probed itself.
+#[tokio::test]
+async fn a_frozen_entry_is_found_through_its_exit() {
+    let run = async |probed: bool| {
+        let exit = exit_server().await;
+        let (i, a) = behind_entries(port(&exit, "in"), probed).await;
+        a.set(FREEZE);
+        let mut c = socks_connect(port(&i, "in"), tls_records().await).await;
+        c.write_all(b"g").await.unwrap();
+        let reader = tokio::spawn(drain(c));
+        let probe = sbr_engine::fetch::PROBE_GAP;
+        let bound = STALL + probe * if probed { 2 } else { 1 } + Duration::from_secs(6);
+        let (t, _) = degraded(&i, bound).await;
+        assert!(t.is_some(), "probed={probed}: not found within {bound:?}");
+        entry_was_blamed(&i, "frozen").await;
+        reader.abort();
+        i.shutdown();
+        exit.shutdown();
+    };
+    tokio::join!(run(true), run(false));
+}
+
+/// A burst that would demote the exit waits for the entry's check, which an
+/// entry that swallows everything fails.
+#[tokio::test]
+async fn a_black_hole_is_not_held_against_the_exit() {
+    let exit = exit_server().await;
+    let (i, a) = behind_entries(port(&exit, "in"), false).await;
+    a.set(BLACKHOLE);
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let mut c = socks_connect(port(&i, "in"), echo().await).await;
+        c.write_all(b"anyone?").await.unwrap();
+        readers.push(tokio::spawn(drain(c)));
+    }
+    let bound = STALL + sbr_engine::fetch::TIMEOUT + Duration::from_secs(6);
+    let (t, _) = degraded(&i, bound).await;
+    assert!(t.is_some(), "not found within {bound:?}");
+    // The sessions stuck on `a` received nothing, so they end with it.
+    for r in readers {
+        let n = tokio::time::timeout(Duration::from_secs(3), r)
+            .await
+            .expect("closed")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+    entry_was_blamed(&i, "connect").await;
+    i.shutdown();
+    exit.shutdown();
+}
+
+/// An exit that is down is demoted as before, and its healthy entry stays
+/// selected without being probed for every failure.
+#[tokio::test]
+async fn a_dead_exit_does_not_cost_its_entry() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            held.push(s);
+        }
+    });
+    let (i, a) = behind_entries(dead, false).await;
+    let before = a.flows.load(Ordering::SeqCst);
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        let mut c = socks_connect(port(&i, "in"), echo().await).await;
+        c.write_all(b"anyone?").await.unwrap();
+        held.push(c);
+    }
+    let groups = i.engine.groups();
+    let bound = STALL + Duration::from_secs(6);
+    let demoted = until(bound, async || groups.degraded("x").is_some()).await;
+    assert!(demoted.is_some(), "the exit is demoted within {bound:?}");
+    assert_eq!(groups.degraded("x").unwrap().reason.as_str(), "no_response");
+    assert!(groups.degraded("a").is_none());
+    assert_eq!(now(&i, "auto"), "a");
+    let flows = a.flows.load(Ordering::SeqCst) - before;
+    assert_eq!(flows, 6 + 2, "six connections, one delay probe and one data probe");
+    i.shutdown();
+}
+
+/// A path that goes quiet before the target answers is told apart from one
+/// that fails some other way.
+#[tokio::test]
+async fn a_probe_nobody_answers_is_silent() {
+    let i = start(r#"{"log":{"level":"warn"},"outbounds":[{"type":"direct","tag":"direct"}]}"#).await;
+    let direct = i.engine.outbound("direct").unwrap().clone();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::Server(Destination::from(l.local_addr().unwrap()));
+    let http = HttpClient::new(None);
+    let (v, _held) = tokio::join!(http.data_probe(direct.as_ref(), &target), l.accept());
+    assert_eq!(v, Verdict::Silent);
+    i.shutdown();
+}

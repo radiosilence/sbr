@@ -35,6 +35,11 @@
 //! that moves [`PROOF_BYTES`] downstream proves the path is not frozen and
 //! clears the failure history and the back-off.
 //!
+//! A leaf that dials through others (`detour`) may fail for their fault. When
+//! its probe fails, or a burst would degrade it, the entries its sessions run
+//! through are probed first (`outbound/group/detour.rs`); if one fails, that
+//! one is degraded instead.
+//!
 //! Cost: per connection, two relaxed timestamp stores per chunk and one timer
 //! that is armed only while data is moving or a reply is outstanding. An idle
 //! connection has no timer. The map lock is taken per signal, not per chunk.
@@ -142,6 +147,9 @@ pub enum Verdict {
     Frozen,
     /// The connection was reset.
     Reset,
+    /// The path went quiet before the target answered. Proves nothing about
+    /// a target that may never answer; see [`Record::ask`].
+    Silent,
     /// Nothing to conclude: no target, the target closed early or served
     /// too little, the inner handshake failed.
     Inconclusive,
@@ -176,6 +184,9 @@ pub struct Outcome {
     /// Like `probe`, for a burst of closes that degrades only if the leaf's
     /// delay probe or data probe then fails.
     pub confirm: bool,
+    /// A burst that degrades the leaf unless an entry it dials through is at
+    /// fault: check those, then [`Record::convict`] or [`Record::absolve`].
+    pub check: bool,
     /// A close while the leaf carries data elsewhere, or a failure sbr caused
     /// by closing the leaf's sessions; not counted.
     pub ignored: bool,
@@ -202,6 +213,14 @@ pub struct Record {
     /// The running probe decides a burst of closes and failed connects, and
     /// this is the reason given should it fail.
     confirming: Option<Signal>,
+    /// The running probe was asked for by an outbound that dials through the
+    /// leaf and fails.
+    asked: bool,
+    /// A data probe has passed on this network.
+    passed: bool,
+    /// The last signal of a burst that waits for the leaf's entries to be
+    /// checked.
+    burst: Option<Signal>,
     last_carried: Option<Instant>,
     /// When the latest flow known to have moved [`PROOF_BYTES`] was opened.
     proven: Option<Instant>,
@@ -214,6 +233,19 @@ pub struct Record {
 
 impl Record {
     pub fn report(&mut self, now: Instant, signal: Signal, dest: &str, conn: Option<u64>) -> Outcome {
+        self.report_via(now, signal, dest, conn, false)
+    }
+
+    /// [`Self::report`]; with `entries`, the leaf dials through others that
+    /// may be at fault, and a burst waits for them to be checked.
+    pub fn report_via(
+        &mut self,
+        now: Instant,
+        signal: Signal,
+        dest: &str,
+        conn: Option<u64>,
+        entries: bool,
+    ) -> Outcome {
         let mut out = Outcome::default();
         // A degraded leaf gets no new connections; stragglers prove nothing.
         if self.degraded.is_some() {
@@ -246,8 +278,12 @@ impl Record {
                 conn,
             });
             if self.distinct(|e| !e.signal.needs_confirming()) >= BURST {
-                self.degrade(now, signal);
-                out.degraded = true;
+                if entries {
+                    out.check = self.burst.replace(signal).is_none();
+                } else {
+                    self.degrade(now, signal);
+                    out.degraded = true;
+                }
                 return out;
             }
             if self.distinct(|_| true) >= BURST {
@@ -314,14 +350,52 @@ impl Record {
     pub fn abort_probe(&mut self) {
         self.probing = false;
         self.confirming = None;
+        self.asked = false;
+    }
+
+    /// The running probe was asked for by an outbound that dials through the
+    /// leaf and fails. Its failure is the second witness a scheduled probe
+    /// lacks, so an unreachable leaf is degraded, and so is one whose data
+    /// probe gets no answer from a target that has answered before.
+    pub fn ask(&mut self) {
+        self.asked = true;
+        self.confirming = Some(Signal::Connect);
+    }
+
+    /// An entry the leaf dials through is at fault: what counted against the
+    /// leaf is dropped, and its running probe decides nothing.
+    pub fn absolve(&mut self) {
+        self.abort_probe();
+        self.events.clear();
+        self.burst = None;
+    }
+
+    /// A burst waits for the leaf's entries to be checked.
+    pub fn accused(&self) -> bool {
+        self.burst.is_some()
+    }
+
+    /// The entries are not at fault: a burst that waited for them degrades
+    /// the leaf. Returns whether it did.
+    pub fn convict(&mut self, now: Instant) -> bool {
+        self.abort_probe();
+        match self.burst.take() {
+            Some(signal) if self.degraded.is_none() => {
+                self.degrade(now, signal);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn probe_done(&mut self, now: Instant, v: Verdict) -> Change {
         self.probing = false;
         let confirming = std::mem::take(&mut self.confirming);
+        let asked = std::mem::take(&mut self.asked);
         let expired = self.degraded.is_some_and(|d| now >= d.until);
         match v {
             Verdict::Pass => {
+                self.passed = true;
                 if self.soft_probe {
                     self.false_alarm = Some(now);
                 }
@@ -354,9 +428,13 @@ impl Record {
                 self.degrade(now, reason);
                 Change::Degraded
             }
+            Verdict::Silent if asked && self.passed && self.degraded.is_none() => {
+                self.degrade(now, Signal::NoResponse);
+                Change::Degraded
+            }
             // Without a conclusive probe the handshake probe is the best
             // evidence there is; passive detection catches a relapse.
-            Verdict::Inconclusive | Verdict::Unreachable if expired => {
+            Verdict::Silent | Verdict::Inconclusive | Verdict::Unreachable if expired => {
                 self.degraded = None;
                 Change::Readmitted
             }
@@ -414,6 +492,11 @@ impl Record {
         self.degraded.is_none() && self.proven.is_some_and(|t| now.duration_since(t) < ttl)
     }
 
+    /// A flow opened at `t` or later proved the leaf.
+    pub fn proven_since(&self, t: Instant) -> bool {
+        self.degraded.is_none() && self.proven.is_some_and(|p| p >= t)
+    }
+
     /// Degraded and past its back-off: probe it.
     pub fn due(&self, now: Instant) -> bool {
         self.degraded.is_some_and(|d| now >= d.until)
@@ -427,6 +510,7 @@ impl Record {
         });
         self.strikes = self.strikes.saturating_add(1);
         self.events.clear();
+        self.burst = None;
         self.forget_proof(now);
     }
 }
@@ -1100,5 +1184,50 @@ mod tests {
         assert!(f.feed(&[0x16, 9, 9, 0, 0]), "a bad version gives up");
         assert!(!f.partial());
         assert!(!f.feed(&[0x16]));
+    }
+
+    #[test]
+    fn a_burst_waits_for_the_entries_to_be_checked() {
+        let t = Instant::now();
+        let burst = |r: &mut Record, from: u32| {
+            (from..from + 3)
+                .map(|n| r.report_via(t, Signal::NoResponse, &n.to_string(), None, true).check)
+                .collect::<Vec<_>>()
+        };
+        let mut r = Record::default();
+        assert_eq!(burst(&mut r, 0), [false, false, true]);
+        assert_eq!(burst(&mut r, 3), [false; 3], "one check decides them all");
+        assert!(r.accused() && r.degraded().is_none());
+
+        r.absolve();
+        assert!(!r.accused() && r.suspects().is_empty());
+        assert!(!r.convict(t), "nothing is held against it");
+
+        assert_eq!(burst(&mut r, 0), [false, false, true]);
+        assert!(r.convict(t));
+        assert_eq!(r.degraded().unwrap().reason, Signal::NoResponse);
+        assert!(!r.convict(t));
+    }
+
+    #[test]
+    fn no_answer_counts_only_when_asked_and_answered_before() {
+        let t = Instant::now();
+        let probe = |r: &mut Record, asked: bool, v: Verdict| {
+            assert!(r.begin_probe(t, Duration::ZERO));
+            if asked {
+                r.ask();
+            }
+            r.probe_done(t, v)
+        };
+        let mut r = Record::default();
+        assert_eq!(probe(&mut r, true, Verdict::Silent), Change::None, "may never answer");
+        assert_eq!(probe(&mut r, false, Verdict::Pass), Change::None);
+        assert_eq!(probe(&mut r, false, Verdict::Silent), Change::None, "scheduled");
+        assert_eq!(probe(&mut r, true, Verdict::Inconclusive), Change::None);
+        assert_eq!(probe(&mut r, true, Verdict::Silent), Change::Degraded);
+        assert_eq!(r.degraded().unwrap().reason, Signal::NoResponse);
+
+        let mut r = Record::default();
+        assert_eq!(probe(&mut r, true, Verdict::Unreachable), Change::Degraded);
     }
 }

@@ -187,7 +187,7 @@ impl HttpClient {
                     return if app.load(Ordering::Relaxed) > 0 {
                         Verdict::Frozen
                     } else {
-                        Verdict::Inconclusive
+                        Verdict::Silent
                     };
                 }
                 Some(last) => (last + PROBE_GAP).min(end),
@@ -196,7 +196,11 @@ impl HttpClient {
             };
             // Still moving at the deadline: a slow path, not a frozen one.
             if now >= end {
-                return Verdict::Inconclusive;
+                return if meter.last().is_some() {
+                    Verdict::Inconclusive
+                } else {
+                    Verdict::Silent
+                };
             }
             tokio::select! {
                 r = &mut run => {

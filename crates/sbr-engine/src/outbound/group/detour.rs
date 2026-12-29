@@ -5,6 +5,11 @@
 //! group selects afterwards. [`Detoured`] notes that member for every stream
 //! and UDP association, so that a member's demotion can end the sessions
 //! stuck on it, and so that what they receive proves the member.
+//!
+//! It also says whom to suspect. An outbound that fails looks the same
+//! whether its own server is at fault or the entry it was reached through, so
+//! before it is demoted, the entries its sessions run through are probed
+//! ([`GroupEnv::entry_at_fault`]).
 
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -18,11 +23,16 @@ use std::time::{Duration, Instant};
 use futures_util::task::AtomicWaker;
 use sbr_core::{BoxFuture, BoxPacketConn, Destination, Outbound, PacketConn, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Notify;
-use tracing::info;
+use tokio::sync::{Notify, oneshot};
+use tracing::{debug, info};
 
 use super::{GroupEnv, real_tag};
-use crate::health::{PROOF_BYTES, now_ms};
+use crate::health::{PROBE_COOLDOWN, PROOF_BYTES, QUIET_AFTER_FALSE_ALARM, Record, WINDOW, now_ms};
+
+/// A session closed this recently may be the one an outbound failed on: a
+/// protocol with one connection per stream has dropped it by the time the
+/// failure is reported.
+const JUST_CLOSED: Duration = Duration::from_secs(10);
 
 /// Every open session, by the leaf it was dialled through.
 #[derive(Default)]
@@ -40,6 +50,16 @@ struct Member {
     parked: AtomicBool,
     /// The member was readmitted, or a session over it is newly owed a reply.
     changed: Notify,
+    /// When an outbound last closed a session over the member ([`now_ms`]).
+    closed: Mutex<HashMap<Arc<str>, u64>>,
+    /// Outbounds the member passed a check for.
+    cleared: Mutex<HashMap<String, Cleared>>,
+}
+
+/// The member is not checked again for the same outbound before `until`.
+struct Cleared {
+    until: Instant,
+    wait: Duration,
 }
 
 struct Session {
@@ -54,6 +74,8 @@ struct Session {
     /// When the first write since the last read went out ([`now_ms`]); 0 if
     /// nothing is owed.
     owed: AtomicU64,
+    /// When bytes last moved ([`now_ms`]).
+    last: AtomicU64,
     closed: AtomicBool,
     reader: AtomicWaker,
     writer: AtomicWaker,
@@ -68,6 +90,25 @@ impl Sessions {
         }
     }
 
+    /// The leaves `exit` may have failed on.
+    pub(super) fn suspects(&self, exit: &str) -> Vec<String> {
+        let now = now_ms();
+        let members = self.members.lock().unwrap();
+        members
+            .iter()
+            .filter(|(_, m)| m.carries(exit, now))
+            .map(|(tag, _)| tag.clone())
+            .collect()
+    }
+
+    /// `exit` now dials through another member, so what it was told about
+    /// the ones before no longer holds off a check.
+    pub(super) fn forget_checks(&self, exit: &str) {
+        for m in self.members.lock().unwrap().values() {
+            m.cleared.lock().unwrap().remove(exit);
+        }
+    }
+
     /// `tag` may be selected again: its sessions are left alone.
     pub(super) fn readmitted(&self, tag: &str) {
         if let Some(m) = self.members.lock().unwrap().get(tag) {
@@ -77,7 +118,10 @@ impl Sessions {
 
     /// Every member may be selected again.
     pub(super) fn clear(&self) {
-        self.members.lock().unwrap().values().for_each(|m| m.readmit());
+        for m in self.members.lock().unwrap().values() {
+            m.readmit();
+            m.cleared.lock().unwrap().clear();
+        }
     }
 }
 
@@ -85,6 +129,42 @@ impl Member {
     fn readmit(&self) {
         self.demoted.store(false, Ordering::SeqCst);
         self.changed.notify_waiters();
+    }
+
+    /// `exit` has a session over the member that waits for a reply or was
+    /// used lately. One idle for longer is not what failed it.
+    fn carries(&self, exit: &str, now: u64) -> bool {
+        let within = |at: u64, d: Duration| now.saturating_sub(at) < d.as_millis() as u64;
+        let used = |s: &Session| s.owed.load(Ordering::SeqCst) != 0 || within(s.last.load(Ordering::Relaxed), WINDOW);
+        self.open.lock().unwrap().values().any(|s| *s.exit == *exit && used(s))
+            || self
+                .closed
+                .lock()
+                .unwrap()
+                .get(exit)
+                .is_some_and(|at| within(*at, JUST_CLOSED))
+    }
+
+    /// Whether to check the member again for `exit`.
+    fn due(&self, exit: &str, now: Instant) -> bool {
+        self.cleared.lock().unwrap().get(exit).is_none_or(|c| now >= c.until)
+    }
+
+    /// The member passed a check for `exit`: the next one waits, longer
+    /// after each, so that an outbound that is down does not have its
+    /// healthy entry probed for as long as it is.
+    fn passed(&self, exit: &str, now: Instant) {
+        let mut cleared = self.cleared.lock().unwrap();
+        let wait = cleared
+            .get(exit)
+            .map_or(PROBE_COOLDOWN, |c| (c.wait * 2).min(QUIET_AFTER_FALSE_ALARM));
+        cleared.insert(
+            exit.to_owned(),
+            Cleared {
+                until: now + wait,
+                wait,
+            },
+        );
     }
 
     fn closable(&self, f: impl Fn(&Session) -> bool) -> Vec<Arc<Session>> {
@@ -128,6 +208,7 @@ impl Session {
     }
 
     fn sent(&self) {
+        self.last.store(now_ms(), Ordering::Relaxed);
         if self.owed.load(Ordering::Relaxed) != 0 {
             return;
         }
@@ -140,6 +221,7 @@ impl Session {
     }
 
     fn received(&self) {
+        self.last.store(now_ms(), Ordering::Relaxed);
         self.heard.store(true, Ordering::Relaxed);
         self.owed.store(0, Ordering::SeqCst);
     }
@@ -178,6 +260,7 @@ impl GroupEnv {
     pub(super) fn leave(self: &Arc<Self>, tag: &str) {
         let member = self.sessions.member(tag);
         let watched = member.demoted.swap(true, Ordering::SeqCst);
+        member.cleared.lock().unwrap().clear();
         let unheard = member.closable(|s| !s.heard.load(Ordering::Relaxed));
         self.close_sessions(tag, &unheard);
         if !watched {
@@ -208,6 +291,78 @@ impl GroupEnv {
                 _ = due => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
+        }
+    }
+
+    /// Whether `exit` failed for the fault of an entry it dials through, going
+    /// by a check of each one its sessions run over. `since` is when the
+    /// evidence against it begins.
+    pub(super) fn entry_at_fault<'a>(self: &'a Arc<Self>, exit: &'a str, since: Instant) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let checks = self.sessions.suspects(exit).into_iter().map(|entry| async move {
+                if self.containing(&entry).is_empty() {
+                    // No group can leave it, but one it dials through might be.
+                    return self.entry_at_fault(&entry, since).await;
+                }
+                // A task of its own: the probe that asks may be cut short,
+                // and must not take the entry's probe slot with it.
+                let (done, result) = oneshot::channel();
+                let (env, exit) = (self.clone(), exit.to_owned());
+                self.spawn(async move {
+                    let _ = done.send(env.check_entry(&exit, &entry, since).await);
+                });
+                result.await.unwrap_or(false)
+            });
+            futures_util::future::join_all(checks).await.contains(&true)
+        })
+    }
+
+    async fn check_entry(self: &Arc<Self>, exit: &str, entry: &str, since: Instant) -> bool {
+        let degraded = || self.health.degraded(entry).is_some();
+        if degraded() {
+            return true;
+        }
+        let member = self.sessions.member(entry);
+        let Some(leaf) = self.leaf(entry).filter(|_| member.due(exit, Instant::now())) else {
+            return false;
+        };
+        self.claim(entry).await;
+        // Another probe, or traffic, may have settled it in the meantime.
+        if degraded() || self.health.with(entry, |r| r.proven_since(since)) {
+            self.release(entry);
+        } else {
+            debug!(
+                outbound = exit,
+                entry, "outbound failing; checking the entry it dials through"
+            );
+            self.health.with(entry, Record::ask);
+            self.confirm(leaf).await;
+        }
+        let failed = degraded();
+        if failed {
+            info!(outbound = exit, entry, "the entry is at fault, not the outbound");
+        } else {
+            member.passed(exit, Instant::now());
+        }
+        failed
+    }
+
+    /// A burst of `exit`'s connections failed: demote it, unless an entry is
+    /// at fault.
+    pub(super) async fn judge(self: Arc<Self>, exit: String) {
+        let since = Instant::now();
+        self.claim(&exit).await;
+        let accused = self.health.with(&exit, |r| r.accused());
+        let absolved = accused && self.entry_at_fault(&exit, since).await;
+        let demoted = self.health.with(&exit, |r| {
+            if absolved {
+                r.absolve();
+            }
+            r.convict(Instant::now())
+        });
+        self.probe_ended.notify_waiters();
+        if demoted {
+            self.on_degraded(&exit);
         }
     }
 
@@ -264,6 +419,7 @@ impl Detoured {
             closable,
             heard: AtomicBool::new(false),
             owed: AtomicU64::new(0),
+            last: AtomicU64::new(now_ms()),
             closed: AtomicBool::new(false),
             reader: AtomicWaker::new(),
             writer: AtomicWaker::new(),
@@ -315,7 +471,9 @@ struct Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        for m in &self.session.members {
+        let s = &self.session;
+        for m in &s.members {
+            m.closed.lock().unwrap().insert(s.exit.clone(), now_ms());
             m.open.lock().unwrap().remove(&self.id);
         }
     }
@@ -681,5 +839,55 @@ mod tests {
         assert!(s.is_write_vectored());
         let parts = [io::IoSlice::new(b"head"), io::IoSlice::new(b"body")];
         assert_eq!(s.write_vectored(&parts).await.unwrap(), 8);
+    }
+
+    #[tokio::test]
+    async fn an_outbound_suspects_the_members_it_used_lately() {
+        let mut rig = Rig::new();
+        let suspects = |rig: &Rig| {
+            let mut s = rig.env.sessions.suspects("x");
+            s.sort();
+            s
+        };
+        assert!(suspects(&rig).is_empty());
+        let (mut a, mut far) = rig.dial().await;
+        exchange(&mut a, &mut far).await;
+        rig.group.select("b");
+        let (b, _far) = rig.dial().await;
+        assert_eq!(suspects(&rig), ["a", "b"]);
+        drop(b);
+        assert_eq!(suspects(&rig), ["a", "b"], "just closed");
+        assert!(rig.env.sessions.suspects("y").is_empty());
+
+        // One idle since well before the failure is not to blame, unless it
+        // waits for a reply.
+        let carries = |rig: &Rig, last: u64| {
+            let m = rig.env.sessions.member("a");
+            m.open
+                .lock()
+                .unwrap()
+                .values()
+                .for_each(|s| s.last.store(last, Ordering::Relaxed));
+            m.carries("x", last + WINDOW.as_millis() as u64)
+        };
+        let last = now_ms();
+        assert!(!carries(&rig, last));
+        a.write_all(b"anyone?").await.unwrap();
+        assert!(carries(&rig, last));
+    }
+
+    #[test]
+    fn a_member_that_keeps_passing_is_checked_less_often() {
+        let m = Member::default();
+        let mut now = Instant::now();
+        assert!(m.due("x", now));
+        for wait in [30, 60, 120, 240, 300, 300] {
+            let wait = Duration::from_secs(wait);
+            m.passed("x", now);
+            assert!(!m.due("x", now + wait - Duration::from_millis(1)));
+            assert!(m.due("y", now), "another outbound's first check is not held off");
+            now += wait;
+            assert!(m.due("x", now));
+        }
     }
 }
