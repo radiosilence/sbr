@@ -98,8 +98,9 @@ public final class Sbr: @unchecked Sendable {
         takeString(sbr_check_warnings(config))?.split(separator: "\n").map(String.init) ?? []
     }
 
-    /// The utun fd NetworkExtension opened for this process. Call after
-    /// `setTunnelNetworkSettings` has completed.
+    /// The lowest utun fd open in this process. Call after
+    /// `setTunnelNetworkSettings` has completed. In a process that outlives
+    /// its sessions, it can be one an earlier session left open.
     public static func findTunFileDescriptor() -> Int32? {
         let fd = sbr_find_tun_fd()
         return fd >= 0 ? fd : nil

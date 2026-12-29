@@ -62,17 +62,21 @@ The provider:
    - `strict_route` has no per-route equivalent; it is a property of the VPN
      configuration, which the app saves. See [Leak protection](#leak-protection).
 3. Calls `setTunnelNetworkSettings`. Then it finds the utun fd that NetworkExtension
-   opened (`sbr_find_tun_fd`: scan the fd table and match the
-   `UTUN_OPT_IFNAME` name against "utun", like WireGuard-apple and sing-box) and
-   starts sbr with that fd.
+   opened (scan the fd table and match the `UTUN_OPT_IFNAME` name against "utun", like
+   WireGuard-apple and sing-box) and starts sbr with that fd. It takes the utun that was
+   not open before the call: macOS keeps the extension's process between sessions, and an
+   earlier session's utun can still be open in it. It logs a warning naming both when
+   there is more than one. `sbr_find_tun_fd` in the C ABI returns the lowest fd without
+   that comparison.
 4. Forwards sbr's logs to the unified log (category `core`) and keeps the
    last 1000 lines in memory for `SbrRequest.logs`. In the unified log a
    message and its tags and counts are public, so a stall can be read back
    with `log show` after the in-memory lines have rolled over; destinations,
    domains and error text are private. Info is logged at the default type so
-   it is kept, including a `status` line every five minutes with the
-   connections open, bytes moved, connects that succeeded and failed, and
-   packets read from the TUN.
+   it is kept, including a `status` line 15 seconds after the start and then
+   every five minutes with the connections open, bytes moved, connects that
+   succeeded and failed, and packets read from the TUN. The start also logs what each group routes
+   through (`selected`), and each switch is logged after it.
 5. Watches `NWPathMonitor` and calls `sbr_network_migrate` when the physical
    interfaces or their IPv4 gateways change, so moving from one Wi-Fi network to another
    counts though both are `en0` (two networks with the same gateway address still look

@@ -6,9 +6,9 @@
 //! `providerConfiguration["stored"]`, else `providerConfiguration["config"]`,
 //! or `config.json` in the App Group named by `providerConfiguration["appGroup"]`),
 //! derive the network settings from its `tun` inbound, apply them, find the
-//! utun fd NetworkExtension created and start sbr on it. Path changes and
-//! wake-ups reset path-bound state; app messages expose groups, selection,
-//! stats, connections and reload.
+//! utun NetworkExtension created for the session and start sbr on it. Path
+//! changes and wake-ups reset path-bound state; app messages expose groups,
+//! selection, stats, connections and reload.
 
 mod heartbeat;
 mod messages;
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
-use sbr_apple::api::{Applied, Sbr, StartOptions};
+use sbr_apple::api::{Applied, Sbr, StartOptions, session_utun, utuns};
 use sbr_message::{PersonalRule, ProfileSecret, RemoteProfile, StoredProfile};
 
 use crate::logs::{self, Level};
@@ -119,9 +119,17 @@ impl Tunnel {
         let state = State { remote, ..saved };
         let config = prepared(&text, state.log_level.as_deref(), &state.rules, &pc);
         self.set_state(state);
+        // The utun exists once the settings are applied; one that was open
+        // before belongs to an earlier session of this process.
+        let before = utuns();
         self.provider.set_network_settings(&config)?;
-        // The utun exists once the settings are applied.
-        let fd = sbr_apple::api::find_tun_fd().ok_or("utun file descriptor not found")?;
+        let after = utuns();
+        let utun = session_utun(&before, &after).ok_or("utun file descriptor not found")?;
+        for u in after.iter().filter(|u| *u != utun) {
+            let line = format!("{u} was already open; using {utun}");
+            logs::tunnel().log(Level::Warn, &line, "");
+            logs::append(Level::Warn, &line);
+        }
         let base_dir = pc
             .app_group
             .as_deref()
@@ -131,7 +139,7 @@ impl Tunnel {
             &config,
             StartOptions {
                 base_dir,
-                tun_fd: Some(fd),
+                tun_fd: Some(utun.fd),
                 ..StartOptions::default()
             },
         )?;
@@ -139,7 +147,7 @@ impl Tunnel {
         self.start_path_monitor();
         self.schedule_refresh(None);
         self.start_heartbeat();
-        logs::tunnel().info(&format!("tunnel up on fd {fd}"));
+        logs::tunnel().info(&format!("tunnel up, {utun}"));
         Ok(())
     }
 

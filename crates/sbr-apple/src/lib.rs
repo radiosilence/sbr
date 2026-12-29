@@ -932,7 +932,7 @@ pub unsafe extern "C" fn sbr_tun_network_settings(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sbr_find_tun_fd() -> i32 {
-    guard(-1, || sys::find_utun_fd().unwrap_or(-1))
+    guard(-1, || sys::utuns().first().map_or(-1, |u| u.fd))
 }
 
 /// # Safety

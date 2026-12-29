@@ -11,6 +11,7 @@ use sbr_engine::fetch::Url;
 pub use crate::SbrRuntimeStats as RuntimeStats;
 pub use crate::log::LogFn;
 pub use crate::profile::Applied;
+pub use crate::sys::{Utun, session_utun};
 use crate::{Inner, Launch, SbrInstance, guard, parse};
 
 /// `SbrStartOptions`, with Rust types.
@@ -18,7 +19,7 @@ use crate::{Inner, Launch, SbrInstance, guard, parse};
 pub struct StartOptions {
     /// Resolves relative paths in the config (cache file, local rule-sets).
     pub base_dir: Option<PathBuf>,
-    /// The utun fd from [`find_tun_fd`]; none for no TUN.
+    /// The fd of the [`session_utun`]; none for no TUN.
     pub tun_fd: Option<i32>,
     /// 0: platform default (1 on iOS/tvOS). 1: single-threaded runtime.
     pub threads: i32,
@@ -214,9 +215,9 @@ pub fn tun_network_settings(config: &str) -> Result<serde_json::Value, String> {
     })
 }
 
-/// The utun fd NetworkExtension opened for this process.
-pub fn find_tun_fd() -> Option<i32> {
-    guard(None, crate::sys::find_utun_fd)
+/// The utuns open in this process, NetworkExtension's among them.
+pub fn utuns() -> Vec<Utun> {
+    guard(Vec::new(), crate::sys::utuns)
 }
 
 /// Record panics and fatal signals to the file at `path`, appended.

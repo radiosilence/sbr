@@ -1,14 +1,30 @@
 //! OS probes: the Network Extension's utun fd, and memory as jetsam sees it.
 
-/// Find the utun control socket that `NEPacketTunnelProvider` opened for this
-/// process, the way WireGuard-apple and sing-box do: NetworkExtension does
-/// not hand the fd out, but it lives in our fd table, and only a utun kernel
-/// control socket answers `UTUN_OPT_IFNAME` with a `utunN` name.
+/// A utun kernel control socket in this process's fd table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Utun {
+    pub fd: i32,
+    /// The interface, `utunN`.
+    pub name: String,
+}
+
+impl std::fmt::Display for Utun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} on fd {}", self.name, self.fd)
+    }
+}
+
+/// The utun control sockets open in this process, lowest fd first. This is
+/// how WireGuard-apple and sing-box find the one `NEPacketTunnelProvider`
+/// opened: NetworkExtension does not hand the fd out, but it lives in our fd
+/// table, and only a utun kernel control socket answers `UTUN_OPT_IFNAME`
+/// with a `utunN` name.
 #[cfg(target_vendor = "apple")]
-pub fn find_utun_fd() -> Option<i32> {
+pub fn utuns() -> Vec<Utun> {
     // <sys/sys_domain.h> and <net/if_utun.h>; libc only exports them for macOS.
     const SYSPROTO_CONTROL: libc::c_int = 2;
     const UTUN_OPT_IFNAME: libc::c_int = 2;
+    let mut found = Vec::new();
     for fd in 0..1024 {
         let mut name = [0u8; libc::IFNAMSIZ];
         let mut len = name.len() as libc::socklen_t;
@@ -24,15 +40,29 @@ pub fn find_utun_fd() -> Option<i32> {
             )
         };
         if r == 0 && name.starts_with(b"utun") {
-            return Some(fd);
+            let name = name.split(|b| *b == 0).next().unwrap_or_default();
+            found.push(Utun {
+                fd,
+                name: String::from_utf8_lossy(name).into_owned(),
+            });
         }
     }
-    None
+    found
 }
 
 #[cfg(not(target_vendor = "apple"))]
-pub fn find_utun_fd() -> Option<i32> {
-    None
+pub fn utuns() -> Vec<Utun> {
+    Vec::new()
+}
+
+/// Which of the utuns open `after` the network settings were applied belongs
+/// to the session they were applied for, given those open `before`. macOS
+/// keeps the extension's process from one session to the next, so a utun of
+/// an earlier session can still be open, and reading that one gives a tunnel
+/// that is up and carries nothing. With none opened in between, the highest
+/// fd is the likeliest to be the newest.
+pub fn session_utun<'a>(before: &[Utun], after: &'a [Utun]) -> Option<&'a Utun> {
+    after.iter().find(|u| !before.contains(u)).or(after.last())
 }
 
 /// Bytes charged to this process: `phys_footprint` on Apple (the number
@@ -157,11 +187,43 @@ pub fn cpu_time_us() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{Utun, session_utun};
+
+    fn utun(fd: i32, name: &str) -> Utun {
+        Utun { fd, name: name.into() }
+    }
+
+    #[test]
+    fn a_session_gets_its_own_utun() {
+        let (old, new) = (utun(5, "utun4"), utun(9, "utun7"));
+        assert_eq!(session_utun(&[], &[]), None);
+        assert_eq!(session_utun(&[], std::slice::from_ref(&new)), Some(&new));
+        // The earlier session's is still open, on a lower fd or a higher one.
+        assert_eq!(
+            session_utun(std::slice::from_ref(&old), &[old.clone(), new.clone()]),
+            Some(&new)
+        );
+        let high = utun(12, "utun4");
+        assert_eq!(
+            session_utun(std::slice::from_ref(&high), &[new.clone(), high.clone()]),
+            Some(&new)
+        );
+        // Closed in between, its fd number taken over by the new one.
+        let reused = utun(5, "utun7");
+        assert_eq!(
+            session_utun(std::slice::from_ref(&old), std::slice::from_ref(&reused)),
+            Some(&reused)
+        );
+        // Nothing opened in between.
+        let both = [old, new.clone()];
+        assert_eq!(session_utun(&both, &both), Some(&new));
+    }
+
     #[test]
     fn probes() {
         #[cfg(target_os = "linux")]
         assert!(super::memory_footprint() > 0);
         // No NE here: nothing in our fd table is a utun.
-        assert_eq!(super::find_utun_fd(), None);
+        assert!(super::utuns().is_empty());
     }
 }
