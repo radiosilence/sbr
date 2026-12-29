@@ -92,8 +92,8 @@ pub const PROOF_TTL: Duration = if crate::MOBILE {
 /// keep the radio up with probes.
 pub const QUIET_AFTER_FALSE_ALARM: Duration = Duration::from_secs(300);
 
-/// How long after sbr closed sessions of a leaf its failures are put down to
-/// that.
+/// How long after sbr closed sessions of a leaf the failures of connections
+/// and probes that began before are put down to that.
 const EXCUSED: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +199,13 @@ pub enum Change {
     Readmitted,
 }
 
+/// An entry is not checked again for the same leaf before `until`.
+#[derive(Debug)]
+struct Cleared {
+    until: Instant,
+    wait: Duration,
+}
+
 /// One leaf's health. Pure: callers pass the clock.
 #[derive(Debug, Default)]
 pub struct Record {
@@ -221,6 +228,11 @@ pub struct Record {
     /// The last signal of a burst that waits for the leaf's entries to be
     /// checked.
     burst: Option<Signal>,
+    /// The entries that passed such a check.
+    cleared: HashMap<String, Cleared>,
+    /// What began before this ran over another path: the last network change,
+    /// or switch of the group the leaf dials through.
+    moved: Option<Instant>,
     last_carried: Option<Instant>,
     /// When the latest flow known to have moved [`PROOF_BYTES`] was opened.
     proven: Option<Instant>,
@@ -248,13 +260,14 @@ impl Record {
     ) -> Outcome {
         let mut out = Outcome::default();
         // A degraded leaf gets no new connections; stragglers prove nothing.
+        // One that no `urltest` skips stays in use, though, and what fails it
+        // now may be an entry.
         if self.degraded.is_some() {
+            out.check = entries && self.burst.replace(signal).is_none();
             return out;
         }
         let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
-        let carrying = signal == Signal::Closed && within(self.last_carried, WINDOW);
-        let excused = signal.hard() && within(self.excused, EXCUSED);
-        if carrying || excused {
+        if signal == Signal::Closed && within(self.last_carried, WINDOW) {
             out.ignored = true;
             return out;
         }
@@ -277,7 +290,7 @@ impl Record {
                 dest: dest.to_owned(),
                 conn,
             });
-            if self.distinct(|e| !e.signal.needs_confirming()) >= BURST {
+            if self.burst() {
                 if entries {
                     out.check = self.burst.replace(signal).is_none();
                 } else {
@@ -304,6 +317,11 @@ impl Record {
         dests.sort_unstable();
         dests.dedup();
         dests.len()
+    }
+
+    /// Failures that need no confirming, from enough destinations.
+    fn burst(&self) -> bool {
+        self.distinct(|e| !e.signal.needs_confirming()) >= BURST
     }
 
     /// Destinations counting towards a burst, for logs.
@@ -366,26 +384,72 @@ impl Record {
     /// leaf is dropped, and its running probe decides nothing.
     pub fn absolve(&mut self) {
         self.abort_probe();
-        self.events.clear();
-        self.burst = None;
+        self.forget_failures();
     }
 
-    /// A burst waits for the leaf's entries to be checked.
+    /// A burst waits for the leaf's entries to be checked, and nothing has
+    /// cleared the failures since.
     pub fn accused(&self) -> bool {
-        self.burst.is_some()
+        self.burst.is_some() && (self.degraded.is_some() || self.burst())
     }
 
     /// The entries are not at fault: a burst that waited for them degrades
     /// the leaf. Returns whether it did.
     pub fn convict(&mut self, now: Instant) -> bool {
         self.abort_probe();
+        let accused = self.accused();
         match self.burst.take() {
-            Some(signal) if self.degraded.is_none() => {
+            Some(signal) if accused && self.degraded.is_none() => {
                 self.degrade(now, signal);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Whether `v` speaks against a leaf that was asked about ([`Self::ask`]).
+    pub fn fails(&self, v: Verdict) -> bool {
+        match v {
+            Verdict::Frozen | Verdict::Reset | Verdict::Unreachable => true,
+            Verdict::Silent => self.passed,
+            Verdict::Pass | Verdict::Inconclusive => false,
+        }
+    }
+
+    /// Whether to check `entry` again for the leaf.
+    pub fn may_check(&self, entry: &str, now: Instant) -> bool {
+        self.cleared.get(entry).is_none_or(|c| now >= c.until)
+    }
+
+    /// `entry` passed a check for the leaf: the next one waits, longer after
+    /// each, so that a leaf that is down does not have its healthy entry
+    /// probed for as long as it is.
+    pub fn clear_entry(&mut self, entry: &str, now: Instant) {
+        let wait = self
+            .cleared
+            .get(entry)
+            .map_or(PROBE_COOLDOWN, |c| (c.wait * 2).min(QUIET_AFTER_FALSE_ALARM));
+        let until = now + wait;
+        self.cleared.insert(entry.to_owned(), Cleared { until, wait });
+    }
+
+    /// The group the leaf dials through switched. What the leaf did until now
+    /// says nothing about the path it has from here on, for it or against it.
+    pub fn moved(&mut self, now: Instant) {
+        self.forget_proof(now);
+        self.moved = Some(now);
+        self.cleared.clear();
+        self.forget_failures();
+    }
+
+    /// What began at `began` ran over a path the leaf no longer has.
+    pub fn moved_since(&self, began: Instant) -> bool {
+        self.moved.is_some_and(|t| began <= t)
+    }
+
+    fn forget_failures(&mut self) {
+        self.events.clear();
+        self.burst = None;
     }
 
     pub fn probe_done(&mut self, now: Instant, v: Verdict) -> Change {
@@ -473,8 +537,17 @@ impl Record {
     }
 
     /// sbr is closing sessions of the leaf, which its connections see fail.
+    /// They may be what it failed on before.
     pub fn excuse(&mut self, now: Instant) {
         self.excused = Some(now);
+        self.forget_failures();
+    }
+
+    /// What fails now and began at `began` may have run over a session sbr
+    /// has just closed. What began since did not.
+    pub fn excused(&self, now: Instant, began: Instant) -> bool {
+        self.excused
+            .is_some_and(|t| began <= t && now.duration_since(t) < EXCUSED)
     }
 
     /// A stalled connection started receiving again: it wasn't frozen.
@@ -509,8 +582,7 @@ impl Record {
             until: now + backoff,
         });
         self.strikes = self.strikes.saturating_add(1);
-        self.events.clear();
-        self.burst = None;
+        self.forget_failures();
         self.forget_proof(now);
     }
 }
@@ -534,6 +606,7 @@ impl Health {
             Some(r) => f(r),
             None => f(m.by_tag.entry(tag.to_owned()).or_insert(Record {
                 since,
+                moved: since,
                 ..Record::default()
             })),
         }
@@ -1204,9 +1277,35 @@ mod tests {
         assert!(!r.convict(t), "nothing is held against it");
 
         assert_eq!(burst(&mut r, 0), [false, false, true]);
+        r.success(t, None);
+        assert!(!r.convict(t), "cleared by what it carried meanwhile");
+
+        assert_eq!(burst(&mut r, 0), [false, false, true]);
         assert!(r.convict(t));
         assert_eq!(r.degraded().unwrap().reason, Signal::NoResponse);
         assert!(!r.convict(t));
+
+        // Now any failure may be an entry's.
+        assert_eq!(burst(&mut r, 0), [true, false, false]);
+        assert!(r.accused() && !r.convict(t));
+    }
+
+    #[test]
+    fn an_entry_that_keeps_passing_is_checked_less_often() {
+        let mut r = Record::default();
+        let mut now = Instant::now();
+        assert!(r.may_check("a", now));
+        for wait in [30, 60, 120, 240, 300, 300] {
+            let wait = Duration::from_secs(wait);
+            r.clear_entry("a", now);
+            assert!(!r.may_check("a", now + wait - Duration::from_millis(1)));
+            assert!(r.may_check("b", now), "each entry waits by itself");
+            now += wait;
+            assert!(r.may_check("a", now));
+        }
+        r.clear_entry("a", now);
+        r.moved(now);
+        assert!(r.may_check("a", now), "a new path");
     }
 
     #[test]
