@@ -149,7 +149,7 @@ pub enum Verdict {
     /// The connection was reset.
     Reset,
     /// The path went quiet before the target answered. Proves nothing about
-    /// a target that may never answer; see [`Record::ask`].
+    /// a target that may never answer; see [`Record::probe_done_for`].
     Silent,
     /// Nothing to conclude: no target, the target closed early or served
     /// too little, the inner handshake failed.
@@ -200,9 +200,10 @@ pub enum Change {
     Readmitted,
 }
 
-/// An entry is not checked again for the same leaf before `until`.
+/// The result of an entry's last check for a leaf stands until `until`.
 #[derive(Debug)]
-struct Cleared {
+struct Checked {
+    failed: bool,
     until: Instant,
     wait: Duration,
 }
@@ -221,16 +222,13 @@ pub struct Record {
     /// The running probe decides a burst of closes and failed connects, and
     /// this is the reason given should it fail.
     confirming: Option<Signal>,
-    /// The running probe was asked for by an outbound that dials through the
-    /// leaf and fails.
-    asked: bool,
     /// A data probe has passed on this network.
     passed: bool,
     /// The last signal of a burst that waits for the leaf's entries to be
     /// checked.
     burst: Option<Signal>,
-    /// The entries that passed such a check.
-    cleared: HashMap<String, Cleared>,
+    /// The entries checked for the leaf.
+    checked: HashMap<String, Checked>,
     /// What began before this ran over another path: the last network change,
     /// or switch of the group the leaf dials through.
     moved: Option<Instant>,
@@ -369,23 +367,16 @@ impl Record {
     pub fn abort_probe(&mut self) {
         self.probing = false;
         self.confirming = None;
-        self.asked = false;
     }
 
-    /// The running probe was asked for by an outbound that dials through the
-    /// leaf and fails. Its failure is the second witness a scheduled probe
-    /// lacks, so an unreachable leaf is degraded, and so is one whose data
-    /// probe gets no answer from a target that has answered before.
-    pub fn ask(&mut self) {
-        self.asked = true;
-        self.confirming = Some(Signal::Connect);
-    }
-
-    /// An entry the leaf dials through is at fault: what counted against the
-    /// leaf is dropped, and its running probe decides nothing.
-    pub fn absolve(&mut self) {
+    /// An entry the leaf dials through is at fault, or the leaf works after
+    /// all: what counted against it is dropped, except what it failed at on a
+    /// path it took after `began`, and its running probe decides nothing.
+    pub fn absolve(&mut self, began: Instant) {
         self.abort_probe();
-        self.forget_failures();
+        if !self.moved_since(began) {
+            self.forget_failures();
+        }
     }
 
     /// A burst waits for the leaf's entries to be checked, and nothing has
@@ -395,9 +386,14 @@ impl Record {
     }
 
     /// The entries are not at fault: a burst that waited for them degrades
-    /// the leaf. Returns whether it did.
-    pub fn convict(&mut self, now: Instant) -> bool {
+    /// the leaf. Returns whether it did. If the leaf has moved since `began`,
+    /// they were not the entries of a burst that waits now, which has a check
+    /// of its own.
+    pub fn convict(&mut self, now: Instant, began: Instant) -> bool {
         self.abort_probe();
+        if self.moved_since(began) {
+            return false;
+        }
         let accused = self.accused();
         match self.burst.take() {
             Some(signal) if accused && self.degraded.is_none() => {
@@ -408,7 +404,8 @@ impl Record {
         }
     }
 
-    /// Whether `v` speaks against a leaf that was asked about ([`Self::ask`]).
+    /// Whether `v` speaks against a leaf that was asked about
+    /// ([`Self::probe_done_for`]).
     pub fn fails(&self, v: Verdict) -> bool {
         match v {
             Verdict::Frozen | Verdict::Reset | Verdict::Unreachable => true,
@@ -417,21 +414,22 @@ impl Record {
         }
     }
 
-    /// Whether to check `entry` again for the leaf.
-    pub fn may_check(&self, entry: &str, now: Instant) -> bool {
-        self.cleared.get(entry).is_none_or(|c| now >= c.until)
+    /// Whether `entry` failed its last check for the leaf, unless it is time
+    /// for another.
+    pub fn last_check(&self, entry: &str, now: Instant) -> Option<bool> {
+        self.checked.get(entry).filter(|c| now < c.until).map(|c| c.failed)
     }
 
-    /// `entry` passed a check for the leaf: the next one waits, longer after
-    /// each, so that a leaf that is down does not have its healthy entry
-    /// probed for as long as it is.
-    pub fn clear_entry(&mut self, entry: &str, now: Instant) {
+    /// `entry` was checked for the leaf. The next check waits, longer after
+    /// each, so that a leaf that is down does not have its entry probed for as
+    /// long as it is, nor both without a network.
+    pub fn checked(&mut self, entry: &str, failed: bool, now: Instant) {
         let wait = self
-            .cleared
+            .checked
             .get(entry)
             .map_or(PROBE_COOLDOWN, |c| (c.wait * 2).min(QUIET_AFTER_FALSE_ALARM));
         let until = now + wait;
-        self.cleared.insert(entry.to_owned(), Cleared { until, wait });
+        self.checked.insert(entry.to_owned(), Checked { failed, until, wait });
     }
 
     /// The group the leaf dials through switched. What the leaf did until now
@@ -439,7 +437,7 @@ impl Record {
     pub fn moved(&mut self, now: Instant) {
         self.forget_proof(now);
         self.moved = Some(now);
-        self.cleared.clear();
+        self.checked.clear();
         self.forget_failures();
     }
 
@@ -454,9 +452,16 @@ impl Record {
     }
 
     pub fn probe_done(&mut self, now: Instant, v: Verdict) -> Change {
+        self.probe_done_for(now, v, false)
+    }
+
+    /// [`Self::probe_done`]; `asked`: for an outbound that dials through the
+    /// leaf and fails. That is the second witness a scheduled probe lacks, so
+    /// an unreachable leaf is degraded, and so is one whose data probe gets no
+    /// answer from a target that has answered before.
+    pub fn probe_done_for(&mut self, now: Instant, v: Verdict, asked: bool) -> Change {
         self.probing = false;
-        let confirming = std::mem::take(&mut self.confirming);
-        let asked = std::mem::take(&mut self.asked);
+        let confirming = self.confirming.take().or(asked.then_some(Signal::Connect));
         let expired = self.degraded.is_some_and(|d| now >= d.until);
         match v {
             Verdict::Pass => {
@@ -511,8 +516,9 @@ impl Record {
     /// `opened` says when it was opened.
     pub fn success(&mut self, now: Instant, opened: Option<Instant>) {
         // Connections opened before the demotion still finish; they don't
-        // speak for new ones (port-443 policing kills later flows only).
-        if self.degraded.is_none() {
+        // speak for new ones (port-443 policing kills later flows only). Nor
+        // do those on a path the leaf no longer has.
+        if self.degraded.is_none() && !opened.is_some_and(|t| self.moved_since(t)) {
             self.events.clear();
             self.strikes = 0;
             self.last_carried = Some(now);
@@ -654,6 +660,11 @@ fn epoch() -> Instant {
 /// Milliseconds since [`epoch`], plus one so that 0 means "never".
 pub(crate) fn now_ms() -> u64 {
     epoch().elapsed().as_millis() as u64 + 1
+}
+
+/// [`now_ms`] at `t`.
+pub(crate) fn ms(t: Instant) -> u64 {
+    t.saturating_duration_since(epoch()).as_millis() as u64 + 1
 }
 
 /// `Activity::remote_end` values; 0 is open.
@@ -1273,40 +1284,74 @@ mod tests {
         assert_eq!(burst(&mut r, 3), [false; 3], "one check decides them all");
         assert!(r.accused() && r.degraded().is_none());
 
-        r.absolve();
+        r.absolve(t);
         assert!(!r.accused() && r.suspects().is_empty());
-        assert!(!r.convict(t), "nothing is held against it");
+        assert!(!r.convict(t, t), "nothing is held against it");
 
         assert_eq!(burst(&mut r, 0), [false, false, true]);
         r.success(t, None);
-        assert!(!r.convict(t), "cleared by what it carried meanwhile");
+        assert!(!r.convict(t, t), "cleared by what it carried meanwhile");
 
         assert_eq!(burst(&mut r, 0), [false, false, true]);
-        assert!(r.convict(t));
+        assert!(r.convict(t, t));
         assert_eq!(r.degraded().unwrap().reason, Signal::NoResponse);
-        assert!(!r.convict(t));
+        assert!(!r.convict(t, t));
 
         // Now any failure may be an entry's.
         assert_eq!(burst(&mut r, 0), [true, false, false]);
-        assert!(r.accused() && !r.convict(t));
+        assert!(r.accused() && !r.convict(t, t));
     }
 
     #[test]
-    fn an_entry_that_keeps_passing_is_checked_less_often() {
-        let mut r = Record::default();
-        let mut now = Instant::now();
-        assert!(r.may_check("a", now));
-        for wait in [30, 60, 120, 240, 300, 300] {
-            let wait = Duration::from_secs(wait);
-            r.clear_entry("a", now);
-            assert!(!r.may_check("a", now + wait - Duration::from_millis(1)));
-            assert!(r.may_check("b", now), "each entry waits by itself");
-            now += wait;
-            assert!(r.may_check("a", now));
+    fn an_entry_is_checked_less_often_each_time() {
+        for failed in [false, true] {
+            let mut r = Record::default();
+            let mut now = Instant::now();
+            assert_eq!(r.last_check("a", now), None);
+            for wait in [30, 60, 120, 240, 300, 300] {
+                let wait = Duration::from_secs(wait);
+                r.checked("a", failed, now);
+                assert_eq!(r.last_check("a", now + wait - Duration::from_millis(1)), Some(failed));
+                assert_eq!(r.last_check("b", now), None, "each entry waits by itself");
+                now += wait;
+                assert_eq!(r.last_check("a", now), None);
+            }
+            r.checked("a", failed, now);
+            r.moved(now);
+            assert_eq!(r.last_check("a", now), None, "a new path");
         }
-        r.clear_entry("a", now);
-        r.moved(now);
-        assert!(r.may_check("a", now), "a new path");
+    }
+
+    #[test]
+    fn a_verdict_reached_on_the_last_path_decides_nothing_on_this_one() {
+        let t = Instant::now();
+        let mut r = Record::default();
+        let burst = |r: &mut Record| {
+            (0..3)
+                .filter(|n| r.report_via(t, Signal::NoResponse, &n.to_string(), None, true).check)
+                .count()
+        };
+        assert_eq!(burst(&mut r), 1);
+        r.moved(t + Duration::from_secs(1));
+        assert_eq!(burst(&mut r), 1, "a check of its own");
+        r.absolve(t);
+        assert!(r.accused(), "not of the entry it has now");
+        assert!(!r.convict(t, t));
+        assert!(r.accused() && r.degraded().is_none());
+        let since = t + Duration::from_secs(2);
+        assert!(r.convict(since, since));
+    }
+
+    #[test]
+    fn what_ran_over_the_last_path_does_not_clear_failures_on_this_one() {
+        let t = Instant::now();
+        let mut r = Record::default();
+        r.moved(t);
+        r.report(t, Signal::Reset, "1", None);
+        r.success(t, Some(t - Duration::from_secs(1)));
+        assert_eq!(r.suspects(), ["1"]);
+        r.success(t, Some(t + Duration::from_secs(1)));
+        assert!(r.suspects().is_empty());
     }
 
     #[test]
@@ -1314,10 +1359,7 @@ mod tests {
         let t = Instant::now();
         let probe = |r: &mut Record, asked: bool, v: Verdict| {
             assert!(r.begin_probe(t, Duration::ZERO));
-            if asked {
-                r.ask();
-            }
-            r.probe_done(t, v)
+            r.probe_done_for(t, v, asked)
         };
         let mut r = Record::default();
         assert_eq!(probe(&mut r, true, Verdict::Silent), Change::None, "may never answer");
@@ -1339,8 +1381,7 @@ mod tests {
             assert_eq!(r.probe_done(now, Verdict::Pass), Change::None);
             for _ in 0..2 {
                 assert!(r.begin_probe(now, Duration::ZERO));
-                r.ask();
-                assert_eq!(r.probe_done(now, v), Change::Degraded, "{v:?}");
+                assert_eq!(r.probe_done_for(now, v, true), Change::Degraded, "{v:?}");
                 now = r.degraded().unwrap().until;
             }
         }

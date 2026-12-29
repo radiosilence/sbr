@@ -281,6 +281,20 @@ impl Tracker {
         })
     }
 
+    /// A TCP connection on `leaf` that was opened at `since`
+    /// ([`now_ms`](crate::health::now_ms)) or later has moved
+    /// [`PROOF_BYTES`](crate::health::PROOF_BYTES) downstream.
+    pub fn proven_since(&self, leaf: &str, since: u64) -> bool {
+        self.shards.iter().any(|s| {
+            s.lock().unwrap().values().any(|c| {
+                c.meta.network == sbr_core::Network::Tcp
+                    && c.last.load(Ordering::Relaxed) >= since
+                    && c.chain.first().is_some_and(|t| &**t == leaf)
+                    && c.down.load(Ordering::Relaxed) >= crate::health::PROOF_BYTES
+            })
+        })
+    }
+
     /// A connection's id as clients see it: a UUID with the counter in its
     /// last 48 bits, so it can be looked up without a second map.
     pub fn uuid(&self, id: u64) -> String {

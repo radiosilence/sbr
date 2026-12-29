@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::proto::{Framing, PacketHandle, StreamPacketConn, put_vmess_addr};
 use super::vless::parse_uuid;
 use super::{BuildContext, Upstream};
+use crate::read_first::FlushTurn;
 use crate::transport::ProxyDialer;
 
 const CMD_TCP: u8 = 1;
@@ -438,8 +439,7 @@ pub struct VmessStream<S> {
     header: Option<Vec<u8>>,
     wbuf: Vec<u8>,
     wpos: usize,
-    /// The reader sent the request (client silent so far): it flushes.
-    read_flushes: bool,
+    turn: FlushTurn,
     resp_key: [u8; 16],
     resp_nonce: [u8; 16],
     rstate: ReadState,
@@ -545,7 +545,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VmessStream<S> {
             wbuf: Vec::new(),
             wpos: 0,
             resp_key,
-            read_flushes: false,
+            turn: FlushTurn::default(),
             resp_nonce,
             rbuf: vec![0; RBUF],
             rpos: 0,
@@ -570,6 +570,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VmessStream<S> {
         self.wbuf.clear();
         self.wpos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    /// Push out `wbuf` and everything the inner stream buffers.
+    fn poll_flush_all(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush_wbuf(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     /// Ensure `n` buffered bytes; `Ok(false)` on EOF before any of them.
@@ -605,19 +611,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
             // Nothing written yet but the caller reads: send the header alone.
             this.wbuf = h;
             this.wpos = 0;
-            this.read_flushes = true;
+            this.turn.request_queued();
         }
-        if this.read_flushes && this.wpos < this.wbuf.len() {
-            // Push the request out, but don't wait on writability here: the
-            // write side may live in another task (split streams), and a
-            // socket keeps one write wakeup, so only one side may wait on it.
-            // Once the writer has written, flushing is its job.
-            if let Poll::Ready(r) = this.poll_flush_wbuf(cx) {
-                r?;
-                if let Poll::Ready(Err(e)) = Pin::new(&mut this.inner).poll_flush(cx) {
-                    return Poll::Ready(Err(e));
-                }
-            }
+        if this.turn.is_readers()
+            && let Poll::Ready(r) = this.poll_flush_all(cx)
+        {
+            this.turn.reader_flushed();
+            r?;
         }
         loop {
             match this.rstate {
@@ -721,7 +721,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.read_flushes = false;
+        this.turn.writer_used();
         ready!(this.poll_flush_wbuf(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -759,12 +759,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_wbuf(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        let r = this.poll_flush_all(cx);
+        this.turn.writer_flushed(r)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.turn.writer_used();
         if let Some(h) = this.header.take() {
             this.wbuf = h;
         }
@@ -776,6 +777,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read_first::testing::{GREETING, Gated, Opened, read_first_tests};
 
     /// HMAC-SHA256 at level 1 must match a direct HMAC.
     #[test]
@@ -793,6 +795,50 @@ mod tests {
         Codec::new(SEC_AES128GCM, option, &[1; 16], &[2; 16], &[3; 16], &[4; 16], may_wrap)
     }
 
+    /// `none` over TCP, whose payload is on the wire as it is.
+    async fn open() -> Opened<VmessStream<Gated>> {
+        let (resp_key, resp_nonce) = ([5; 16], [6; 16]);
+        let sealed = |out: &mut Vec<u8>, plain: &[u8], key: &str, iv: &str| {
+            let start = out.len();
+            out.extend_from_slice(plain);
+            let iv = kdf(&resp_nonce, iv, &[]);
+            let key = gcm(&kdf(&resp_key, key, &[])[..16]);
+            seal(&key, iv[..12].try_into().unwrap(), &[], out, start);
+        };
+        let mut reply = Vec::new();
+        sealed(
+            &mut reply,
+            &[0, 4],
+            "AEAD Resp Header Len Key",
+            "AEAD Resp Header Len IV",
+        );
+        sealed(&mut reply, &[0; 4], "AEAD Resp Header Key", "AEAD Resp Header IV");
+        reply.extend_from_slice(GREETING);
+        let gate = Gated::new(reply);
+        let request = b"header".to_vec();
+        let codec = || Codec::new(SEC_NONE, 0, &[1; 16], &[2; 16], &[3; 16], &[4; 16], false);
+        let stream = VmessStream {
+            inner: gate.clone(),
+            wcodec: codec(),
+            rcodec: codec(),
+            header: Some(request.clone()),
+            wbuf: Vec::new(),
+            wpos: 0,
+            turn: FlushTurn::default(),
+            resp_key,
+            resp_nonce,
+            rstate: ReadState::RespLen,
+            rbuf: vec![0; RBUF],
+            rpos: 0,
+            rend: 0,
+            chunk: MAX_CHUNK,
+            datagrams: false,
+        };
+        Opened::plain(stream, gate, request)
+    }
+
+    read_first_tests!(super::open);
+
     /// A chunk larger than the read buffer grows it; once read, the buffer
     /// shrinks back and later chunks still parse.
     #[tokio::test]
@@ -806,7 +852,7 @@ mod tests {
             header: None,
             wbuf: Vec::new(),
             wpos: 0,
-            read_flushes: false,
+            turn: FlushTurn::default(),
             resp_key: [0; 16],
             resp_nonce: [0; 16],
             rstate: ReadState::Len,

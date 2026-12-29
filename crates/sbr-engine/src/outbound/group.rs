@@ -396,10 +396,10 @@ impl GroupEnv {
                 Some(o) => {
                     let env = self.clone();
                     self.spawn(async move {
-                        env.confirm(o).await;
+                        env.confirm(o, Probe::Signalled).await;
                     });
                 }
-                None => self.probed(leaf, Verdict::Inconclusive, Instant::now()),
+                None => self.probed(leaf, Verdict::Inconclusive, Instant::now(), Probe::Signalled),
             }
         }
         if out.check {
@@ -414,10 +414,10 @@ impl GroupEnv {
                     let url = self.probe_url(leaf);
                     let env = self.clone();
                     self.spawn(async move {
-                        env.check(o, url, true).await;
+                        env.check(o, url, Probe::Signalled).await;
                     });
                 }
-                None => self.probed(leaf, Verdict::Inconclusive, Instant::now()),
+                None => self.probed(leaf, Verdict::Inconclusive, Instant::now(), Probe::Signalled),
             }
         }
     }
@@ -453,21 +453,21 @@ impl GroupEnv {
 
     /// Delay-probe `leaf`, and data-probe it if that passes. The caller holds
     /// its probe slot. Returns whether it failed, or an entry behind it did.
-    async fn confirm(self: &Arc<Self>, leaf: Arc<dyn Outbound>) -> bool {
+    async fn confirm(self: &Arc<Self>, leaf: Arc<dyn Outbound>, probe: Probe) -> bool {
         let started = Instant::now();
         let url = self.probe_url(leaf.tag());
         if self.measure(&leaf, url.as_ref()).await.is_ok() {
-            self.check(leaf, url, true).await
+            self.check(leaf, url, probe).await
         } else {
-            self.conclude(leaf.tag(), Verdict::Unreachable, started).await
+            self.conclude(leaf.tag(), Verdict::Unreachable, started, probe).await
         }
     }
 
-    /// Data-probe `leaf`. `claimed`: the caller already holds the record's
-    /// probe slot; without it this is a scheduled probe, which a leaf proven
-    /// within `proof_ttl` skips. Dropping the future mid-probe releases the
-    /// slot. Returns what [`Self::confirm`] does.
-    async fn check(self: &Arc<Self>, leaf: Arc<dyn Outbound>, url: Option<Url>, claimed: bool) -> bool {
+    /// Data-probe `leaf`. The caller already holds the record's probe slot,
+    /// except for a scheduled probe, which a leaf proven within `proof_ttl`
+    /// skips. Dropping the future mid-probe releases the slot. Returns what
+    /// [`Self::confirm`] does.
+    async fn check(self: &Arc<Self>, leaf: Arc<dyn Outbound>, url: Option<Url>, probe: Probe) -> bool {
         let tag = leaf.tag().to_owned();
         let target = match url {
             Some(u) => Some(Target::Url(u)),
@@ -478,7 +478,7 @@ impl GroupEnv {
                 .cloned()
                 .map(Target::Server),
         };
-        if !claimed
+        if probe == Probe::Scheduled
             && !self
                 .health
                 .with(&tag, |r| r.begin_probe(Instant::now(), self.proof_ttl))
@@ -504,10 +504,10 @@ impl GroupEnv {
         };
         // A scheduled probe that found nothing out is no evidence against
         // the leaf, nor then against its entries.
-        let failed = if claimed || matches!(v, Verdict::Frozen | Verdict::Reset) {
-            self.conclude(&tag, v, opened).await
+        let failed = if probe != Probe::Scheduled || matches!(v, Verdict::Frozen | Verdict::Reset) {
+            self.conclude(&tag, v, opened, probe).await
         } else {
-            self.probed(&tag, v, opened);
+            self.probed(&tag, v, opened, probe);
             false
         };
         std::mem::forget(slot);
@@ -518,18 +518,24 @@ impl GroupEnv {
     /// counts unless an entry `tag` dials through is at fault, or `tag`
     /// carried data while the entries were checked. Returns whether `tag`
     /// failed, or an entry did.
-    async fn conclude(self: &Arc<Self>, tag: &str, v: Verdict, started: Instant) -> bool {
+    async fn conclude(self: &Arc<Self>, tag: &str, v: Verdict, started: Instant, probe: Probe) -> bool {
         let ended = Instant::now();
         let (fails, moved) = self.health.with(tag, |r| (r.fails(v), r.moved_since(started)));
         let blamed = v != Verdict::Pass && !moved && self.entry_at_fault(tag, started).await;
-        let cleared = blamed || self.health.with(tag, |r| r.proven_since(ended));
+        let cleared = blamed || self.proven_since(tag, ended);
         if cleared {
-            self.health.with(tag, Record::absolve);
+            self.health.with(tag, |r| r.absolve(started));
             self.probe_ended.notify_waiters();
         } else {
-            self.probed(tag, v, started);
+            self.probed(tag, v, started, probe);
         }
         blamed || fails && !cleared
+    }
+
+    /// Whether `tag` has moved [`health::PROOF_BYTES`] on a connection opened
+    /// at `t` or later, which may still be open.
+    fn proven_since(&self, tag: &str, t: Instant) -> bool {
+        self.health.with(tag, |r| r.proven_since(t)) || self.tracker.proven_since(tag, health::ms(t))
     }
 
     /// Wait for `tag`'s probe slot and take it.
@@ -550,13 +556,13 @@ impl GroupEnv {
     }
 
     /// The probe of `tag` that began at `started` ended with `v`.
-    fn probed(self: &Arc<Self>, tag: &str, v: Verdict, started: Instant) {
+    fn probed(self: &Arc<Self>, tag: &str, v: Verdict, started: Instant, probe: Probe) {
         let change = self.health.with(tag, |r| {
             if r.moved_since(started) {
                 r.abort_probe();
                 return Change::None;
             }
-            r.probe_done(Instant::now(), v)
+            r.probe_done_for(Instant::now(), v, probe == Probe::Asked)
         });
         self.probe_ended.notify_waiters();
         match change {
@@ -629,7 +635,7 @@ impl GroupEnv {
         }
         let Some(o) = self.leaf(tag) else { return };
         if self.measure(&o, url.as_ref()).await.is_ok() {
-            self.check(o, url, false).await;
+            self.check(o, url, Probe::Scheduled).await;
         }
     }
 
@@ -644,6 +650,16 @@ impl GroupEnv {
             g.network_changed();
         }
     }
+}
+
+/// Why a probe runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Scheduled,
+    /// The leaf's own traffic looks wrong.
+    Signalled,
+    /// An outbound that dials through the leaf fails.
+    Asked,
 }
 
 /// Frees a leaf's probe slot if a data probe is dropped before it finishes
@@ -1155,7 +1171,7 @@ pub async fn test_outbounds(
             let r = env.measure(o, url).await;
             if r.is_ok() {
                 measured();
-                env.check(real_leaf(o), url.cloned(), false).await;
+                env.check(real_leaf(o), url.cloned(), Probe::Scheduled).await;
             }
             out.push((o.tag().to_owned(), r));
         }
@@ -1239,6 +1255,7 @@ impl Outbound for UrlTest {
             };
             // The leaf that failed, before a nested group can move on.
             let failed_leaf = real_tag(member.as_ref());
+            detour::falls_back_to(self.members[i].as_ref());
             match self.members[i].connect(dest).await {
                 Ok(s) => {
                     // The member that failed is not otherwise reported: the
