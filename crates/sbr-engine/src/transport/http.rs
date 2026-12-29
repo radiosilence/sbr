@@ -13,6 +13,7 @@ use super::ServerDialer;
 use super::h2::H2Pool;
 use super::prefixed::{Prefixed, head_end, header, read_response, split_path};
 use crate::httpx::MAX_HEAD;
+use crate::read_first::FlushTurn;
 
 pub struct HttpClient {
     mode: Mode,
@@ -78,14 +79,7 @@ impl HttpClient {
                     head.push_str(&format!("{k}: {v}\r\n"));
                 }
                 head.push_str("\r\n");
-                Ok(Box::new(Http1Stream {
-                    inner: s,
-                    head: Some(head.into_bytes()),
-                    wbuf: Vec::new(),
-                    wpos: 0,
-                    response: Response::Pending(Vec::new()),
-                    read_flushes: false,
-                }))
+                Ok(Box::new(Http1Stream::new(s, head.into_bytes())))
             }
             Mode::H2(pool) => {
                 // v2ray's default Host for HTTP/2 is www.example.com.
@@ -121,12 +115,21 @@ struct Http1Stream {
     wbuf: Vec<u8>,
     wpos: usize,
     response: Response,
-    /// The reader sent the request head (nothing written yet): it flushes.
-    /// Only one task may wait on the socket's writability.
-    read_flushes: bool,
+    turn: FlushTurn,
 }
 
 impl Http1Stream {
+    fn new(inner: Stream, head: Vec<u8>) -> Self {
+        Self {
+            inner,
+            head: Some(head),
+            wbuf: Vec::new(),
+            wpos: 0,
+            response: Response::Pending(Vec::new()),
+            turn: FlushTurn::default(),
+        }
+    }
+
     fn poll_flush_wbuf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.wpos < self.wbuf.len() {
             let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[self.wpos..]))?;
@@ -139,6 +142,12 @@ impl Http1Stream {
         self.wpos = 0;
         Poll::Ready(Ok(()))
     }
+
+    /// Push out `wbuf` and everything the inner stream buffers.
+    fn poll_flush_all(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush_wbuf(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
 }
 
 impl AsyncRead for Http1Stream {
@@ -146,12 +155,13 @@ impl AsyncRead for Http1Stream {
         let this = self.get_mut();
         if let Some(h) = this.head.take() {
             this.wbuf = h;
-            this.read_flushes = true;
+            this.turn.request_queued();
         }
-        if this.read_flushes
-            && let Poll::Ready(Err(e)) = this.poll_flush_wbuf(cx)
+        if this.turn.is_readers()
+            && let Poll::Ready(r) = this.poll_flush_all(cx)
         {
-            return Poll::Ready(Err(e));
+            this.turn.reader_flushed();
+            r?;
         }
         loop {
             match &mut this.response {
@@ -207,7 +217,7 @@ impl AsyncRead for Http1Stream {
 impl AsyncWrite for Http1Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.read_flushes = false;
+        this.turn.writer_used();
         if let Some(mut h) = this.head.take() {
             h.extend_from_slice(buf);
             this.wbuf = h;
@@ -231,6 +241,7 @@ impl AsyncWrite for Http1Stream {
             let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &b[..]);
             return Pin::new(this).poll_write(cx, first);
         }
+        this.turn.writer_used();
         Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
     }
 
@@ -240,12 +251,16 @@ impl AsyncWrite for Http1Stream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_wbuf(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        let r = this.poll_flush_all(cx);
+        this.turn.writer_flushed(r)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.turn.writer_used();
+        if let Some(h) = this.head.take() {
+            this.wbuf = h;
+        }
         ready!(this.poll_flush_wbuf(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
@@ -340,4 +355,19 @@ impl HttpUpgradeClient {
             Ok(Box::new(Prefixed::new(rest, s)))
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read_first::testing::{GREETING, Gated, Opened, read_first_tests};
+
+    async fn open() -> Opened<Http1Stream> {
+        let gate = Gated::new([&b"HTTP/1.1 200 OK\r\n\r\n"[..], GREETING].concat());
+        let request = b"PUT / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
+        let stream = Http1Stream::new(Box::new(gate.clone()), request.clone());
+        Opened::plain(stream, gate, request)
+    }
+
+    read_first_tests!(super::open);
 }
