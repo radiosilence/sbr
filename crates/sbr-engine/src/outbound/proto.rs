@@ -11,6 +11,8 @@ use sbr_core::{BoxFuture, Destination, Host, PacketConn, Stream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
+use crate::read_first::FlushTurn;
+
 /// SOCKS5-style address: ATYP (1 v4, 3 domain, 4 v6), address, port.
 pub fn put_socks_addr(out: &mut Vec<u8>, d: &Destination) {
     match &d.host {
@@ -129,12 +131,7 @@ pub struct HeaderStream<S> {
     wbuf: Vec<u8>,
     wpos: usize,
     vless_response: bool,
-    /// The reader sent the request (client silent so far) and still has to
-    /// flush it. The write side takes this over as soon as it is used.
-    read_flushes: bool,
-    /// The write side is waiting in `poll_flush`, which will also send
-    /// whatever the reader queues meanwhile.
-    writer_parked: bool,
+    turn: FlushTurn,
     resp_hdr: [u8; 2],
     resp_got: usize,
     resp_skip: usize,
@@ -148,8 +145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HeaderStream<S> {
             wbuf: Vec::new(),
             wpos: 0,
             vless_response: matches!(response, Response::Vless),
-            read_flushes: false,
-            writer_parked: false,
+            turn: FlushTurn::default(),
             resp_hdr: [0; 2],
             resp_got: 0,
             resp_skip: 0,
@@ -218,17 +214,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HeaderStream<S> {
         let this = self.get_mut();
         if let Some(h) = this.header.take() {
             this.wbuf = h;
-            this.read_flushes = !this.writer_parked;
+            this.turn.request_queued();
         }
-        // Push the request out, retrying on each read until the flush
-        // completes, but go on to read meanwhile. The write side may live in
-        // another task (split streams), and a socket keeps one write wakeup,
-        // so only one side may wait on it: once the writer has written or
-        // flushed, this is its job.
-        if this.read_flushes
+        if this.turn.is_readers()
             && let Poll::Ready(r) = this.poll_flush_all(cx)
         {
-            this.read_flushes = false;
+            this.turn.reader_flushed();
             r?;
         }
         ready!(this.poll_response(cx))?;
@@ -239,8 +230,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HeaderStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HeaderStream<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.read_flushes = false;
-        this.writer_parked = false;
+        this.turn.writer_used();
         if let Some(mut h) = this.header.take() {
             h.extend_from_slice(buf);
             this.wbuf = h;
@@ -264,8 +254,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HeaderStream<S> {
             let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &b[..]);
             return Pin::new(this).poll_write(cx, first);
         }
-        this.read_flushes = false;
-        this.writer_parked = false;
+        this.turn.writer_used();
         Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
     }
 
@@ -275,16 +264,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HeaderStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.read_flushes = false;
         let r = this.poll_flush_all(cx);
-        this.writer_parked = r.is_pending();
-        r
+        this.turn.writer_flushed(r)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.read_flushes = false;
-        this.writer_parked = false;
+        this.turn.writer_used();
         if let Some(h) = this.header.take() {
             this.wbuf = h;
         }
@@ -463,178 +449,15 @@ impl PacketConn for PacketHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::task::Waker;
-    use std::time::Duration;
-
-    use tokio::task::yield_now;
-    use tokio::time::timeout;
-
     use super::*;
+    use crate::read_first::testing::{GREETING, Gated, Opened, read_first_tests};
 
-    const HEADER: &[u8] = b"header";
-    const GREETING: &[u8] = b"SSH-2.0-test";
-
-    /// A server that speaks once the request reaches it, behind a writer that
-    /// buffers one write and then, like its flush, waits for `open`. Like a socket, it keeps one
-    /// wakeup per direction.
-    #[derive(Default)]
-    struct Gate {
-        open: bool,
-        buffered: Vec<u8>,
-        wire: Vec<u8>,
-        greeted: usize,
-        read_waker: Option<Waker>,
-        write_waker: Option<Waker>,
+    async fn open() -> Opened<HeaderStream<Gated>> {
+        let gate = Gated::new(GREETING.to_vec());
+        let request = b"header".to_vec();
+        let stream = HeaderStream::new(gate.clone(), request.clone(), Response::None);
+        Opened::plain(stream, gate, request)
     }
 
-    #[derive(Clone, Default)]
-    struct Gated(Arc<std::sync::Mutex<Gate>>);
-
-    impl Gated {
-        fn open(&self) {
-            let mut g = self.0.lock().unwrap();
-            g.open = true;
-            g.write_waker.take().expect("nobody waits for the flush").wake();
-        }
-
-        /// Have the reader poll again with nothing to read.
-        fn wake_reader(&self) {
-            let mut g = self.0.lock().unwrap();
-            g.read_waker.take().expect("nobody reads").wake();
-        }
-
-        fn wire(&self) -> Vec<u8> {
-            self.0.lock().unwrap().wire.clone()
-        }
-    }
-
-    impl AsyncRead for Gated {
-        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            let mut g = self.0.lock().unwrap();
-            if g.wire.is_empty() || g.greeted == GREETING.len() {
-                g.read_waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            let n = buf.remaining().min(GREETING.len() - g.greeted);
-            buf.put_slice(&GREETING[g.greeted..g.greeted + n]);
-            g.greeted += n;
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl AsyncWrite for Gated {
-        fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            let mut g = self.0.lock().unwrap();
-            if !g.open && !g.buffered.is_empty() {
-                g.write_waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            g.buffered.extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            let g = &mut *self.0.lock().unwrap();
-            if !g.open {
-                g.write_waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            g.wire.append(&mut g.buffered);
-            if let Some(w) = g.read_waker.take() {
-                w.wake();
-            }
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.poll_flush(cx)
-        }
-    }
-
-    async fn greeting<R: AsyncRead + Unpin>(mut r: R) {
-        let mut b = [0u8; GREETING.len()];
-        r.read_exact(&mut b).await.unwrap();
-        assert_eq!(b, GREETING);
-    }
-
-    async fn finish(what: &str, task: tokio::task::JoinHandle<()>) {
-        let r = timeout(Duration::from_secs(5), task).await;
-        r.unwrap_or_else(|_| panic!("{what} stalled")).unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn silent_client_retries_a_pending_flush() {
-        let gate = Gated::default();
-        let s = HeaderStream::new(gate.clone(), HEADER.to_vec(), Response::None);
-        let reader = tokio::spawn(greeting(s));
-        yield_now().await;
-        assert!(gate.wire().is_empty());
-        gate.open();
-        finish("reader", reader).await;
-        assert_eq!(gate.wire(), HEADER);
-    }
-
-    /// The reader owes the flush, then a writer in another task waits on it:
-    /// a reader polled again must leave the write wakeup with the writer.
-    #[tokio::test(start_paused = true)]
-    async fn split_reader_leaves_the_flush_to_the_writer() {
-        let gate = Gated::default();
-        let s = HeaderStream::new(gate.clone(), HEADER.to_vec(), Response::None);
-        let (r, mut w) = tokio::io::split(s);
-        let reader = tokio::spawn(greeting(r));
-        yield_now().await;
-        let writer = tokio::spawn(async move { w.flush().await.unwrap() });
-        yield_now().await;
-        gate.wake_reader();
-        yield_now().await;
-        gate.open();
-        finish("writer", writer).await;
-        finish("reader", reader).await;
-        assert_eq!(gate.wire(), HEADER);
-    }
-
-    /// As above, with the writer waiting to write, plainly or vectored.
-    #[tokio::test(start_paused = true)]
-    async fn split_reader_leaves_the_wakeup_to_a_write() {
-        for vectored in [false, true] {
-            let gate = Gated::default();
-            let s = HeaderStream::new(gate.clone(), HEADER.to_vec(), Response::None);
-            let (r, mut w) = tokio::io::split(s);
-            let reader = tokio::spawn(greeting(r));
-            yield_now().await;
-            let writer = tokio::spawn(async move {
-                let n = if vectored {
-                    w.write_vectored(&[io::IoSlice::new(b"!")]).await.unwrap()
-                } else {
-                    w.write(b"!").await.unwrap()
-                };
-                assert_eq!(n, 1);
-                w.flush().await.unwrap();
-            });
-            yield_now().await;
-            gate.wake_reader();
-            yield_now().await;
-            gate.open();
-            finish("writer", writer).await;
-            finish("reader", reader).await;
-            assert_eq!(gate.wire(), b"header!");
-        }
-    }
-
-    /// The writer waits on a flush before the reader queues the request: its
-    /// flush carries the request too.
-    #[tokio::test(start_paused = true)]
-    async fn split_writer_flushing_first_sends_the_request() {
-        let gate = Gated::default();
-        let s = HeaderStream::new(gate.clone(), HEADER.to_vec(), Response::None);
-        let (r, mut w) = tokio::io::split(s);
-        let writer = tokio::spawn(async move { w.flush().await.unwrap() });
-        yield_now().await;
-        let reader = tokio::spawn(greeting(r));
-        yield_now().await;
-        gate.open();
-        finish("writer", writer).await;
-        finish("reader", reader).await;
-        assert_eq!(gate.wire(), HEADER);
-    }
+    read_first_tests!(super::open);
 }
