@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.17.3
+
+### Changed
+
+- **The log shows sooner why a new tunnel carries nothing.** The first status line comes 15 seconds after the start rather than five minutes, the start logs what each outbound group routes through, and a choice made by hand is logged as an automatic switch already was.
+
+### Fixed
+
+- **The Mac's log view keeps its earlier lines when the extension restarts with the app filter on.** The filter logged a line before the session log was read back, and the log is read back only while the view is empty.
+- **The macOS tunnel reads the interface of its own session.** The extension's process outlives a disconnect, and sbr took the first tunnel interface it found open there. One left from an earlier session gave a tunnel that was up and carried nothing until the extension restarted. sbr now takes the interface that opened as the session started, and logs a warning naming both when an older one is still open.
+- **Server-first connections no longer hang over VMess, Vision and the HTTP transport.** When an app waits for the server to speak first (SSH, SMTP), the request goes out on the first read, and if the transport could not take it at once it was never sent. It is now retried until it goes out, as it already was for VLESS and Trojan. Vision and the HTTP transport also send the request when the app closes its side before sending anything.
+- **A switch ends the proofs of outbounds that dial through the group.** On iOS and tvOS an outbound that had carried data could go an hour without a data probe although its `detour` group had since moved it to a path that had carried nothing.
+- **A session held through a demoted `urltest` member is closed.** An outbound with a `detour` kept using the member its multiplexed connection or WireGuard device was dialled through after the group had moved off it. Such a session now ends once the group has moved, if it never received anything or then waits for a reply through 30 s of silence, and is dialled again through the new member.
+- **A frozen entry under a `detour` is found from its exit's traffic.** When an outbound that dials through a `urltest` fails, sbr now also probes the member it was reached through, and demotes that member if its probe fails. The member used to stay selected until a scheduled probe found it, up to an hour later on iOS and tvOS. The outbound is still judged by its own traffic and probes, so one that can be probed is demoted along with a frozen entry for its usual back-off ([#208](https://github.com/radiosilence/sbr/issues/208)).
+
+### Internal
+
+- **An issue is open while `main` is failing.** `main-red.yml` opens it when CI/CD fails there and closes it when it passes.
+- **zbus 6.9.0.** The advisory against earlier versions (RUSTSEC-2026-0724) failed the audit. No build of sbr includes the crate, and zbus 5, which has no fixed release, is acknowledged in `.cargo/audit.toml`.
+- **A late TestFlight upload from `main` builds its own frameworks.** A build from main uploaded its macOS-only frameworks under the name a release uses for the full set, so an iOS upload that started after it, or was rerun, took them and failed. Only a release uploads them now.
+- **Cargo dependencies updated.** `base64`.
+- **Cargo dependencies updated.** `blake2`.
+- **Cargo dependencies updated.** `brotli`.
+- **Cargo dependencies updated.** `brotli-decompressor`.
+- **Cargo dependencies updated.** `h3`, `h3-quinn`, `libc`, `tokio`.
+- **Cargo dependencies updated.** `russh`.
+- **Cargo dependencies updated.** `md-5`.
+- **Cargo dependencies updated.** `redb`.
+- **SHAKE128 comes from the `shake` crate.** `sha3` 0.12 moved it there. VMess is the only user.
+
 ## 0.17.2
 
 ### Changed
