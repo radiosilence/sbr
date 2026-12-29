@@ -1,0 +1,1 @@
+- **A switch ends the proofs of outbounds that dial through the group.** On iOS and tvOS an outbound that had carried data could go an hour without a data probe although its `detour` group had since moved it to a path that had carried nothing.

@@ -1,0 +1,1 @@
+- **A session held through a demoted `urltest` member is closed.** An outbound with a `detour` kept using the member its multiplexed connection or WireGuard device was dialled through after the group had moved off it. Such a session now ends with the member, if it never received anything or then waits 30 s for a reply, and is dialled again through the new one.
