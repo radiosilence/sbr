@@ -197,6 +197,11 @@ impl Filter {
     }
 
     pub fn start(self: &Arc<Self>) {
+        // Before the first line, which would keep the log's earlier ones from
+        // being read back.
+        if let Some(dir) = store::private_dir() {
+            logs::keep_file(dir);
+        }
         logs::filter().notice(&format!(
             "filter starting in pid {} (sbr {}), app firewall {}",
             self.own.pid,
@@ -204,9 +209,6 @@ impl Filter {
             if lock(&self.engine).trip() { "on" } else { "off" }
         ));
         *lock(&CURRENT) = Some(self.clone());
-        if let Some(dir) = store::private_dir() {
-            logs::keep_file(dir);
-        }
         listen();
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new()

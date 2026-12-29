@@ -1,0 +1,1 @@
+- **The Mac's log view keeps its earlier lines when the extension restarts with the app filter on.** The filter logged a line before the session log was read back, and the log is read back only while the view is empty.

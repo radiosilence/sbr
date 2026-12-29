@@ -590,6 +590,7 @@ impl Group for Selector {
         if self.selected.swap(i, Ordering::Relaxed) == i {
             return true;
         }
+        info!(group = %self.tag, outbound = tag, "selector switched");
         self.env.switched();
         if let Some(c) = &self.env.cache {
             c.store_selected(&self.tag, tag);

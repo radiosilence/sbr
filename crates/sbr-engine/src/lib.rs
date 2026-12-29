@@ -522,6 +522,11 @@ impl Instance {
             let ctx = Arc::new(inbound::Context::new(engine.clone(), &ib.tag, &ib.kind));
             tasks.spawn(accept_loop(listener, ctx));
         }
+        // With the lines each switch logs, what every group routed through at
+        // any time can be read back.
+        for (o, g) in engine.outbounds.iter().filter_map(|o| Some((o, o.as_group()?))) {
+            info!(group = o.tag(), outbound = g.selected().tag(), "selected");
+        }
         tasks.spawn(status(engine.clone(), tuns.clone()));
         Ok(Self {
             engine,
@@ -540,12 +545,13 @@ impl Instance {
     }
 }
 
-/// Every [`STATUS_INTERVAL`], one info line with what moved since the last:
-/// when traffic stops while the tunnel stays up, the lines either side of the
-/// stall show whether packets still arrived from the apps, whether connects
-/// were attempted and failed, or whether nothing was asked of the engine.
+/// After [`STATUS_FIRST`] and then every [`STATUS_INTERVAL`], one info line
+/// with what moved since the last: when traffic stops while the tunnel stays
+/// up, the lines either side of the stall show whether packets still arrived
+/// from the apps, whether connects were attempted and failed, or whether
+/// nothing was asked of the engine.
 async fn status(engine: Arc<Engine>, tuns: Vec<Arc<sbr_tun::Stack>>) {
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + STATUS_INTERVAL, STATUS_INTERVAL);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + STATUS_FIRST, STATUS_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let totals = |engine: &Engine| {
         let (up, down) = engine.traffic.snapshot();
@@ -586,6 +592,8 @@ async fn status(engine: Arc<Engine>, tuns: Vec<Arc<sbr_tun::Stack>>) {
 }
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(300);
+/// Early enough that a session given up on as dead still leaves a line.
+const STATUS_FIRST: Duration = Duration::from_secs(15);
 /// Connections that have moved nothing for this long when the device goes
 /// to sleep are closed ([`Engine::sleep`]).
 pub const SHED_IDLE: Duration = Duration::from_secs(30);

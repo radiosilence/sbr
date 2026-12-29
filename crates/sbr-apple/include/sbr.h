@@ -223,9 +223,10 @@ int32_t sbr_set_crash_file(const char *path);
  * On error (bad config, no tun inbound) returns NULL and sets `error_out`. */
 char *sbr_tun_network_settings(const char *config_json, char **error_out);
 
-/* Inside an NEPacketTunnelProvider: the utun fd NetworkExtension opened for
- * this process, or -1. Call after setTunnelNetworkSettings completes. Always
- * -1 on non-Apple platforms. */
+/* Inside an NEPacketTunnelProvider: the lowest utun fd open in this process,
+ * or -1. Call after setTunnelNetworkSettings completes. In a process that
+ * outlives its sessions, as a macOS system extension does, it can be one an
+ * earlier session left open. Always -1 on non-Apple platforms. */
 int32_t sbr_find_tun_fd(void);
 
 /* Route sbr's logs to `callback` (NULL: back to stderr). Takes effect

@@ -1,0 +1,1 @@
+- **The log shows sooner why a new tunnel carries nothing.** The first status line comes 15 seconds after the start rather than five minutes, the start logs what each outbound group routes through, and a choice made by hand is logged as an automatic switch already was.
