@@ -1026,16 +1026,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quic_never_wakes_the_watch() {
-        let rig = Rig::new();
-        let c = rig.exit(Udp::Quic).connect_udp(&dest()).await.unwrap();
-        rig.demote("a", "b");
-        tokio::time::sleep(GRACE / 3).await;
-        let parked = || rig.env.sessions.parked.swap(true, Ordering::SeqCst);
-        assert!(parked());
-        c.send_to(b"hello", &dest()).await.unwrap();
-        let woken = tokio::time::timeout(GRACE / 3, rig.env.sessions.changed.notified()).await;
-        assert!(woken.is_err() && parked());
+    async fn quic_does_not_wake_the_watch() {
+        for (udp, wakes) in [(Udp::Flow, true), (Udp::Quic, false)] {
+            let rig = Rig::new();
+            let c = rig.exit(udp).connect_udp(&dest()).await.unwrap();
+            // As a demotion leaves them, with no watch running to see it.
+            let sessions = &rig.env.sessions;
+            sessions.member("a").hold(now_ms());
+            sessions.parked.store(true, Ordering::SeqCst);
+            c.send_to(b"hello", &dest()).await.unwrap();
+            let woken = tokio::time::timeout(GRACE / 10, sessions.changed.notified()).await;
+            assert_eq!(woken.is_ok(), wakes);
+        }
     }
 
     #[tokio::test]
