@@ -35,6 +35,12 @@
 //! that moves [`PROOF_BYTES`] downstream proves the path is not frozen and
 //! clears the failure history and the back-off.
 //!
+//! A leaf that dials through a `urltest` (`detour`) fails in the same way
+//! whether its own server is at fault or the member it was reached through.
+//! It is judged as any other leaf, and the member is asked for a check of
+//! its own ([`Record::ask`], `outbound/group/detour.rs`), whose result has no
+//! effect on the leaf's.
+//!
 //! Cost: per connection, two relaxed timestamp stores per chunk and one timer
 //! that is armed only while data is moving or a reply is outstanding. An idle
 //! connection has no timer. The map lock is taken per signal, not per chunk.
@@ -179,6 +185,20 @@ pub struct Outcome {
     /// A close while the leaf carries data elsewhere, or a failure sbr caused
     /// by closing the leaf's sessions; not counted.
     pub ignored: bool,
+    /// Counted, and a probe has it covered: one of the leaf is running, or
+    /// one passed within [`QUIET_AFTER_FALSE_ALARM`] for a signal as weak.
+    pub answered: bool,
+}
+
+/// What a signal's request for a probe comes to.
+#[derive(PartialEq, Eq)]
+enum Claim {
+    /// The record now counts one as running.
+    Taken,
+    /// See [`Outcome::answered`].
+    Answered,
+    /// One was triggered within [`PROBE_COOLDOWN`].
+    Lately,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +230,52 @@ pub struct Record {
     since: Option<Instant>,
     /// When sbr last closed sessions of the leaf.
     excused: Option<Instant>,
+    asked: Asked,
+}
+
+/// The checks a leaf is asked for by the outbounds that dial through it.
+#[derive(Debug, Default)]
+struct Asked {
+    queued: Queued,
+    /// No check starts before this.
+    until: Option<Instant>,
+    /// How long the last check held the next one off.
+    wait: Duration,
+    /// The last check could not reach the leaf.
+    unreachable: bool,
+}
+
+/// What a request for a check waits for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Queued {
+    #[default]
+    No,
+    /// A timer, which then calls [`Record::ask_queued`].
+    Timed,
+    /// The device to wake.
+    Asleep,
+}
+
+/// What a request for a check comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// Run the check; the record counts a probe as running.
+    Start,
+    /// Call [`Record::ask_queued`] then.
+    Later(Instant),
+    /// Nothing to do: one is queued already, or the leaf is degraded.
+    No,
+}
+
+/// What a check that could not reach the leaf comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreachable {
+    /// Asked again: call [`Record::ask_queued`] then, unless a request was
+    /// queued already or waits for the device to wake.
+    Again(Option<Instant>),
+    /// The leaf just became degraded.
+    Degraded,
+    Ignored,
 }
 
 impl Record {
@@ -249,15 +315,19 @@ impl Record {
                 return out;
             }
             if self.distinct(|_| true) >= BURST {
-                if self.claim_probe(now, false) {
+                let claim = self.claim_probe(now, false);
+                if claim == Claim::Taken {
                     let connect = self.events.iter().any(|e| e.signal == Signal::Connect);
                     self.confirming = Some(if connect { Signal::Connect } else { Signal::Closed });
                     out.confirm = true;
                 }
+                out.answered = claim == Claim::Answered;
                 return out;
             }
         }
-        out.probe = self.claim_probe(now, !signal.hard());
+        let claim = self.claim_probe(now, !signal.hard());
+        out.probe = claim == Claim::Taken;
+        out.answered = claim == Claim::Answered;
         out
     }
 
@@ -283,18 +353,18 @@ impl Record {
         self.events.retain(|e| e.signal != Signal::Closed);
     }
 
-    fn claim_probe(&mut self, now: Instant, soft: bool) -> bool {
+    fn claim_probe(&mut self, now: Instant, soft: bool) -> Claim {
         let recent = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
-        if self.probing
-            || recent(self.last_triggered, PROBE_COOLDOWN)
-            || (soft && recent(self.false_alarm, QUIET_AFTER_FALSE_ALARM))
-        {
-            return false;
+        if self.probing || (soft && recent(self.false_alarm, QUIET_AFTER_FALSE_ALARM)) {
+            return Claim::Answered;
+        }
+        if recent(self.last_triggered, PROBE_COOLDOWN) {
+            return Claim::Lately;
         }
         self.probing = true;
         self.soft_probe = soft;
         self.last_triggered = Some(now);
-        true
+        Claim::Taken
     }
 
     /// Claim the probe slot for a scheduled probe. False if one is running,
@@ -314,6 +384,105 @@ impl Record {
         self.confirming = None;
     }
 
+    /// An outbound that dials through the leaf fails, and the leaf may be
+    /// why: ask for a check of it. `wait` is the first back-off.
+    ///
+    /// One request is kept while the leaf is probed, held off by its last
+    /// check, or the device sleeps, and the rest are dropped: a connection
+    /// reports its stall once, so the only report of a freeze may arrive
+    /// while another outbound's failures hold the leaf off. A degraded leaf
+    /// is not checked; its own back-off says when it is tried again.
+    pub fn ask(&mut self, now: Instant, wait: Duration, asleep: bool) -> Ask {
+        if self.asked.queued != Queued::No {
+            return Ask::No;
+        }
+        self.start(now, wait, asleep)
+    }
+
+    /// What a request queued as `was` waited for has come. A timer that
+    /// outlived its request finds another state and does nothing.
+    pub fn ask_queued(&mut self, now: Instant, wait: Duration, asleep: bool, was: Queued) -> Ask {
+        if self.asked.queued != was {
+            return Ask::No;
+        }
+        self.start(now, wait, asleep)
+    }
+
+    fn start(&mut self, now: Instant, wait: Duration, asleep: bool) -> Ask {
+        self.asked.queued = Queued::No;
+        if self.degraded.is_some() {
+            return Ask::No;
+        }
+        if asleep {
+            self.asked.queued = Queued::Asleep;
+            return Ask::No;
+        }
+        let later = if self.probing {
+            Some(now + wait)
+        } else {
+            self.asked.until.filter(|t| *t > now)
+        };
+        match later {
+            Some(t) => {
+                self.asked.queued = Queued::Timed;
+                Ask::Later(t)
+            }
+            None => {
+                self.probing = true;
+                self.soft_probe = false;
+                Ask::Start
+            }
+        }
+    }
+
+    /// A check the leaf was asked for ended without degrading it, whatever
+    /// it found: the next waits, twice as long after each, so that an
+    /// outbound that is down does not have a healthy leaf probed for as
+    /// long as it is. Returns when the wait ends.
+    pub fn checked(&mut self, now: Instant, wait: Duration) -> Instant {
+        let a = &mut self.asked;
+        a.wait = if a.wait.is_zero() {
+            wait
+        } else {
+            (a.wait * 2).min(QUIET_AFTER_FALSE_ALARM.max(wait))
+        };
+        let until = now + a.wait;
+        a.until = Some(until);
+        until
+    }
+
+    /// A check the leaf was asked for could not reach it. Once proves
+    /// little, since a device that loses its signal reaches nothing: the leaf
+    /// is asked again after the wait, and degraded if that fails too.
+    pub fn unreachable(&mut self, now: Instant, wait: Duration, asleep: bool) -> Unreachable {
+        self.probing = false;
+        if self.degraded.is_some() {
+            return Unreachable::Ignored;
+        }
+        if self.asked.unreachable {
+            self.degrade(now, Signal::Connect);
+            return Unreachable::Degraded;
+        }
+        let until = self.checked(now, wait);
+        self.asked.unreachable = true;
+        // A request that arrived during the check has its timer already.
+        if self.asked.queued != Queued::No {
+            return Unreachable::Again(None);
+        }
+        self.asked.queued = if asleep { Queued::Asleep } else { Queued::Timed };
+        Unreachable::Again((!asleep).then_some(until))
+    }
+
+    /// A delay probe reached the leaf.
+    pub fn reached(&mut self) {
+        self.asked.unreachable = false;
+    }
+
+    /// A request for a check waits for the device to wake.
+    pub fn asleep_queued(&self) -> bool {
+        self.asked.queued == Queued::Asleep
+    }
+
     pub fn probe_done(&mut self, now: Instant, v: Verdict) -> Change {
         self.probing = false;
         let confirming = std::mem::take(&mut self.confirming);
@@ -324,6 +493,7 @@ impl Record {
                     self.false_alarm = Some(now);
                 }
                 self.events.clear();
+                self.asked.unreachable = false;
                 match self.degraded {
                     None => {
                         self.strikes = 0;
@@ -370,6 +540,7 @@ impl Record {
         if self.degraded.is_none() {
             self.events.clear();
             self.strikes = 0;
+            self.asked.unreachable = false;
             self.last_carried = Some(now);
             if let Some(opened) = opened {
                 self.prove(opened);
@@ -433,6 +604,7 @@ impl Record {
         self.strikes = self.strikes.saturating_add(1);
         self.events.clear();
         self.forget_proof(now);
+        self.asked = Asked::default();
     }
 }
 
@@ -445,19 +617,42 @@ struct Records {
     by_tag: HashMap<String, Record>,
     /// [`Record::since`] for a leaf that has no record yet.
     since: Option<Instant>,
+    /// Network changes so far.
+    generation: u64,
+}
+
+impl Records {
+    fn record(&mut self, tag: &str) -> &mut Record {
+        let since = self.since;
+        self.by_tag.entry(tag.to_owned()).or_insert(Record {
+            since,
+            ..Record::default()
+        })
+    }
 }
 
 impl Health {
     pub fn with<R>(&self, tag: &str, f: impl FnOnce(&mut Record) -> R) -> R {
+        f(self.0.lock().unwrap().record(tag))
+    }
+
+    /// Counts network changes. A probe notes it as it starts.
+    pub fn generation(&self) -> u64 {
+        self.0.lock().unwrap().generation
+    }
+
+    /// [`Self::with`], for what began in `generation`. `None` if the network
+    /// has changed since: what was found on the last one changes nothing.
+    pub fn in_generation<R>(&self, generation: u64, tag: &str, f: impl FnOnce(&mut Record) -> R) -> Option<R> {
         let mut m = self.0.lock().unwrap();
-        let since = m.since;
-        match m.by_tag.get_mut(tag) {
-            Some(r) => f(r),
-            None => f(m.by_tag.entry(tag.to_owned()).or_insert(Record {
-                since,
-                ..Record::default()
-            })),
-        }
+        (m.generation == generation).then(|| f(m.record(tag)))
+    }
+
+    /// The leaves whose request for a check waits for the device to wake.
+    pub fn asleep_queued(&self) -> Vec<String> {
+        let m = self.0.lock().unwrap();
+        let queued = m.by_tag.iter().filter(|(_, r)| r.asleep_queued());
+        queued.map(|(t, _)| t.clone()).collect()
     }
 
     pub fn degraded(&self, tag: &str) -> Option<Degraded> {
@@ -471,8 +666,10 @@ impl Health {
     /// A different network means a different censor: start over. Connections
     /// and probes still running on the old one prove nothing about this one.
     pub fn clear(&self) {
-        *self.0.lock().unwrap() = Records {
+        let mut m = self.0.lock().unwrap();
+        *m = Records {
             since: Some(Instant::now()),
+            generation: m.generation + 1,
             ..Records::default()
         };
     }
@@ -1084,6 +1281,186 @@ mod tests {
         r.success(t, Some(t));
         assert!(r.report(t + S, Signal::Closed, "a", Some(1)).ignored);
         assert!(!r.report(t + WINDOW, Signal::Closed, "a", Some(1)).ignored);
+    }
+
+    #[test]
+    fn one_request_for_a_check_waits_out_the_back_off() {
+        let t = Instant::now();
+        let w = PROBE_COOLDOWN;
+        let mut r = Record::default();
+        assert_eq!(r.ask(t, w, false), Ask::Start);
+        assert_eq!(r.ask(t, w, false), Ask::Later(t + w), "its own probe is running");
+        assert_eq!(r.ask(t, w, false), Ask::No, "one request is kept");
+        // Whatever it found, short of a reason to degrade the leaf.
+        r.probe_done(t + S, Verdict::Inconclusive);
+        assert_eq!(r.checked(t + S, w), t + S + w);
+        assert_eq!(r.ask_queued(t + w, w, false, Queued::Timed), Ask::Later(t + S + w));
+        assert_eq!(r.ask(t + w, w, false), Ask::No);
+        assert_eq!(r.ask_queued(t + S + w, w, false, Queued::Timed), Ask::Start);
+        assert_eq!(
+            r.ask_queued(t + S + w, w, false, Queued::Timed),
+            Ask::No,
+            "a timer that outlived its request"
+        );
+        r.probe_done(t + S + w, Verdict::Pass);
+        assert_eq!(r.checked(t + S + w, w), t + S + 3 * w, "twice as long");
+        // A scheduled probe holds the slot: the request waits for it.
+        let later = t + 10 * w;
+        assert!(r.begin_probe(later, Duration::ZERO));
+        assert_eq!(r.ask(later, w, false), Ask::Later(later + w));
+    }
+
+    /// A dead exit that stays in use reports a failure every second.
+    #[test]
+    fn a_dead_exit_in_use_costs_its_entry_fifteen_checks_in_an_hour() {
+        let t = Instant::now();
+        let w = PROBE_COOLDOWN;
+        let mut r = Record::default();
+        let (mut checks, mut timer) = (0u64, None);
+        for s in 0..3600 {
+            let now = t + s * S;
+            let mut asks = vec![r.ask(now, w, false)];
+            if timer.is_some_and(|at| at <= now) {
+                timer = None;
+                asks.push(r.ask_queued(now, w, false, Queued::Timed));
+            }
+            for ask in asks {
+                match ask {
+                    Ask::Start => {
+                        checks += 1;
+                        r.probe_done(now, Verdict::Pass);
+                        r.checked(now, w);
+                    }
+                    Ask::Later(at) => assert!(timer.replace(at).is_none(), "one timer at a time"),
+                    Ask::No => {}
+                }
+            }
+        }
+        // After 0, 30, 90, 210 and 450 s, then every 5 minutes.
+        assert_eq!(checks, 15);
+        assert_eq!(checks * PROOF_BYTES, 960 * 1024, "the data probes of an hour");
+    }
+
+    #[test]
+    fn an_entry_unreachable_once_is_asked_again_before_it_is_degraded() {
+        let t = Instant::now();
+        let w = PROBE_COOLDOWN;
+        let mut r = Record::default();
+        assert_eq!(r.ask(t, w, false), Ask::Start);
+        assert_eq!(r.unreachable(t, w, false), Unreachable::Again(Some(t + w)));
+        assert!(r.degraded().is_none());
+        assert_eq!(r.ask(t + S, w, false), Ask::No, "the second try is queued");
+        // Reached the second time: the first counts for nothing.
+        assert_eq!(r.ask_queued(t + w, w, false, Queued::Timed), Ask::Start);
+        r.reached();
+        r.probe_done(t + w, Verdict::Inconclusive);
+        r.checked(t + w, w);
+        assert_eq!(r.ask(t + 4 * w, w, false), Ask::Start);
+        assert_eq!(r.unreachable(t + 4 * w, w, false), Unreachable::Again(Some(t + 8 * w)));
+        // Unreachable twice running.
+        assert_eq!(r.ask_queued(t + 8 * w, w, false, Queued::Timed), Ask::Start);
+        assert_eq!(r.unreachable(t + 8 * w, w, false), Unreachable::Degraded);
+        assert_eq!(r.degraded().unwrap().reason, Signal::Connect);
+        assert_eq!(r.ask(t + 9 * w, w, false), Ask::No, "its own back-off retries it");
+        // The demotion ends the wait, for when it is back.
+        r.probe_done(t + 8 * w + BACKOFF_BASE, Verdict::Pass);
+        assert_eq!(r.ask(t + 8 * w + BACKOFF_BASE, w, false), Ask::Start);
+    }
+
+    /// Long polling over a healthy path stalls again and again. What the
+    /// leaf's own probe has covered is not put to what it dials through.
+    #[test]
+    fn a_signal_a_probe_has_covered_is_answered() {
+        let t = Instant::now();
+        let mut r = Record::default();
+        assert!(r.report(t, Signal::Waiting, "a", Some(1)).probe);
+        let during = r.report(t + S, Signal::Waiting, "b", Some(2));
+        assert!(during.answered && !during.probe, "its probe is running");
+        r.probe_done(t + 2 * S, Verdict::Pass);
+        // A reset is no long poll, and the pass was not for one.
+        let reset = r.report(t + 3 * S, Signal::Reset, "c", Some(3));
+        assert!(
+            !reset.answered && !reset.probe,
+            "probed too lately, and no more than that"
+        );
+        let quiet = r.report(t + PROBE_COOLDOWN, Signal::Waiting, "d", Some(4));
+        assert!(quiet.answered && !quiet.probe, "a false alarm lately");
+        let after = r.report(t + 2 * S + QUIET_AFTER_FALSE_ALARM, Signal::Waiting, "e", Some(5));
+        assert!(after.probe && !after.answered);
+        // A probe that did not pass covers nothing.
+        r.probe_done(t + 3 * S + QUIET_AFTER_FALSE_ALARM, Verdict::Inconclusive);
+        let unanswered = r.report(t + 4 * S + QUIET_AFTER_FALSE_ALARM, Signal::Waiting, "f", Some(6));
+        assert!(!unanswered.answered && !unanswered.probe);
+    }
+
+    #[test]
+    fn an_unreachable_entry_with_a_request_queued_gets_no_second_timer() {
+        let t = Instant::now();
+        let w = PROBE_COOLDOWN;
+        let mut r = Record::default();
+        assert_eq!(r.ask(t, w, false), Ask::Start);
+        assert_eq!(r.ask(t + S, w, false), Ask::Later(t + S + w));
+        assert_eq!(r.unreachable(t + 2 * S, w, false), Unreachable::Again(None));
+        // The one timer waits out what the check set.
+        assert_eq!(
+            r.ask_queued(t + S + w, w, false, Queued::Timed),
+            Ask::Later(t + 2 * S + w)
+        );
+        assert_eq!(r.ask_queued(t + 2 * S + w, w, false, Queued::Timed), Ask::Start);
+        r.reached();
+        r.probe_done(t + 3 * w, Verdict::Pass);
+        // Asleep by the time the check ends: no timer until the device wakes.
+        assert_eq!(r.ask(t + 9 * w, w, false), Ask::Start);
+        assert_eq!(r.unreachable(t + 9 * w, w, true), Unreachable::Again(None));
+        assert!(r.asleep_queued());
+        assert_eq!(
+            r.ask_queued(t + 10 * w, w, false, Queued::Asleep),
+            Ask::Later(t + 11 * w)
+        );
+    }
+
+    #[test]
+    fn a_check_asked_for_asleep_waits_for_the_device_to_wake() {
+        let t = Instant::now();
+        let w = PROBE_COOLDOWN;
+        let mut r = Record::default();
+        assert_eq!(r.ask(t, w, true), Ask::No);
+        assert!(r.asleep_queued());
+        assert_eq!(r.ask(t, w, false), Ask::No, "the waking starts it");
+        assert_eq!(r.ask_queued(t, w, false, Queued::Timed), Ask::No);
+        assert_eq!(r.ask_queued(t + S, w, false, Queued::Asleep), Ask::Start);
+        assert!(!r.asleep_queued());
+        // A timer that runs out asleep leaves its request to the waking.
+        r.probe_done(t + S, Verdict::Pass);
+        r.checked(t + S, w);
+        assert_eq!(r.ask(t + 2 * S, w, false), Ask::Later(t + S + w));
+        assert_eq!(r.ask_queued(t + S + w, w, true, Queued::Timed), Ask::No);
+        assert!(r.asleep_queued());
+    }
+
+    #[test]
+    fn what_began_before_a_network_change_changes_nothing() {
+        let h = Health::default();
+        let before = h.generation();
+        assert_eq!(
+            h.in_generation(before, "a", |r| r.begin_probe(Instant::now(), Duration::ZERO)),
+            Some(true)
+        );
+        h.clear();
+        let done = |r: &mut Record| r.probe_done(Instant::now(), Verdict::Frozen);
+        assert_eq!(h.in_generation(before, "a", done), None);
+        assert!(h.degraded("a").is_none());
+        // Nor does it free a slot that a probe on this network holds.
+        let now = h.generation();
+        assert_eq!(
+            h.in_generation(now, "a", |r| r.begin_probe(Instant::now(), Duration::ZERO)),
+            Some(true)
+        );
+        assert_eq!(h.in_generation(before, "a", Record::abort_probe), None);
+        assert_eq!(
+            h.in_generation(now, "a", |r| r.begin_probe(Instant::now(), Duration::ZERO)),
+            Some(false)
+        );
     }
 
     #[test]

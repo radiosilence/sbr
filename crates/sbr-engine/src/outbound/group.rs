@@ -91,6 +91,9 @@ pub struct GroupEnv {
     sessions: Arc<detour::Sessions>,
     /// How long a session over a demoted member may wait for a reply.
     freeze_grace: Duration,
+    /// The first wait between checks of a member that outbounds dialling
+    /// through it ask for ([`Record::ask`]).
+    ask_wait: Duration,
     pub health: Health,
     /// Scheduled data probes skip a leaf proven within this
     /// ([`health::PROOF_TTL`]).
@@ -128,6 +131,7 @@ impl GroupEnv {
             detours: OnceLock::new(),
             sessions: Arc::default(),
             freeze_grace: FREEZE_GRACE,
+            ask_wait: health::PROBE_COOLDOWN,
             health: Health::default(),
             proof_ttl: health::PROOF_TTL,
             handle: OnceLock::new(),
@@ -201,9 +205,11 @@ impl GroupEnv {
     /// device slept resumes probing on its interval at the next use, instead
     /// of re-measuring every member first; one idle before it is as idle as
     /// it was. A group a network change marked stale while asleep is
-    /// re-probed now if its loop runs, else at its next use.
-    pub fn wake(&self) {
+    /// re-probed now if its loop runs, else at its next use. Checks that
+    /// failing outbounds asked of their entries meanwhile run now.
+    pub fn wake(self: &Arc<Self>) {
         self.asleep.store(false, Ordering::Release);
+        self.ask_woken();
         for g in self.urltests() {
             let idle = g.idle_at_sleep.load(Ordering::Relaxed);
             g.last_active.store(g.now_ms().saturating_sub(idle), Ordering::Relaxed);
@@ -226,6 +232,7 @@ impl GroupEnv {
         self.history.lock().unwrap().get(tag).copied()
     }
 
+    #[cfg(test)]
     fn store(&self, tag: &str, delay: u16) {
         self.history.lock().unwrap().insert(
             tag.to_owned(),
@@ -267,7 +274,16 @@ impl GroupEnv {
     /// `url` overrides the URL-less handshake measurement.
     async fn measure(&self, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
         let tag = real_tag(o.as_ref());
-        let r = loop {
+        let generation = self.health.generation();
+        let r = self.delay(o, url).await;
+        self.measured(generation, &tag, &r);
+        r
+    }
+
+    /// The delay probe of [`Self::measure`], recording nothing.
+    async fn delay(&self, o: &Arc<dyn Outbound>, url: Option<&Url>) -> io::Result<u16> {
+        let tag = real_tag(o.as_ref());
+        loop {
             let began = Instant::now();
             let r = match url {
                 Some(u) => self.http.probe(o.as_ref(), u).await,
@@ -285,20 +301,39 @@ impl GroupEnv {
             if r.is_ok() || !self.cut_short(&tag, began) {
                 break r;
             }
-        };
-        match &r {
-            Ok(d) => {
-                debug!(outbound = %tag, delay = d, "available");
-                self.store(&tag, *d);
+        }
+    }
+
+    /// Record the delay probe of `tag` that began in `generation`, unless the
+    /// network has changed since: a delay from the last one must not count
+    /// as measured on this one. False if it has.
+    fn measured(&self, generation: u64, tag: &str, r: &io::Result<u16>) -> bool {
+        {
+            // `network_changed` starts the next generation before it clears
+            // the history, so a late result is refused here or cleared there.
+            let mut history = self.history.lock().unwrap();
+            if self.health.generation() != generation {
+                return false;
             }
-            Err(e) => {
-                debug!(outbound = %tag, error = %e, "unavailable");
-                self.forget(&tag);
-                // Nor does what it carried before say how it comes back.
-                self.health.with(&tag, |r| r.forget_proof(Instant::now()));
+            match r {
+                Ok(d) => {
+                    debug!(outbound = %tag, delay = d, "available");
+                    let time = SystemTime::now();
+                    history.insert(tag.to_owned(), Delay { time, delay: *d });
+                }
+                Err(e) => {
+                    debug!(outbound = %tag, error = %e, "unavailable");
+                    history.remove(tag);
+                }
             }
         }
-        r
+        let now = Instant::now();
+        let noted = self.health.in_generation(generation, tag, |h| match r {
+            Ok(_) => h.reached(),
+            // Nor does what it carried before say how it comes back.
+            Err(_) => h.forget_proof(now),
+        });
+        noted.is_some()
     }
 
     async fn handshake(&self, tag: &str) -> io::Result<u16> {
@@ -369,7 +404,8 @@ impl GroupEnv {
         began: Instant,
     ) {
         let carrying = signal == Signal::Closed && self.tracker.carrying(leaf, conn);
-        let (out, suspects) = self.health.with(leaf, |r| {
+        let generation = self.health.generation();
+        let reported = self.health.in_generation(generation, leaf, |r| {
             let now = Instant::now();
             if carrying {
                 r.carrying(now);
@@ -385,22 +421,24 @@ impl GroupEnv {
             let suspects = out.confirm.then(|| r.suspects().join(", "));
             (out, suspects)
         });
+        // The network changed under the report, which says nothing of this one.
+        let Some((out, suspects)) = reported else { return };
         debug!(outbound = leaf, signal = signal.as_str(), %dest, ignored = out.ignored, "suspect connection");
         if let Some(dests) = suspects {
             debug!(outbound = leaf, %dests, "closed before any data from several destinations; confirming with a probe");
             match self.leaf(leaf) {
                 Some(o) => {
-                    let url = self.containing(leaf).iter().find_map(|g| g.url.clone());
+                    let url = self.probe_url(leaf);
                     let env = self.clone();
                     self.spawn(async move {
                         if env.measure(&o, url.as_ref()).await.is_ok() {
-                            env.check(o, url, true).await;
+                            env.check(o, url, Probe::Signalled, generation).await;
                         } else {
-                            env.probed(o.tag(), Verdict::Unreachable);
+                            env.probed(o.tag(), Verdict::Unreachable, Probe::Signalled, generation);
                         }
                     });
                 }
-                None => self.probed(leaf, Verdict::Inconclusive),
+                None => self.probed(leaf, Verdict::Inconclusive, Probe::Signalled, generation),
             }
         }
         if out.degraded {
@@ -409,12 +447,19 @@ impl GroupEnv {
         if out.probe {
             match self.leaf(leaf) {
                 Some(o) => {
-                    let url = self.containing(leaf).iter().find_map(|g| g.url.clone());
+                    let url = self.probe_url(leaf);
                     let env = self.clone();
-                    self.spawn(async move { env.check(o, url, true).await });
+                    self.spawn(async move { env.check(o, url, Probe::Signalled, generation).await });
                 }
-                None => self.probed(leaf, Verdict::Inconclusive),
+                None => self.probed(leaf, Verdict::Inconclusive, Probe::Signalled, generation),
             }
+        }
+        // A failure that starts no probe of `leaf`, which was probed lately
+        // or is degraded and still in use, may be the first sign that what
+        // it dials through has begun to fail. Not one a probe of `leaf` has
+        // covered: that went through the same members.
+        if !(out.ignored || out.probe || out.confirm || out.degraded || out.answered) {
+            self.ask_entries(leaf);
         }
     }
 
@@ -442,11 +487,16 @@ impl GroupEnv {
         }
     }
 
-    /// Data-probe `leaf`. `claimed`: the caller already holds the record's
-    /// probe slot; without it this is a scheduled probe, which a leaf proven
-    /// within `proof_ttl` skips. Dropping the future mid-probe releases the
-    /// slot.
-    async fn check(self: &Arc<Self>, leaf: Arc<dyn Outbound>, url: Option<Url>, claimed: bool) {
+    /// The `url` a probe of `leaf` fetches, if a group it is in has one.
+    fn probe_url(&self, leaf: &str) -> Option<Url> {
+        self.containing(leaf).iter().find_map(|g| g.url.clone())
+    }
+
+    /// Data-probe `leaf`. The caller already holds the record's probe slot,
+    /// taken in `generation`, except for a scheduled probe, which a leaf
+    /// proven within `proof_ttl` skips. Dropping the future mid-probe
+    /// releases the slot. A probe that outlives its network changes nothing.
+    async fn check(self: &Arc<Self>, leaf: Arc<dyn Outbound>, url: Option<Url>, probe: Probe, generation: u64) {
         let tag = leaf.tag().to_owned();
         let target = match url {
             Some(u) => Some(Target::Url(u)),
@@ -457,44 +507,58 @@ impl GroupEnv {
                 .cloned()
                 .map(Target::Server),
         };
-        if !claimed
-            && !self
-                .health
-                .with(&tag, |r| r.begin_probe(Instant::now(), self.proof_ttl))
-        {
-            return;
+        if probe == Probe::Scheduled {
+            let begin = |r: &mut Record| r.begin_probe(Instant::now(), self.proof_ttl);
+            if self.health.in_generation(generation, &tag, begin) != Some(true) {
+                return;
+            }
         }
         let Some(target) = target else {
-            self.probed(&tag, Verdict::Inconclusive);
+            self.probed(&tag, Verdict::Inconclusive, probe, generation);
             return;
         };
         debug!(outbound = %tag, ?target, "data probe started");
         let slot = ProbeSlot {
             health: &self.health,
             tag: &tag,
+            generation,
         };
         let v = loop {
             let opened = Instant::now();
             let v = self.http.data_probe(leaf.as_ref(), &target).await;
             debug!(outbound = %tag, verdict = ?v, "data probe");
             if v == Verdict::Pass {
-                self.health.with(&tag, |r| r.prove(opened));
+                self.health.in_generation(generation, &tag, |r| r.prove(opened));
             } else if self.cut_short(&tag, opened) {
                 continue;
             }
             break v;
         };
         std::mem::forget(slot);
-        self.probed(&tag, v);
+        self.probed(&tag, v, probe, generation);
     }
 
-    fn probed(self: &Arc<Self>, tag: &str, v: Verdict) {
-        match self.health.with(tag, |r| r.probe_done(Instant::now(), v)) {
+    /// The probe of `tag` that began in `generation` ended with `v`.
+    fn probed(self: &Arc<Self>, tag: &str, v: Verdict, probe: Probe, generation: u64) {
+        let now = Instant::now();
+        let done = |r: &mut Record| {
+            let change = r.probe_done(now, v);
+            if probe == Probe::Asked && change != Change::Degraded {
+                r.checked(now, self.ask_wait);
+            }
+            change
+        };
+        let Some(change) = self.health.in_generation(generation, tag, done) else {
+            return;
+        };
+        match change {
             Change::Degraded => self.on_degraded(tag),
             Change::Readmitted => {
                 info!(outbound = tag, "outbound readmitted");
                 self.recheck_containing(tag);
             }
+            // What `tag` dials through may be why its traffic looks wrong.
+            Change::None if probe != Probe::Scheduled && v != Verdict::Pass => self.ask_entries(tag),
             Change::None => {}
         }
     }
@@ -512,6 +576,7 @@ impl GroupEnv {
         self.recheck_containing(tag);
         // After the switch, so that what is dialled again takes the new member.
         self.leave(tag);
+        self.ask_entries(tag);
         // Connections that were carrying data get the grace a WAN stall
         // needs to pass; those still stalled after it are frozen.
         let env = self.clone();
@@ -559,7 +624,7 @@ impl GroupEnv {
         }
         let Some(o) = self.leaf(tag) else { return };
         if self.measure(&o, url.as_ref()).await.is_ok() {
-            self.check(o, url, false).await;
+            self.check(o, url, Probe::Scheduled, self.health.generation()).await;
         }
     }
 
@@ -575,16 +640,29 @@ impl GroupEnv {
     }
 }
 
-/// Frees a leaf's probe slot if a data probe is dropped before it finishes
-/// (a delay test that timed out).
+/// Why a probe runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Scheduled,
+    /// The leaf's own traffic looks wrong.
+    Signalled,
+    /// An outbound that dials through the leaf fails.
+    Asked,
+}
+
+/// Frees a leaf's probe slot if a probe is dropped before it finishes (a
+/// delay test that timed out), unless the network has changed since
+/// `generation`: the slot is then another probe's.
 struct ProbeSlot<'a> {
     health: &'a Health,
     tag: &'a str,
+    generation: u64,
 }
 
 impl Drop for ProbeSlot<'_> {
     fn drop(&mut self) {
-        self.health.with(self.tag, Record::abort_probe);
+        self.health
+            .in_generation(self.generation, self.tag, Record::abort_probe);
     }
 }
 
@@ -1084,7 +1162,8 @@ pub async fn test_outbounds(
             let r = env.measure(o, url).await;
             if r.is_ok() {
                 measured();
-                env.check(real_leaf(o), url.cloned(), false).await;
+                env.check(real_leaf(o), url.cloned(), Probe::Scheduled, env.health.generation())
+                    .await;
             }
             out.push((o.tag().to_owned(), r));
         }
