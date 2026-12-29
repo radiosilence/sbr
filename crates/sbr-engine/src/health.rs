@@ -36,9 +36,10 @@
 //! clears the failure history and the back-off.
 //!
 //! A leaf that dials through others (`detour`) may fail for their fault. When
-//! its probe fails, or a burst would degrade it, the entries its sessions run
-//! through are probed first (`outbound/group/detour.rs`); if one fails, that
-//! one is degraded instead.
+//! its probe fails, or a burst would degrade it, the entry it dials through is
+//! probed first (`outbound/group/detour.rs`), and degraded instead if that
+//! fails. What such a leaf did before its path changed counts neither for nor
+//! against it.
 //!
 //! Cost: per connection, two relaxed timestamp stores per chunk and one timer
 //! that is armed only while data is moving or a reply is outstanding. An idle
@@ -486,19 +487,19 @@ impl Record {
                 Change::Degraded
             }
             Verdict::Unreachable
-                if self.degraded.is_none()
+                if (self.degraded.is_none() || expired)
                     && let Some(reason) = confirming =>
             {
                 self.degrade(now, reason);
                 Change::Degraded
             }
-            Verdict::Silent if asked && self.passed && self.degraded.is_none() => {
+            Verdict::Silent if asked && self.passed && (self.degraded.is_none() || expired) => {
                 self.degrade(now, Signal::NoResponse);
                 Change::Degraded
             }
             // Without a conclusive probe the handshake probe is the best
             // evidence there is; passive detection catches a relapse.
-            Verdict::Silent | Verdict::Inconclusive | Verdict::Unreachable if expired => {
+            Verdict::Silent | Verdict::Inconclusive if expired => {
                 self.degraded = None;
                 Change::Readmitted
             }
@@ -1328,5 +1329,20 @@ mod tests {
 
         let mut r = Record::default();
         assert_eq!(probe(&mut r, true, Verdict::Unreachable), Change::Degraded);
+    }
+
+    #[test]
+    fn a_leaf_that_fails_again_after_its_back_off_is_not_readmitted() {
+        for v in [Verdict::Unreachable, Verdict::Silent] {
+            let mut r = Record::default();
+            let mut now = Instant::now();
+            assert_eq!(r.probe_done(now, Verdict::Pass), Change::None);
+            for _ in 0..2 {
+                assert!(r.begin_probe(now, Duration::ZERO));
+                r.ask();
+                assert_eq!(r.probe_done(now, v), Change::Degraded, "{v:?}");
+                now = r.degraded().unwrap().until;
+            }
+        }
     }
 }

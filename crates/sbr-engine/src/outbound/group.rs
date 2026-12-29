@@ -520,8 +520,8 @@ impl GroupEnv {
     /// failed, or an entry did.
     async fn conclude(self: &Arc<Self>, tag: &str, v: Verdict, started: Instant) -> bool {
         let ended = Instant::now();
-        let fails = self.health.with(tag, |r| r.fails(v));
-        let blamed = v != Verdict::Pass && self.entry_at_fault(tag, started).await;
+        let (fails, moved) = self.health.with(tag, |r| (r.fails(v), r.moved_since(started)));
+        let blamed = v != Verdict::Pass && !moved && self.entry_at_fault(tag, started).await;
         let cleared = blamed || self.health.with(tag, |r| r.proven_since(ended));
         if cleared {
             self.health.with(tag, Record::absolve);
