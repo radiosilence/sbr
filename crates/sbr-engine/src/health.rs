@@ -87,8 +87,8 @@ pub const PROOF_TTL: Duration = if crate::MOBILE {
 /// keep the radio up with probes.
 pub const QUIET_AFTER_FALSE_ALARM: Duration = Duration::from_secs(300);
 
-/// How long after sbr closed sessions of a leaf its failures are put down to
-/// that.
+/// How long after sbr closed sessions of a leaf the failures of connections
+/// and probes that began before are put down to that.
 const EXCUSED: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,9 +220,7 @@ impl Record {
             return out;
         }
         let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
-        let carrying = signal == Signal::Closed && within(self.last_carried, WINDOW);
-        let excused = signal.hard() && within(self.excused, EXCUSED);
-        if carrying || excused {
+        if signal == Signal::Closed && within(self.last_carried, WINDOW) {
             out.ignored = true;
             return out;
         }
@@ -397,6 +395,13 @@ impl Record {
     /// sbr is closing sessions of the leaf, which its connections see fail.
     pub fn excuse(&mut self, now: Instant) {
         self.excused = Some(now);
+    }
+
+    /// What fails now and began at `began` may have run over a session sbr
+    /// has just closed. What began since did not.
+    pub fn excused(&self, now: Instant, began: Instant) -> bool {
+        self.excused
+            .is_some_and(|t| began <= t && now.duration_since(t) < EXCUSED)
     }
 
     /// A stalled connection started receiving again: it wasn't frozen.

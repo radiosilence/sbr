@@ -15,7 +15,7 @@ mod stack;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use boringtun::noise::Tunn;
@@ -32,6 +32,7 @@ use self::conn::{WgPacketConn, WgUdp};
 use self::device::{Device, PeerSetup, Transport};
 use self::stack::Shared;
 use super::Upstream;
+use super::group::is_gone;
 
 /// Handshakes older than this are redone for an RTT probe (sessions are
 /// rekeyed after 120 s of use).
@@ -52,6 +53,9 @@ struct Running {
     shared: Arc<Shared>,
     task: JoinHandle<()>,
     started: std::time::Instant,
+    /// sbr closed the detour's associations: the detour now selects another
+    /// member, and only a new device dials through that.
+    left: Arc<AtomicBool>,
     /// Detour receive tasks: they end only when a datagram finds the device
     /// gone, so they are stopped with it.
     _readers: Readers,
@@ -117,7 +121,9 @@ impl WireGuard {
 
     fn current(&self) -> Option<Arc<Running>> {
         let r = self.running.lock().unwrap();
-        r.as_ref().filter(|r| !r.task.is_finished()).cloned()
+        r.as_ref()
+            .filter(|r| !r.task.is_finished() && !r.left.load(Ordering::Relaxed))
+            .cloned()
     }
 
     async fn running(&self) -> io::Result<Arc<Shared>> {
@@ -131,7 +137,7 @@ impl WireGuard {
         {
             let mut slot = self.running.lock().unwrap();
             if let Some(old) = slot.as_ref() {
-                if old.started.elapsed() < RESTART_AFTER {
+                if old.started.elapsed() < RESTART_AFTER && !old.left.load(Ordering::Relaxed) {
                     return Err(io::Error::other("wireguard: device stopped"));
                 }
                 warn!(tag = %self.tag, "wireguard: device stopped, restarting");
@@ -179,6 +185,7 @@ impl WireGuard {
 
         let mut rebind = None;
         let mut readers = Readers::default();
+        let left = Arc::new(AtomicBool::new(false));
         let transport = match &self.upstream {
             Upstream::System(opts, dns) => {
                 for (peer, p) in peers.iter_mut().zip(&cfg.peers) {
@@ -220,12 +227,22 @@ impl WireGuard {
                     })?;
                     let dest = Destination::from_host_port(host, p.port);
                     let conn: Arc<dyn PacketConn> = Arc::from(out.connect_udp(&dest).await?);
-                    let (c, tx) = (conn.clone(), tx.clone());
+                    let (c, tx, left) = (conn.clone(), tx.clone(), left.clone());
                     readers.0.push(tokio::spawn(async move {
                         let mut buf = vec![0u8; 65535];
-                        while let Ok((n, _)) = c.recv_from(&mut buf).await {
-                            if tx.send((i, buf[..n].to_vec())).await.is_err() {
-                                return;
+                        loop {
+                            match c.recv_from(&mut buf).await {
+                                Ok((n, _)) => {
+                                    if tx.send((i, buf[..n].to_vec())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    if is_gone(&e) {
+                                        left.store(true, Ordering::Relaxed);
+                                    }
+                                    return;
+                                }
                             }
                         }
                     }));
@@ -260,6 +277,7 @@ impl WireGuard {
             shared,
             task,
             started: std::time::Instant::now(),
+            left,
             _readers: readers,
         })
     }
@@ -393,5 +411,105 @@ impl Outbound for WireGuard {
             });
             Ok(Box::new(WgPacketConn { sock, resolve }) as BoxPacketConn)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::outbound::group::gone;
+
+    /// How the associations of the detour's first dials end.
+    #[derive(Default)]
+    struct Detour {
+        dialled: std::sync::atomic::AtomicUsize,
+        demoted: Arc<Notify>,
+        failed: Arc<Notify>,
+    }
+
+    struct Association {
+        demoted: Arc<Notify>,
+        failed: Arc<Notify>,
+        first: bool,
+    }
+
+    impl PacketConn for Association {
+        fn send_to<'a>(&'a self, _: &'a [u8], _: &'a Destination) -> BoxFuture<'a, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_from<'a>(&'a self, _: &'a mut [u8]) -> BoxFuture<'a, io::Result<(usize, Destination)>> {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = self.demoted.notified(), if self.first => Err(gone()),
+                    _ = self.failed.notified() => Err(io::ErrorKind::ConnectionRefused.into()),
+                }
+            })
+        }
+    }
+
+    impl Outbound for Detour {
+        fn tag(&self) -> &str {
+            "detour"
+        }
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+        fn connect<'a>(&'a self, _: &'a Destination) -> BoxFuture<'a, io::Result<Stream>> {
+            Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+        }
+        fn connect_udp<'a>(&'a self, _: &'a Destination) -> BoxFuture<'a, io::Result<BoxPacketConn>> {
+            Box::pin(async move {
+                Ok(Box::new(Association {
+                    demoted: self.demoted.clone(),
+                    failed: self.failed.clone(),
+                    first: self.dialled.fetch_add(1, Ordering::Relaxed) == 0,
+                }) as BoxPacketConn)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_is_dialled_again_at_once_when_its_detour_moves() {
+        let peer = |host: &str, allowed: &str| sbr_config::WireGuardPeer {
+            address: Some(host.into()),
+            port: 51820,
+            public_key: [9; 32],
+            pre_shared_key: None,
+            allowed_ips: vec![allowed.parse().unwrap()],
+            persistent_keepalive_interval: 0,
+            reserved: [0; 3],
+        };
+        let cfg = WireGuardEndpoint {
+            mtu: 1280,
+            address: vec!["10.0.0.2/32".parse().unwrap()],
+            private_key: [7; 32],
+            listen_port: 0,
+            peers: vec![peer("192.0.2.1", "10.1.0.0/16"), peer("192.0.2.2", "10.2.0.0/16")],
+            udp_timeout: None,
+            workers: 0,
+            dial: Default::default(),
+        };
+        let detour = Arc::new(Detour::default());
+        let up = Upstream::Detour(detour.clone());
+        let wg = WireGuard::new("wg".into(), &cfg, up, Arc::new(sbr_core::dns::SystemDns)).unwrap();
+        let dialled = || detour.dialled.load(Ordering::Relaxed);
+        let settle = || tokio::time::sleep(Duration::from_millis(50));
+
+        wg.running().await.unwrap();
+        settle().await;
+        assert_eq!(dialled(), 2);
+        // One peer's association is closed; the other still waits.
+        detour.demoted.notify_waiters();
+        settle().await;
+        wg.running().await.unwrap();
+        settle().await;
+        assert_eq!(dialled(), 4, "the whole device, within RESTART_AFTER");
+
+        detour.failed.notify_waiters();
+        settle().await;
+        assert!(wg.running().await.is_err(), "a path that fails is not retried at once");
+        assert_eq!(dialled(), 4);
     }
 }

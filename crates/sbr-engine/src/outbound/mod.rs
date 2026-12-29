@@ -32,7 +32,7 @@ use sbr_core::dial::{self, DialOptions};
 use sbr_core::dns::{Dns, ResolverSpec};
 use sbr_core::{BoxPacketConn, Destination, Stream};
 
-use group::Detoured;
+use group::{Detoured, Udp};
 pub use group::{GroupEnv, Selector, UrlTest};
 #[doc(hidden)]
 pub use mux::fuzz_session as fuzz_mux_session;
@@ -262,13 +262,12 @@ impl Builder<'_> {
         let mut detour = d.detour.as_deref().map(|t| self.dep(t)).transpose()?;
         if let (Some(o), Some(c), Some(t)) = (&mut detour, current, &d.detour) {
             self.detours.insert(c.tag.clone(), t.clone());
-            // Every other protocol's UDP associations carry QUIC, which
-            // closes its connection by itself when the path goes silent.
-            let ends_udp = matches!(
-                c.kind,
-                OutboundKind::WireGuard(_) | OutboundKind::Shadowsocks(_) | OutboundKind::Socks(_)
-            );
-            *o = Arc::new(Detoured::new(o.clone(), &c.tag, self.ctx.groups.clone(), ends_udp));
+            let udp = match c.kind {
+                OutboundKind::WireGuard(_) => Udp::Device,
+                OutboundKind::Shadowsocks(_) | OutboundKind::Socks(_) => Udp::Flow,
+                _ => Udp::Quic,
+            };
+            *o = Arc::new(Detoured::new(o.clone(), &c.tag, &self.ctx.groups, udp));
         }
         let ctx = BuildContext {
             dns: self.ctx.dns_for(tag, d),
