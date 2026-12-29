@@ -24,6 +24,7 @@ use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::read_first::FlushTurn;
 use crate::tls::{TlsConn, rand_u32};
 
 const CMD_CONTINUE: u8 = 0;
@@ -46,8 +47,7 @@ pub struct VisionStream {
 
     // Write side.
     tls_out: Vec<u8>,
-    /// The reader sent the request (client silent so far): it flushes.
-    read_flushes: bool,
+    turn: FlushTurn,
     tls_pos: usize,
     raw_out: Vec<u8>,
     raw_pos: usize,
@@ -90,7 +90,7 @@ impl VisionStream {
             resp_skip: 0,
             resp_done: false,
             tls_out: Vec::new(),
-            read_flushes: false,
+            turn: FlushTurn::default(),
             tls_pos: 0,
             raw_out: Vec::new(),
             raw_pos: 0,
@@ -243,6 +243,16 @@ impl VisionStream {
         Poll::Ready(Ok(()))
     }
 
+    /// Push out everything queued and whatever the layers below buffer.
+    fn poll_flush_all(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush_out(cx))?;
+        if self.direct_write {
+            Pin::new(self.raw()).poll_flush(cx)
+        } else {
+            Pin::new(&mut self.tls).poll_flush(cx)
+        }
+    }
+
     fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.resp_got < 2 {
             let mut rb = ReadBuf::new(&mut self.resp_hdr[self.resp_got..]);
@@ -384,19 +394,13 @@ impl AsyncRead for VisionStream {
             // Silent client (server-first protocol): send the request with an
             // empty padded block, as sing-box's `Write(nil)` does.
             this.queue_padded(&[]);
-            this.read_flushes = true;
+            this.turn.request_queued();
         }
-        if this.read_flushes && (this.tls_pos < this.tls_out.len() || this.raw_pos < this.raw_out.len()) {
-            // Push the request out, but don't wait on writability here: the
-            // write side may live in another task (split streams), and a
-            // socket keeps one write wakeup, so only one side may wait on it.
-            // Once the writer has written, flushing is its job.
-            if let Poll::Ready(r) = this.poll_flush_out(cx) {
-                r?;
-                if let Poll::Ready(Err(e)) = Pin::new(&mut this.tls).poll_flush(cx) {
-                    return Poll::Ready(Err(e));
-                }
-            }
+        if this.turn.is_readers()
+            && let Poll::Ready(r) = this.poll_flush_all(cx)
+        {
+            this.turn.reader_flushed();
+            r?;
         }
         if !this.resp_done {
             ready!(this.poll_response(cx))?;
@@ -462,7 +466,7 @@ impl AsyncRead for VisionStream {
 impl AsyncWrite for VisionStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.read_flushes = false;
+        this.turn.writer_used();
         ready!(this.poll_flush_out(cx))?;
         if this.direct_write {
             return Pin::new(this.raw()).poll_write(cx, buf);
@@ -479,16 +483,16 @@ impl AsyncWrite for VisionStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_out(cx))?;
-        if this.direct_write {
-            Pin::new(this.raw()).poll_flush(cx)
-        } else {
-            Pin::new(&mut this.tls).poll_flush(cx)
-        }
+        let r = this.poll_flush_all(cx);
+        this.turn.writer_flushed(r)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.turn.writer_used();
+        if this.header.is_some() {
+            this.queue_padded(&[]);
+        }
         ready!(this.poll_flush_out(cx))?;
         if this.direct_write {
             Pin::new(this.raw()).poll_shutdown(cx)
@@ -500,7 +504,105 @@ impl AsyncWrite for VisionStream {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+    use crate::read_first::testing::{GREETING, Gated, Opened, read_first_tests};
+    use crate::tls::TlsIo;
+
+    const UUID: [u8; 16] = [9; 16];
+
+    /// The payload in the padded blocks after a request.
+    fn unpadded(mut b: &[u8]) -> Vec<u8> {
+        b = b.strip_prefix(&UUID).expect("the first block names the user");
+        let mut out = Vec::new();
+        while let [_, c0, c1, p0, p1, rest @ ..] = b {
+            let (content, padding) = (u16::from_be_bytes([*c0, *c1]), u16::from_be_bytes([*p0, *p1]));
+            out.extend_from_slice(&rest[..content as usize]);
+            b = &rest[content as usize + padding as usize..];
+        }
+        assert!(b.is_empty());
+        out
+    }
+
+    /// Over a TLS session whose socket is replaced once it is established.
+    async fn open() -> Opened<VisionStream> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = CertificateDer::from(cert.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let (c, mut s) = tokio::io::duplex(1 << 16);
+        let connecting = tokio::spawn(tokio_rustls::TlsConnector::from(Arc::new(client)).connect(
+            ServerName::try_from("localhost").unwrap(),
+            TlsIo::new(Box::new(c), None, None),
+        ));
+        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        while server.is_handshaking() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let mut got = &buf[..n];
+            while !got.is_empty() {
+                server.read_tls(&mut got).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            if server.is_handshaking() {
+                let mut out = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut out).unwrap();
+                }
+                s.write_all(&out).await.unwrap();
+            }
+        }
+        let mut tls = TlsConn::Rustls(Box::new(connecting.await.unwrap().unwrap()));
+
+        // VLESS's response header, then the greeting without padding.
+        server.writer().write_all(&[0, 0]).unwrap();
+        server.writer().write_all(GREETING).unwrap();
+        let mut reply = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut reply).unwrap();
+        }
+        let gate = Gated::new(reply);
+        *tls.raw() = Box::new(gate.clone());
+
+        let request = b"header".to_vec();
+        let header = request.len();
+        Opened {
+            stream: VisionStream::new(tls, request.clone(), UUID),
+            gate,
+            request,
+            decode: Box::new(move |wire| {
+                let (mut wire, mut plain) = (&wire[..], Vec::new());
+                while !wire.is_empty() {
+                    server.read_tls(&mut wire).unwrap();
+                    server.process_new_packets().unwrap();
+                }
+                // Ends in `WouldBlock` unless the client closed.
+                let _ = server.reader().read_to_end(&mut plain);
+                [&plain[..header], &unpadded(&plain[header..])].concat()
+            }),
+        }
+    }
+
+    read_first_tests!(super::open);
 
     #[test]
     fn reshape_cuts_at_record_boundaries() {
