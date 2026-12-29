@@ -1200,7 +1200,7 @@ mod tests {
 
     #[derive(Default)]
     struct Net {
-        /// Members that refuse connections.
+        /// Members that accept connections and cut them.
         down: Mutex<Vec<&'static str>>,
         /// Dials wait while a test holds this.
         gate: tokio::sync::RwLock<()>,
@@ -1219,7 +1219,7 @@ mod tests {
                 self.net.waiting.fetch_add(1, Ordering::SeqCst);
                 let _open = self.net.gate.read().await;
                 if self.net.down.lock().unwrap().contains(&self.tag) {
-                    return Err(io::ErrorKind::ConnectionRefused.into());
+                    return Ok(Box::new(Cut) as Stream);
                 }
                 let (near, mut far) = tokio::io::duplex(1 << 20);
                 tokio::spawn(async move {
@@ -1234,6 +1234,27 @@ mod tests {
         }
         fn connect_udp<'a>(&'a self, _: &'a Destination) -> BoxFuture<'a, io::Result<BoxPacketConn>> {
             Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+        }
+    }
+
+    /// A connection that takes a request and is then reset.
+    struct Cut;
+
+    impl AsyncRead for Cut {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    impl AsyncWrite for Cut {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -1353,10 +1374,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_entry_is_blamed_for_the_exit_that_cannot_dial_through_it() {
+    async fn the_entry_in_use_is_blamed_without_an_open_session() {
         let n = Entries::simple();
         n.take_down("a");
-        // No session is open: a dial that never returned leaves none.
         n.burst("x").await;
         assert!(n.demoted("a") && !n.demoted("x"));
         assert_eq!(n.env.entry("x").unwrap(), "b");
@@ -1397,9 +1417,8 @@ mod tests {
             n.demote("a");
             assert_eq!(n.env.entry("x").unwrap(), "b");
             if silent {
-                let long_ago = now_ms().saturating_sub(PROBE_GAP.as_millis() as u64);
-                session.heard.store(long_ago.max(1), Ordering::Relaxed);
                 session.sent(now_ms());
+                tokio::time::sleep(PROBE_GAP).await;
             }
             n.burst("x").await;
             assert_eq!(n.demoted("x"), !silent);
