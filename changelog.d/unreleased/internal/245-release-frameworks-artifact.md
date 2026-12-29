@@ -1,0 +1,1 @@
+- **A late TestFlight upload from `main` builds its own frameworks.** A build from main uploaded its macOS-only frameworks under the name a release uses for the full set, so an iOS upload that started after it, or was rerun, took them and failed. Only a release uploads them now.

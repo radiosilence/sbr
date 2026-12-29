@@ -633,8 +633,12 @@ jobs:
       - run: apple/build-xcframework.sh
         env:
           SBR_SKIP_CATALYST: "1"
-      - run: tar czf "$RUNNER_TEMP/SbrCore.xcframework.tar.gz" -C apple SbrCore.xcframework SbrTunnel.xcframework SbrGui.xcframework
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      # For `testflight-release`. A build from main has the macOS slices alone,
+      # which an iOS upload in the same run must not pick up.
+      - if: needs.changes.outputs.release == 'true'
+        run: tar czf "$RUNNER_TEMP/SbrCore.xcframework.tar.gz" -C apple SbrCore.xcframework SbrTunnel.xcframework SbrGui.xcframework
+      - if: needs.changes.outputs.release == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: SbrCore.xcframework
           path: ${{ runner.temp }}/SbrCore.xcframework.tar.gz
