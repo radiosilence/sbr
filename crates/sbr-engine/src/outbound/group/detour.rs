@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use super::{GroupEnv, Probe, real_tag};
 use crate::fetch::PROBE_GAP;
-use crate::health::{PROOF_BYTES, WINDOW, ms, now_ms};
+use crate::health::{PROOF_BYTES, WINDOW, now_ms};
 
 tokio::task_local! {
     /// The leaf that carries the dial in progress.
@@ -179,12 +179,11 @@ impl Session {
         self.owed.load(Ordering::SeqCst) != 0 || heard != 0 && now.saturating_sub(heard) < WINDOW.as_millis() as u64
     }
 
-    /// Nothing has come for as long as a data probe waits, either while a
-    /// reply is owed or after something did since `since`.
-    fn silent(&self, now: u64, since: u64) -> bool {
+    /// Owed a reply, and nothing has come for as long as a data probe waits.
+    fn silent(&self, now: u64) -> bool {
         let heard = self.heard.load(Ordering::Relaxed);
-        now.saturating_sub(heard.max(self.opened)) >= PROBE_GAP.as_millis() as u64
-            && (self.owed.load(Ordering::SeqCst) != 0 || heard >= since)
+        self.owed.load(Ordering::SeqCst) != 0
+            && now.saturating_sub(heard.max(self.opened)) >= PROBE_GAP.as_millis() as u64
     }
 
     /// `op`, unless the session is closed before or while it waits.
@@ -333,7 +332,7 @@ impl GroupEnv {
 
     /// The entries to check when `exit` fails: the one it dials through now,
     /// and those of open sessions used lately, which may be others. One it
-    /// has left that is demoted already is [`Self::end_silent`]'s. What failed
+    /// has left that is demoted already is [`Self::left_silent`]'s. What failed
     /// before the last switch no longer counts ([`crate::health::Record::moved`]).
     fn suspects(&self, exit: &str) -> Vec<String> {
         let now = now_ms();
@@ -365,26 +364,25 @@ impl GroupEnv {
                 });
                 result.await.unwrap_or(false)
             });
-            let failed = futures_util::future::join_all(checks).await.contains(&true);
-            // Last, for the sessions over an entry just demoted.
-            self.end_silent(exit, since) || failed
+            futures_util::future::join_all(checks).await.contains(&true) || self.left_silent(exit)
         })
     }
 
-    /// Closes the sessions of `exit` that have gone silent over demoted
-    /// entries it has left. They may be what fails, and it would go on using
-    /// them. Returns whether there were any, closed or left to QUIC.
-    fn end_silent(&self, exit: &str, since: Instant) -> bool {
-        let (now, since) = (now_ms(), ms(since));
+    /// Whether a session of `exit` has gone silent over a demoted entry that
+    /// `exit` has left. It may be what fails, since `exit` goes on using it,
+    /// but only for `freeze_grace` after the demotion: one written to all the
+    /// time is never closed, and would hide that `exit` is down. One of QUIC
+    /// counts until its idle timeout ends it.
+    fn left_silent(&self, exit: &str) -> bool {
+        let now = now_ms();
+        let grace = self.freeze_grace.as_millis() as u64;
         let current = self.entry(exit);
-        let mut found = false;
-        for (tag, member) in self.sessions.all() {
-            if self.health.degraded(&tag).is_some() && current.as_ref().is_some_and(|e| *e != tag) {
-                found |= member.any(exit, |s| s.silent(now, since));
-                self.close_left(&tag, |s| *s.exit == *exit && s.silent(now, since));
-            }
-        }
-        found
+        self.sessions.all().iter().any(|(tag, member)| {
+            let recent = now < member.demoted.load(Ordering::SeqCst) + grace;
+            self.health.degraded(tag).is_some()
+                && current.as_ref().is_some_and(|e| e != tag)
+                && member.any(exit, |s| s.silent(now) && (recent || !s.closable))
+        })
     }
 
     async fn check_entry(self: &Arc<Self>, exit: &str, entry: &str, since: Instant) -> bool {
@@ -1382,10 +1380,15 @@ mod tests {
     }
 
     impl Entries {
+        const GRACE: Duration = Duration::from_secs(2);
+
         /// `layers`: a group, its members in order of preference, and the
         /// outbound that dials through it. Inner layers come first.
         fn new(layers: &[(&'static str, &[&'static str], &'static str)]) -> Self {
-            let env = Arc::new(GroupEnv::default());
+            let env = Arc::new(GroupEnv {
+                freeze_grace: Self::GRACE,
+                ..GroupEnv::default()
+            });
             let net = Arc::<Net>::default();
             let mut outbounds: HashMap<&'static str, Arc<dyn Outbound>> = HashMap::new();
             let mut urltests = HashMap::new();
@@ -1508,16 +1511,13 @@ mod tests {
         }
     }
 
-    /// An association of `x` that has received something over `a`, which was
-    /// then demoted and left.
-    async fn left_behind(n: &Entries, udp: Udp) -> (BoxPacketConn, Arc<Session>) {
+    /// An association of `x` that has received something over `a`.
+    async fn used_over_a(n: &Entries, udp: Udp) -> (BoxPacketConn, Arc<Session>) {
         let exit = Detoured::new(n.outbounds["auto"].clone(), "x", &n.env, udp);
         let c = exit.connect_udp(&dest()).await.unwrap();
         let member = n.env.sessions.member("a");
         let session = member.open.lock().unwrap().values().next().unwrap().clone();
         session.received();
-        n.demote("a");
-        assert_eq!(n.env.entry("x").unwrap(), "b");
         (c, session)
     }
 
@@ -1525,15 +1525,24 @@ mod tests {
     async fn a_silent_session_over_an_entry_the_exit_has_left_explains_its_failure() {
         let run = async |udp| {
             let n = Entries::simple();
-            let (c, session) = left_behind(&n, udp).await;
-            // In use all the time.
-            for _ in 0..5 {
-                c.send_to(b"anyone?", &dest()).await.unwrap();
-                tokio::time::sleep(PROBE_GAP / 5).await;
-            }
+            let (c, session) = used_over_a(&n, udp).await;
+            // An upload, which the server takes without a word.
+            let upload = async |time: Duration| {
+                for _ in 0..10 {
+                    c.send_to(b"data", &dest()).await.unwrap();
+                    tokio::time::sleep(time / 10).await;
+                }
+            };
+            upload(PROBE_GAP).await;
+            n.demote("a");
+            assert_eq!(n.env.entry("x").unwrap(), "b");
             n.burst("x").await;
             assert!(!n.demoted("x") && !n.demoted("b"));
-            assert_eq!(session.is_closed(), udp == Udp::Flow, "QUIC ends its own");
+
+            upload(Entries::GRACE).await;
+            n.burst("x").await;
+            assert_eq!(n.demoted("x"), udp == Udp::Flow, "QUIC ends its own");
+            assert!(!session.is_closed(), "it is still sending");
             drop(c);
             n.burst("x").await;
             assert!(n.demoted("x"), "nothing else explains it");
@@ -1542,28 +1551,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_that_works_does_not_explain_a_failure() {
+    async fn a_session_silent_before_its_entry_failed_the_check_gets_the_grace() {
         let n = Entries::simple();
-        let (_c, session) = left_behind(&n, Udp::Flow).await;
+        let (c, session) = used_over_a(&n, Udp::Flow).await;
+        c.send_to(b"anyone?", &dest()).await.unwrap();
+        tokio::time::sleep(PROBE_GAP).await;
+        n.take_down("a");
         n.burst("x").await;
-        assert!(n.demoted("x") && !n.demoted("b"));
+        assert!(n.demoted("a") && !n.demoted("x"));
+        tokio::time::sleep(Entries::GRACE / 2).await;
         assert!(!session.is_closed());
+        until(|| session.is_closed()).await;
+    }
+
+    #[tokio::test]
+    async fn an_answered_session_neither_ends_nor_explains_a_failure() {
+        let n = Entries::simple();
+        let (_c, session) = used_over_a(&n, Udp::Flow).await;
+        n.demote("a");
+        let closed = n.net.gate.write().await;
+        n.accuse("x");
+        n.dialling().await;
+        // A whole reply while `b` is checked, and nothing after it.
+        session.received();
+        tokio::time::sleep(PROBE_GAP).await;
+        drop(closed);
+        until(|| n.demoted("x")).await;
+        assert!(!session.is_closed() && !n.demoted("b"));
     }
 
     #[test]
-    fn a_silent_session_waits_or_stopped_since() {
+    fn a_session_is_silent_only_while_it_waits() {
         let s = Session::new("x".into(), true);
         let gap = PROBE_GAP.as_millis() as u64;
-        s.heard.store(1000, Ordering::Relaxed);
-        assert!(!s.silent(1000 + gap, 1001), "idle since before");
-        assert!(s.silent(1000 + gap, 1000), "stopped");
-        assert!(!s.silent(999 + gap, 1000), "not for long");
-        let new = Session::new("x".into(), true);
-        new.sent(new.opened);
-        assert!(!new.silent(new.opened + gap - 1, 0), "opened just now");
-        assert!(new.silent(new.opened + gap, 0));
-        s.sent(1500);
-        assert!(s.silent(1000 + gap, 1001), "owed a reply");
+        s.sent(s.opened);
+        assert!(!s.silent(s.opened + gap - 1), "opened just now");
+        assert!(s.silent(s.opened + gap));
+
+        let heard = s.opened + 1000;
+        s.received();
+        s.heard.store(heard, Ordering::Relaxed);
+        assert!(!s.silent(heard + gap * 2), "nothing is owed");
+        s.sent(heard + 10);
+        assert!(!s.silent(heard + gap - 1), "not for long");
+        assert!(s.silent(heard + gap));
     }
 
     #[tokio::test]
