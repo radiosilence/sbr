@@ -185,6 +185,20 @@ pub struct Outcome {
     /// A close while the leaf carries data elsewhere, or a failure sbr caused
     /// by closing the leaf's sessions; not counted.
     pub ignored: bool,
+    /// Counted, and a probe has it covered: one of the leaf is running, or
+    /// one passed within [`QUIET_AFTER_FALSE_ALARM`] for a signal as weak.
+    pub answered: bool,
+}
+
+/// What a signal's request for a probe comes to.
+#[derive(PartialEq, Eq)]
+enum Claim {
+    /// The record now counts one as running.
+    Taken,
+    /// See [`Outcome::answered`].
+    Answered,
+    /// One was triggered within [`PROBE_COOLDOWN`].
+    Lately,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,8 +270,9 @@ pub enum Ask {
 /// What a check that could not reach the leaf comes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreachable {
-    /// Call [`Record::ask_queued`] then.
-    Again(Instant),
+    /// Asked again: call [`Record::ask_queued`] then, unless a request was
+    /// queued already or waits for the device to wake.
+    Again(Option<Instant>),
     /// The leaf just became degraded.
     Degraded,
     Ignored,
@@ -300,15 +315,19 @@ impl Record {
                 return out;
             }
             if self.distinct(|_| true) >= BURST {
-                if self.claim_probe(now, false) {
+                let claim = self.claim_probe(now, false);
+                if claim == Claim::Taken {
                     let connect = self.events.iter().any(|e| e.signal == Signal::Connect);
                     self.confirming = Some(if connect { Signal::Connect } else { Signal::Closed });
                     out.confirm = true;
                 }
+                out.answered = claim == Claim::Answered;
                 return out;
             }
         }
-        out.probe = self.claim_probe(now, !signal.hard());
+        let claim = self.claim_probe(now, !signal.hard());
+        out.probe = claim == Claim::Taken;
+        out.answered = claim == Claim::Answered;
         out
     }
 
@@ -334,18 +353,18 @@ impl Record {
         self.events.retain(|e| e.signal != Signal::Closed);
     }
 
-    fn claim_probe(&mut self, now: Instant, soft: bool) -> bool {
+    fn claim_probe(&mut self, now: Instant, soft: bool) -> Claim {
         let recent = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
-        if self.probing
-            || recent(self.last_triggered, PROBE_COOLDOWN)
-            || (soft && recent(self.false_alarm, QUIET_AFTER_FALSE_ALARM))
-        {
-            return false;
+        if self.probing || (soft && recent(self.false_alarm, QUIET_AFTER_FALSE_ALARM)) {
+            return Claim::Answered;
+        }
+        if recent(self.last_triggered, PROBE_COOLDOWN) {
+            return Claim::Lately;
         }
         self.probing = true;
         self.soft_probe = soft;
         self.last_triggered = Some(now);
-        true
+        Claim::Taken
     }
 
     /// Claim the probe slot for a scheduled probe. False if one is running,
@@ -435,7 +454,7 @@ impl Record {
     /// A check the leaf was asked for could not reach it. Once proves
     /// little, since a device that loses its signal reaches nothing: the leaf
     /// is asked again after the wait, and degraded if that fails too.
-    pub fn unreachable(&mut self, now: Instant, wait: Duration) -> Unreachable {
+    pub fn unreachable(&mut self, now: Instant, wait: Duration, asleep: bool) -> Unreachable {
         self.probing = false;
         if self.degraded.is_some() {
             return Unreachable::Ignored;
@@ -446,8 +465,12 @@ impl Record {
         }
         let until = self.checked(now, wait);
         self.asked.unreachable = true;
-        self.asked.queued = Queued::Timed;
-        Unreachable::Again(until)
+        // A request that arrived during the check has its timer already.
+        if self.asked.queued != Queued::No {
+            return Unreachable::Again(None);
+        }
+        self.asked.queued = if asleep { Queued::Asleep } else { Queued::Timed };
+        Unreachable::Again((!asleep).then_some(until))
     }
 
     /// A delay probe reached the leaf.
@@ -1324,7 +1347,7 @@ mod tests {
         let w = PROBE_COOLDOWN;
         let mut r = Record::default();
         assert_eq!(r.ask(t, w, false), Ask::Start);
-        assert_eq!(r.unreachable(t, w), Unreachable::Again(t + w));
+        assert_eq!(r.unreachable(t, w, false), Unreachable::Again(Some(t + w)));
         assert!(r.degraded().is_none());
         assert_eq!(r.ask(t + S, w, false), Ask::No, "the second try is queued");
         // Reached the second time: the first counts for nothing.
@@ -1333,15 +1356,67 @@ mod tests {
         r.probe_done(t + w, Verdict::Inconclusive);
         r.checked(t + w, w);
         assert_eq!(r.ask(t + 4 * w, w, false), Ask::Start);
-        assert_eq!(r.unreachable(t + 4 * w, w), Unreachable::Again(t + 8 * w));
+        assert_eq!(r.unreachable(t + 4 * w, w, false), Unreachable::Again(Some(t + 8 * w)));
         // Unreachable twice running.
         assert_eq!(r.ask_queued(t + 8 * w, w, false, Queued::Timed), Ask::Start);
-        assert_eq!(r.unreachable(t + 8 * w, w), Unreachable::Degraded);
+        assert_eq!(r.unreachable(t + 8 * w, w, false), Unreachable::Degraded);
         assert_eq!(r.degraded().unwrap().reason, Signal::Connect);
         assert_eq!(r.ask(t + 9 * w, w, false), Ask::No, "its own back-off retries it");
         // The demotion ends the wait, for when it is back.
         r.probe_done(t + 8 * w + BACKOFF_BASE, Verdict::Pass);
         assert_eq!(r.ask(t + 8 * w + BACKOFF_BASE, w, false), Ask::Start);
+    }
+
+    /// Long polling over a healthy path stalls again and again. What the
+    /// leaf's own probe has covered is not put to what it dials through.
+    #[test]
+    fn a_signal_a_probe_has_covered_is_answered() {
+        let t = Instant::now();
+        let mut r = Record::default();
+        assert!(r.report(t, Signal::Waiting, "a", Some(1)).probe);
+        let during = r.report(t + S, Signal::Waiting, "b", Some(2));
+        assert!(during.answered && !during.probe, "its probe is running");
+        r.probe_done(t + 2 * S, Verdict::Pass);
+        // A reset is no long poll, and the pass was not for one.
+        let reset = r.report(t + 3 * S, Signal::Reset, "c", Some(3));
+        assert!(
+            !reset.answered && !reset.probe,
+            "probed too lately, and no more than that"
+        );
+        let quiet = r.report(t + PROBE_COOLDOWN, Signal::Waiting, "d", Some(4));
+        assert!(quiet.answered && !quiet.probe, "a false alarm lately");
+        let after = r.report(t + 2 * S + QUIET_AFTER_FALSE_ALARM, Signal::Waiting, "e", Some(5));
+        assert!(after.probe && !after.answered);
+        // A probe that did not pass covers nothing.
+        r.probe_done(t + 3 * S + QUIET_AFTER_FALSE_ALARM, Verdict::Inconclusive);
+        let unanswered = r.report(t + 4 * S + QUIET_AFTER_FALSE_ALARM, Signal::Waiting, "f", Some(6));
+        assert!(!unanswered.answered && !unanswered.probe);
+    }
+
+    #[test]
+    fn an_unreachable_entry_with_a_request_queued_gets_no_second_timer() {
+        let t = Instant::now();
+        let w = PROBE_COOLDOWN;
+        let mut r = Record::default();
+        assert_eq!(r.ask(t, w, false), Ask::Start);
+        assert_eq!(r.ask(t + S, w, false), Ask::Later(t + S + w));
+        assert_eq!(r.unreachable(t + 2 * S, w, false), Unreachable::Again(None));
+        // The one timer waits out what the check set.
+        assert_eq!(
+            r.ask_queued(t + S + w, w, false, Queued::Timed),
+            Ask::Later(t + 2 * S + w)
+        );
+        assert_eq!(r.ask_queued(t + 2 * S + w, w, false, Queued::Timed), Ask::Start);
+        r.reached();
+        r.probe_done(t + 3 * w, Verdict::Pass);
+        // Asleep by the time the check ends: no timer until the device wakes.
+        assert_eq!(r.ask(t + 9 * w, w, false), Ask::Start);
+        assert_eq!(r.unreachable(t + 9 * w, w, true), Unreachable::Again(None));
+        assert!(r.asleep_queued());
+        assert_eq!(
+            r.ask_queued(t + 10 * w, w, false, Queued::Asleep),
+            Ask::Later(t + 11 * w)
+        );
     }
 
     #[test]

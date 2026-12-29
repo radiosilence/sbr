@@ -397,23 +397,23 @@ impl GroupEnv {
         let delay = self.delay(&leaf, url.as_ref()).await;
         let now = Instant::now();
         if delay.is_ok() {
-            let reached = self.health.in_generation(generation, &entry, Record::reached);
-            if reached.is_none() {
-                return;
+            if self.measured(generation, &entry, &delay) {
+                std::mem::forget(slot);
+                self.check(leaf, url, Probe::Asked, generation).await;
             }
-            self.measured(generation, &entry, &delay);
-            std::mem::forget(slot);
-            self.check(leaf, url, Probe::Asked, generation).await;
             return;
         }
         std::mem::forget(slot);
-        let unreachable = |r: &mut Record| r.unreachable(now, self.ask_wait);
+        let asleep = self.asleep();
+        let unreachable = |r: &mut Record| r.unreachable(now, self.ask_wait, asleep);
         match self.health.in_generation(generation, &entry, unreachable) {
             // Not recorded as a failed delay probe, which would take the
             // member out of selection: nothing may be reachable just now.
             Some(Unreachable::Again(at)) => {
                 debug!(outbound = %entry, "entry unreachable; asking once more before it counts");
-                self.ask_at(&entry, generation, at);
+                if let Some(at) = at {
+                    self.ask_at(&entry, generation, at);
+                }
                 self.ask_entries(&entry);
             }
             Some(Unreachable::Degraded) => {
@@ -1498,6 +1498,45 @@ mod tests {
         assert!(!n.demoted("x"), "the exit is judged by its own traffic alone");
     }
 
+    /// Long polling over a healthy path stalls again and again: a stall
+    /// during the outbound's own probe waits for what that finds.
+    #[tokio::test]
+    async fn a_stall_while_the_outbound_is_probed_asks_nothing_of_its_entry() {
+        let n = Entries::simple();
+        let generation = n.env.health.generation();
+        let now = Instant::now();
+        assert!(
+            n.env
+                .health
+                .with("x", |r| r.report(now, Signal::Waiting, "192.0.2.3:443", None).probe)
+        );
+        n.stall("x");
+        tokio::time::sleep(Entries::WAIT / 4).await;
+        assert_eq!(n.dials("a"), 0);
+        // The probe ends without a pass, and that asks.
+        n.env.probed("x", Verdict::Inconclusive, Probe::Signalled, generation);
+        n.checked("a", 2).await;
+    }
+
+    /// Nor does one within the quiet time after such a probe has passed,
+    /// which went through the entry.
+    #[tokio::test]
+    async fn a_stall_after_a_false_alarm_asks_nothing_of_its_entry() {
+        let n = Entries::simple();
+        let now = Instant::now();
+        n.env.health.with("x", |r| {
+            assert!(r.report(now, Signal::Waiting, "192.0.2.3:443", None).probe);
+            r.probe_done(now, Verdict::Pass);
+        });
+        n.stall("x");
+        tokio::time::sleep(Entries::WAIT / 4).await;
+        assert_eq!(n.dials("a"), 0);
+        // A reset is no long poll, and the pass was not for one.
+        let dest = Destination::from_host_port("192.0.2.4", 443);
+        n.env.report("x", Signal::Reset, &dest, None, Instant::now());
+        n.checked("a", 2).await;
+    }
+
     /// A connection reports its stall once. If that falls into the wait
     /// another outbound's failures have started, it must not be lost.
     #[tokio::test]
@@ -1575,6 +1614,24 @@ mod tests {
         assert!(n.env.history("a").is_some(), "its delay stands");
         assert_eq!(n.selected("auto"), "a");
         assert_eq!(n.dials("b"), 0);
+    }
+
+    /// Two short losses of signal far apart are not one long one.
+    #[tokio::test]
+    async fn an_entry_reached_since_is_not_unreachable_twice_running() {
+        let n = Entries::simple();
+        n.net.unreachable.lock().unwrap().push("a");
+        n.stall("x");
+        until(|| n.dials("a") == 1).await;
+        // A scheduled delay probe finds it there.
+        n.net.unreachable.lock().unwrap().clear();
+        let url = n.env.probe_url("a");
+        assert!(n.env.measure(&n.outbounds["a"], url.as_ref()).await.is_ok());
+        n.net.unreachable.lock().unwrap().push("a");
+        until(|| n.dials("a") == 3).await;
+        tokio::time::sleep(Entries::WAIT / 4).await;
+        assert!(!n.demoted("a"));
+        assert_eq!(n.selected("auto"), "a");
     }
 
     #[tokio::test]

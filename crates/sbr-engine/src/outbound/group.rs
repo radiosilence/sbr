@@ -306,14 +306,14 @@ impl GroupEnv {
 
     /// Record the delay probe of `tag` that began in `generation`, unless the
     /// network has changed since: a delay from the last one must not count
-    /// as measured on this one.
-    fn measured(&self, generation: u64, tag: &str, r: &io::Result<u16>) {
+    /// as measured on this one. False if it has.
+    fn measured(&self, generation: u64, tag: &str, r: &io::Result<u16>) -> bool {
         {
             // `network_changed` starts the next generation before it clears
             // the history, so a late result is refused here or cleared there.
             let mut history = self.history.lock().unwrap();
             if self.health.generation() != generation {
-                return;
+                return false;
             }
             match r {
                 Ok(d) => {
@@ -327,11 +327,13 @@ impl GroupEnv {
                 }
             }
         }
-        if r.is_err() {
+        let now = Instant::now();
+        let noted = self.health.in_generation(generation, tag, |h| match r {
+            Ok(_) => h.reached(),
             // Nor does what it carried before say how it comes back.
-            self.health
-                .in_generation(generation, tag, |r| r.forget_proof(Instant::now()));
-        }
+            Err(_) => h.forget_proof(now),
+        });
+        noted.is_some()
     }
 
     async fn handshake(&self, tag: &str) -> io::Result<u16> {
@@ -454,8 +456,9 @@ impl GroupEnv {
         }
         // A failure that starts no probe of `leaf`, which was probed lately
         // or is degraded and still in use, may be the first sign that what
-        // it dials through has begun to fail.
-        if !(out.ignored || out.probe || out.confirm || out.degraded) {
+        // it dials through has begun to fail. Not one a probe of `leaf` has
+        // covered: that went through the same members.
+        if !(out.ignored || out.probe || out.confirm || out.degraded || out.answered) {
             self.ask_entries(leaf);
         }
     }
