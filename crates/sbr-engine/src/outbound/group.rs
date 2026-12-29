@@ -162,7 +162,6 @@ impl GroupEnv {
         for exit in self.detours.get().into_iter().flat_map(HashMap::keys) {
             if self.dials_through(exit, group) {
                 self.health.with(exit, |r| r.moved(now));
-                self.sessions.forget_checks(exit);
             }
         }
     }
