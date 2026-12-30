@@ -9,4 +9,4 @@ publish = false
 # Nothing of it exists elsewhere, where the binary is empty.
 [target.'cfg(target_os = "macos")'.dependencies]
 # The revision of koan that sbr-gui takes koan-kit from: bump them together.
-koan-update = { git = "https://github.com/radiosilence/koan", rev = "501baf1ef9684e4b7d6af5a70830582036211e7e" }
+koan-update = { git = "https://github.com/radiosilence/koan", rev = "9650b6b934066ecb0613103abf71ee4b24bafa8f" }
