@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.17.4
+
+### Security
+
+- **zbus 6.10.0.** Fixes RUSTSEC-2026-0740 in the other version of zbus in the lockfile, as 5.19.2 does for zbus 5. No build of sbr includes either.
+- **zvariant 5.15.2.** Fixes RUSTSEC-2026-0741.
+- **zbus 5.19.2.** Fixes RUSTSEC-2026-0740.
+
+### Changed
+
+- **SSH on small OpenWrt routers is limited to 256 streams.** The usual limit of 1024 could use more memory than a router with 128 or 256 MiB has free, and the kernel would kill sbr. The service now sets 256 on routers with less than 384 MiB. Over the limit a new connection waits up to 5 seconds for another to end, then fails; idle connections count. The UCI option `sbr.main.ssh_channels` sets another number.
+
+### Internal
+
+- **The OpenWrt install check no longer depends on one server.** It takes the 21.02.7 feeds from `downloads.openwrt.org` or, if that does not answer, from `archive.openwrt.org`; with only the archive, an outage there failed main and held back releases.
+- **Cargo dependencies updated.** `mimalloc`, `thiserror`, `uuid`.
+
 ## 0.17.3
 
 ### Changed
