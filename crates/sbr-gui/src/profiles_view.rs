@@ -64,6 +64,7 @@ impl ProfilesPage {
             files: true,
             directories: false,
             multiple: false,
+            starting_directory: None,
             prompt: Some("add profile".into()),
         });
         let profiles = self.profiles.clone();

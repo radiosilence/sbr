@@ -1,11 +1,11 @@
 //! SSH client (sing-box `ssh` outbound): one SSH connection per outbound,
 //! one `direct-tcpip` channel per stream.
 //!
-//! russh's flow control is its per-channel message queue, not the SSH window:
-//! it adjusts the window as packets arrive, then blocks the whole connection
-//! when a channel's queue is full. `CHANNEL_QUEUE` therefore bounds memory
-//! per channel, `max_channels` bounds it per outbound, and one stalled
-//! reader stalls every channel on the connection.
+//! russh returns a channel's window as its data is read, so `WINDOW` bounds
+//! the memory of a channel nobody reads and `max_channels` bounds it per
+//! outbound. Data waiting to be read takes one slot of the channel's queue
+//! however much there is. A full queue blocks the whole connection, which
+//! takes a channel that its server has ended with data still unread.
 
 use std::borrow::Cow;
 use std::io;
@@ -42,13 +42,16 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a refusal by the server (authentication, host key) is returned
 /// without dialing again.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-/// Messages (up to `MAX_PACKET` each) queued per channel before russh stops
-/// reading the connection.
+/// Messages queued per channel before russh stops reading the connection.
 const CHANNEL_QUEUE: usize = 2;
 const MAX_PACKET: u32 = 32768;
+/// Receive window per channel, which is also the most a channel receives in a
+/// round trip. OpenSSH's is 2 MiB. A channel nobody reads holds up to two
+/// windows: russh takes everything queued in one read and grants it again.
+const WINDOW: u32 = if crate::MOBILE { 128 } else { 2048 } * 1024;
 
-/// Concurrent channels per outbound, sized so that full queues stay within
-/// the iOS extension's memory budget (`CHANNEL_QUEUE * MAX_PACKET` each).
+/// Concurrent channels per outbound, sized so that full windows stay within
+/// the iOS extension's memory limit (two of `WINDOW` each, 32 MiB in all).
 fn max_channels() -> usize {
     if crate::MOBILE { 128 } else { 1024 }
 }
@@ -185,28 +188,27 @@ impl Ssh {
             .map(|line| parse_host_key(line))
             .collect::<Result<Vec<_>, _>>()?;
         let host_keys = host_key_algorithms(&c.host_key_algorithms, &pins)?;
-        let config = client::Config {
-            client_id: SshId::Standard(Cow::Owned(
-                c.client_version
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_CLIENT_VERSION.into()),
-            )),
-            // OpenSSH rekeys on volume only; a time limit would also wake every idle connection.
-            limits: Limits::new(1 << 30, 1 << 30, Duration::MAX),
-            maximum_packet_size: MAX_PACKET,
-            channel_buffer_size: CHANNEL_QUEUE,
-            preferred: Preferred {
-                kex: Cow::Borrowed(KEX),
-                key: Cow::Owned(host_keys),
-                cipher: Cow::Borrowed(CIPHERS),
-                mac: Cow::Borrowed(MACS),
-                compression: Cow::Borrowed(COMPRESSION),
-                ..Preferred::DEFAULT
-            },
-            inactivity_timeout: None,
-            keepalive_interval: None,
-            ..Default::default()
+        let mut config = client::Config::default();
+        config.client_id = SshId::Standard(Cow::Owned(
+            c.client_version
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CLIENT_VERSION.into()),
+        ));
+        // OpenSSH rekeys on volume only; a time limit would also wake every idle connection.
+        config.limits = Limits::new(1 << 30, 1 << 30, Duration::MAX);
+        config.window_size = WINDOW;
+        config.maximum_packet_size = MAX_PACKET;
+        config.channel_buffer_size = CHANNEL_QUEUE;
+        config.preferred = Preferred {
+            kex: Cow::Borrowed(KEX),
+            key: Cow::Owned(host_keys),
+            cipher: Cow::Borrowed(CIPHERS),
+            mac: Cow::Borrowed(MACS),
+            compression: Cow::Borrowed(COMPRESSION),
+            ..Preferred::DEFAULT
         };
+        config.inactivity_timeout = None;
+        config.keepalive_interval = None;
         Ok(Self {
             tag,
             inner: Arc::new(Inner {
