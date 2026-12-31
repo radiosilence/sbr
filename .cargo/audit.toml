@@ -1,7 +1,7 @@
 # Advisories present in the current lockfile, acknowledged with the reason each
-# is there. All but zbus are unmaintained warnings, which never fail `cargo
-# audit`; the entries quiet them so a new warning stands out. Remove one as soon
-# as its cause clears.
+# is there. All are unmaintained warnings, which never fail `cargo audit`; the
+# entries quiet them so a new warning stands out. Remove one as soon as its
+# cause clears.
 #
 # Every one below is a crate with no fixed release that GPUI can take, reached only
 # through GPUI (koan's fork of it, pinned by koan-kit) in sbr-gui. None of them
@@ -23,10 +23,4 @@ ignore = [
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0372",
-    # zbus, a message with an unknown header field ends the connection to D-Bus.
-    # Reached only through GPUI's Linux platform, which no build of sbr includes.
-    # Fixed in 6.9.0, which the lockfile holds; the version flagged is 5.19.0,
-    # the last 5.x, held by accesskit_unix and atspi. Drop this when they move to
-    # zbus 6.9.
-    "RUSTSEC-2026-0724",
 ]
