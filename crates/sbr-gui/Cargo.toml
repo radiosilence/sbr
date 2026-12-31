@@ -30,9 +30,9 @@ uuid = { version = "1.18", features = ["v4"] }
 # koan-kit and GPUI pinned together: koan-kit's revision of koan, and the
 # radiosilence/gpui revision that koan's workspace pins, so Cargo builds a
 # single GPUI. Bump them together.
-koan-kit = { git = "https://github.com/radiosilence/koan", rev = "501baf1ef9684e4b7d6af5a70830582036211e7e" }
-gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "f0c4f960ec7dca48ea2db5048bf7830bdf26adc0" }
-gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "f0c4f960ec7dca48ea2db5048bf7830bdf26adc0", features = ["font-kit"] }
+koan-kit = { git = "https://github.com/radiosilence/koan", rev = "9650b6b934066ecb0613103abf71ee4b24bafa8f" }
+gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "61c282385f1980ebefae56b5f90d3a206560ce46" }
+gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "61c282385f1980ebefae56b5f90d3a206560ce46", features = ["font-kit"] }
 futures = "0.3"
 block2 = "0.6"
 objc2 = "0.6"
@@ -88,9 +88,9 @@ objc2-system-extensions = "0.3.2"
 dispatch2 = "0.3"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-mimalloc = "0.1.52"
+mimalloc = "3.0.0"
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
-gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "f0c4f960ec7dca48ea2db5048bf7830bdf26adc0", features = ["test-support"] }
-gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "f0c4f960ec7dca48ea2db5048bf7830bdf26adc0", features = ["font-kit", "test-support"] }
+gpui = { package = "gpui-koan", git = "https://github.com/radiosilence/gpui", rev = "61c282385f1980ebefae56b5f90d3a206560ce46", features = ["test-support"] }
+gpui_platform = { package = "gpui-koan-platform", git = "https://github.com/radiosilence/gpui", rev = "61c282385f1980ebefae56b5f90d3a206560ce46", features = ["font-kit", "test-support"] }
 image = { version = "0.25.1", default-features = false, features = ["png"] }
