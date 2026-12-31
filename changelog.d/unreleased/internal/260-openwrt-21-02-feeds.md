@@ -1,0 +1,1 @@
+- **The OpenWrt install check no longer depends on one server.** It takes the 21.02.7 feeds from `downloads.openwrt.org` or, if that does not answer, from `archive.openwrt.org`; with only the archive, an outage there failed main and held back releases.
