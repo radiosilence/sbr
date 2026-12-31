@@ -135,6 +135,7 @@ pub(crate) fn build(
                     default_resolver: None,
                     groups: Arc::default(),
                     base_dir: None,
+                    ssh_channels: None,
                 },
             )),
         }

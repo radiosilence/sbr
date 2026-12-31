@@ -115,8 +115,13 @@ fn main() -> Result<()> {
                 } else {
                     tokio::runtime::Builder::new_multi_thread()
                 };
+                // The OpenWrt service sets SBR_SSH_CHANNELS on a small router.
+                let settings = Settings {
+                    ssh_channels: std::env::var("SBR_SSH_CHANNELS").ok().and_then(|n| n.parse().ok()),
+                    ..Settings::default()
+                };
                 b.enable_all().build()?.block_on(async {
-                    let instance = Instance::start(&o, Settings::default()).await?;
+                    let instance = Instance::start(&o, settings).await?;
                     tracing::info!("sing-box compatible core started");
                     shutdown_signal().await;
                     tracing::info!("shutting down");

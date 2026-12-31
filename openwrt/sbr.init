@@ -13,6 +13,11 @@ start_service() {
 	procd_open_instance
 	procd_set_param command /usr/bin/sbr run -c "$CONFIG" -D /etc/sbr --disable-color
 	procd_set_param file "$CONFIG"
+	# A router with 128 or 256 MiB has about 50 MiB to spare, and an SSH
+	# stream can take 170 KiB (docs/openwrt.md).
+	if [ "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" -lt 393216 ]; then
+		procd_set_param env SBR_SSH_CHANNELS=256
+	fi
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1

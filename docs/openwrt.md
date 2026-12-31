@@ -33,6 +33,14 @@ A `mixed` inbound on the router's LAN address serves HTTP and SOCKS5 to devices 
 
 192.168.8.1 is GL.iNet's default LAN address; stock OpenWrt's is 192.168.1.1. OpenWrt's firewall accepts connections from the LAN to the router by default, and listening on the LAN address alone keeps the port off the WAN.
 
+## SSH on a small router
+
+Every stream through an `ssh` outbound takes memory on the router: 142 KiB, of which 128 KiB is the relay's two buffers, and up to 170 KiB of resident memory once the allocator has reused it. The usual limit of 1024 streams for each outbound would be about 170 MiB. A router with 128 or 256 MiB of RAM has roughly 50 to 110 MiB to spare, and the kernel kills sbr when that runs out, which drops every connection. On a router with less than 384 MiB the service therefore sets `SBR_SSH_CHANNELS=256`, about 43 MiB.
+
+A web page opens about 10 connections at the median and 28 at the 90th percentile ([HTTP Archive](https://httparchive.org/reports/state-of-the-web#tcp), December 2026), so 256 streams is about 25 ordinary pages, less whatever idle connections the devices keep. At the limit, connections already open carry on. A new one waits up to 5 seconds for another to end and then fails, so a page stalls, or loads in part, until it is reloaded, and sbr logs `ssh: too many open channels`. A router that reaches the limit with memory to spare can have a higher number in `/etc/init.d/sbr`; an upgrade of the package restores the file.
+
+The limit covers streams that browse and download. Data on its way up is held in a buffer that all streams of the outbound share, up to the SSH server's window for each stream (2 MiB with OpenSSH), so many large uploads at once can still exhaust a small router.
+
 ## The whole LAN through a TUN
 
 This mode has not yet been tested on a router.

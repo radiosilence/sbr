@@ -23,6 +23,7 @@ pub mod udp;
 
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -89,6 +90,10 @@ pub struct Settings {
     /// and new UDP flows dropped, so a burst can't push a memory-capped host
     /// (the iOS Network Extension) into jetsam.
     pub max_connections: usize,
+    /// Cap on concurrent streams through each `ssh` outbound; `None` is 128
+    /// on iOS and 1024 elsewhere. Over it, a new stream waits up to 5 s for
+    /// another to end, then fails.
+    pub ssh_channels: Option<NonZeroUsize>,
     /// sbr extension for embedders: which TCP the `tun` inbound runs,
     /// overriding its `stack` field. `None` follows the config (`gvisor`
     /// is the userspace stack; `system`, `mixed` and unset are the kernel).
@@ -113,6 +118,7 @@ impl Default for Settings {
             tun_fd: None,
             http_roots: None,
             max_connections: 0,
+            ssh_channels: None,
             tun_stack: None,
             tun_tcp: sbr_tun::TcpConfig::default(),
         }
@@ -182,6 +188,7 @@ impl Engine {
             base_dir: settings.base_dir.clone(),
             default_resolver: options.route.default_domain_resolver.clone(),
             groups: groups.clone(),
+            ssh_channels: settings.ssh_channels,
         };
         let outbounds = outbound::build_all(&options.outbounds, &ctx)?;
         let _ = late.set(outbounds.clone());

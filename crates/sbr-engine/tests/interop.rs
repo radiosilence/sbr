@@ -181,6 +181,7 @@ async fn wireguard_vs_sing_box() {
         default_resolver: None,
         groups: Default::default(),
         base_dir: None,
+        ssh_channels: None,
     };
     let outs = sbr_engine::outbound::build_all(&o.outbounds, &ctx).unwrap();
     let wg = outs.iter().find(|o| o.tag() == "wg").unwrap();

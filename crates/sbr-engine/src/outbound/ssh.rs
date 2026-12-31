@@ -3,12 +3,17 @@
 //!
 //! russh's flow control is its per-channel message queue, not the SSH window:
 //! it adjusts the window as packets arrive, then blocks the whole connection
-//! when a channel's queue is full. `CHANNEL_QUEUE` therefore bounds memory
-//! per channel, `max_channels` bounds it per outbound, and one stalled
-//! reader stalls every channel on the connection.
+//! when a channel's queue is full. `CHANNEL_QUEUE` therefore bounds what a
+//! channel holds of received data, the channel limit bounds it per outbound,
+//! and one stalled reader stalls every channel on the connection.
+//!
+//! What is being sent is bounded only by the server's window (OpenSSH's is
+//! 2 MiB per channel): russh gathers all that the channels offer into one
+//! buffer, which keeps its largest size until the connection closes.
 
 use std::borrow::Cow;
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -47,8 +52,10 @@ const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const CHANNEL_QUEUE: usize = 2;
 const MAX_PACKET: u32 = 32768;
 
-/// Concurrent channels per outbound, sized so that full queues stay within
-/// the iOS extension's memory budget (`CHANNEL_QUEUE * MAX_PACKET` each).
+/// Concurrent channels per outbound unless `Settings::ssh_channels` says
+/// otherwise. On iOS, full queues (`CHANNEL_QUEUE * MAX_PACKET` each) stay
+/// within the extension's memory budget. Elsewhere a stream takes about
+/// 142 KiB, 128 KiB of it relay buffers.
 fn max_channels() -> usize {
     if crate::MOBILE { 128 } else { 1024 }
 }
@@ -221,7 +228,9 @@ impl Ssh {
                 }),
                 state: Mutex::new(State::Down),
                 generation: AtomicU64::new(0),
-                slots: Arc::new(Semaphore::new(max_channels())),
+                slots: Arc::new(Semaphore::new(
+                    ctx.ssh_channels.map_or_else(max_channels, NonZeroUsize::get),
+                )),
             }),
         })
     }
