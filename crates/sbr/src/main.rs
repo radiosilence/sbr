@@ -1,5 +1,6 @@
 mod rule_set;
 
+use std::num::{IntErrorKind, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -115,9 +116,16 @@ fn main() -> Result<()> {
                 } else {
                     tokio::runtime::Builder::new_multi_thread()
                 };
-                // The OpenWrt service sets SBR_SSH_CHANNELS on a small router.
+                // The OpenWrt service sets this (docs/openwrt.md).
+                let ssh_channels = std::env::var_os("SBR_SSH_CHANNELS").and_then(|v| {
+                    let n = channel_count(&v.to_string_lossy());
+                    if n.is_none() {
+                        tracing::warn!(value = ?v, "SBR_SSH_CHANNELS is not a number above zero; ignored");
+                    }
+                    n
+                });
                 let settings = Settings {
-                    ssh_channels: std::env::var("SBR_SSH_CHANNELS").ok().and_then(|n| n.parse().ok()),
+                    ssh_channels,
                     ..Settings::default()
                 };
                 b.enable_all().build()?.block_on(async {
@@ -145,6 +153,14 @@ fn main() -> Result<()> {
     }
 }
 
+/// A number above zero. One too large for this machine is the largest it has.
+fn channel_count(v: &str) -> Option<NonZeroUsize> {
+    match v.trim().parse::<NonZeroUsize>() {
+        Err(e) if *e.kind() == IntErrorKind::PosOverflow => Some(NonZeroUsize::MAX),
+        n => n.ok(),
+    }
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -165,3 +181,18 @@ async fn shutdown_signal() {
 /// freed memory to the system.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_counts() {
+        assert_eq!(channel_count("256"), NonZeroUsize::new(256));
+        assert_eq!(channel_count(" 256\n"), NonZeroUsize::new(256));
+        assert_eq!(channel_count("99999999999999999999999"), Some(NonZeroUsize::MAX));
+        for v in ["", " ", "0", "-1", "1.5", "many"] {
+            assert_eq!(channel_count(v), None, "{v:?}");
+        }
+    }
+}

@@ -35,11 +35,27 @@ A `mixed` inbound on the router's LAN address serves HTTP and SOCKS5 to devices 
 
 ## SSH on a small router
 
-Every stream through an `ssh` outbound takes memory on the router: 142 KiB, of which 128 KiB is the relay's two buffers, and up to 170 KiB of resident memory once the allocator has reused it. The usual limit of 1024 streams for each outbound would be about 170 MiB. A router with 128 or 256 MiB of RAM has roughly 50 to 110 MiB to spare, and the kernel kills sbr when that runs out, which drops every connection. On a router with less than 384 MiB the service therefore sets `SBR_SSH_CHANNELS=256`, about 43 MiB.
+Every connection sbr proxies takes 128 KiB of relay buffers, whichever outbound carries it, so what follows bounds only the part of sbr's memory that SSH accounts for. A stream through an `ssh` outbound holds about 14 KiB besides, and up to 96 KiB more of received data while the device it goes to is not reading: two packets of 32 KiB that wait and the rest of a third. The allocator's own overhead comes on top. Measured on a Mac, sbr levelled off at 60 MiB in all with 256 streams that were opened, used and closed repeatedly, and passed 160 MiB with 1000; no router has been measured.
 
-A web page opens about 10 connections at the median and 28 at the 90th percentile ([HTTP Archive](https://httparchive.org/reports/state-of-the-web#tcp), December 2026), so 256 streams is about 25 ordinary pages, less whatever idle connections the devices keep. At the limit, connections already open carry on. A new one waits up to 5 seconds for another to end and then fails, so a page stalls, or loads in part, until it is reloaded, and sbr logs `ssh: too many open channels`. A router that reaches the limit with memory to spare can have a higher number in `/etc/init.d/sbr`; an upgrade of the package restores the file.
+Users report between 45 and 110 MiB to spare on routers with 128 or 256 MiB of RAM. When memory runs out the kernel kills sbr, which drops every connection. The usual limit of 1024 streams for each `ssh` outbound fits none of those routers, so on one with less than 384 MiB the service sets a limit of 256, which fits where 60 MiB or more is spare.
 
-The limit covers streams that browse and download. Data on its way up is held in a buffer that all streams of the outbound share, up to the SSH server's window for each stream (2 MiB with OpenSSH), so many large uploads at once can still exhaust a small router.
+At the limit, connections already open carry on. A new one waits up to 5 seconds for another to end and then fails, so pages stall or load in part, apps report that they are offline, and sbr logs `ssh: too many open channels`. Reloading helps only once another connection has ended.
+
+A web page opens 10 connections at the median and 27 at the 90th percentile on a phone ([HTTP Archive](https://httparchive.org/reports/state-of-the-web#tcp), December 2026), but idle connections count as well. Neither sbr nor OpenSSH closes a connection because nothing moves on it, so push, chat and browser connections keep their places for as long as the devices hold them. One development machine was seen holding 116 for longer than 90 seconds, so a household that sends everything through one SSH outbound can come near 256 with nobody loading a page.
+
+The option `sbr.main.ssh_channels` sets another number on a router of any size, and wins over the choice by memory:
+
+```sh
+touch /etc/config/sbr
+uci set sbr.main=sbr
+uci set sbr.main.ssh_channels=512
+uci commit sbr
+/etc/init.d/sbr restart
+```
+
+It is kept in `/etc/config/sbr`, which upgrades of the package and of OpenWrt leave alone. Allow about 230 KiB for each stream. A value that is not a number above zero is ignored with a warning in the log, and the limit is then 1024.
+
+The limit does not bound uploads. Data on its way up waits in a buffer that all streams of a connection share, up to the SSH server's window for each stream (2 MiB with OpenSSH), so many large uploads at once can still exhaust a small router.
 
 ## The whole LAN through a TUN
 

@@ -55,7 +55,7 @@ const MAX_PACKET: u32 = 32768;
 /// Concurrent channels per outbound unless `Settings::ssh_channels` says
 /// otherwise. On iOS, full queues (`CHANNEL_QUEUE * MAX_PACKET` each) stay
 /// within the extension's memory budget. Elsewhere a stream takes about
-/// 142 KiB, 128 KiB of it relay buffers.
+/// 142 KiB, 128 KiB of it relay buffers, before anything waits in its queue.
 fn max_channels() -> usize {
     if crate::MOBILE { 128 } else { 1024 }
 }
@@ -229,7 +229,9 @@ impl Ssh {
                 state: Mutex::new(State::Down),
                 generation: AtomicU64::new(0),
                 slots: Arc::new(Semaphore::new(
-                    ctx.ssh_channels.map_or_else(max_channels, NonZeroUsize::get),
+                    ctx.ssh_channels
+                        .map_or_else(max_channels, NonZeroUsize::get)
+                        .min(Semaphore::MAX_PERMITS),
                 )),
             }),
         })

@@ -219,20 +219,36 @@ async fn ssh_channel_limit_queues_then_refuses() {
     );
 }
 
+/// A limit no semaphore can hold is lowered to one it can.
+#[test]
+fn ssh_channel_limit_has_no_upper_bound() {
+    let json = r#"{"outbounds":[{"type":"ssh","tag":"ssh","server":"127.0.0.1","user":"u","password":"p"}]}"#;
+    let settings = Settings {
+        ssh_channels: Some(NonZeroUsize::MAX),
+        ..Settings::default()
+    };
+    sbr_engine::Engine::check(&Options::parse(json).unwrap(), &settings).unwrap();
+}
+
 /// Whether a SOCKS5 CONNECT to `target` succeeds.
 async fn socks_accepts(proxy: u16, target: SocketAddr) -> bool {
-    let mut s = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
-    let mut b = [0u8; 2];
-    s.read_exact(&mut b).await.unwrap();
-    let SocketAddr::V4(a) = target else { unreachable!() };
-    let mut req = vec![5, 1, 0, 1];
-    req.extend_from_slice(&a.ip().octets());
-    req.extend_from_slice(&a.port().to_be_bytes());
-    s.write_all(&req).await.unwrap();
-    let mut rep = [0u8; 10];
-    let n = s.read(&mut rep).await.unwrap_or(0);
-    n >= 2 && rep[1] == 0
+    let connect = async {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+        s.write_all(&[5, 1, 0]).await.unwrap();
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).await.unwrap();
+        let SocketAddr::V4(a) = target else { unreachable!() };
+        let mut req = vec![5, 1, 0, 1];
+        req.extend_from_slice(&a.ip().octets());
+        req.extend_from_slice(&a.port().to_be_bytes());
+        s.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        let n = s.read(&mut rep).await.unwrap_or(0);
+        n >= 2 && rep[1] == 0
+    };
+    tokio::time::timeout(Duration::from_secs(15), connect)
+        .await
+        .expect("no answer to a SOCKS5 CONNECT")
 }
 
 #[tokio::test]
@@ -271,9 +287,7 @@ async fn ssh_wrong_pin_is_refused() {
     let other = sshd(&bin).await;
     let sbr = sbr_via(&ssh_outbound(&d, &d.user_key, &other.host_pub)).await;
     let target = echo().await;
-    let r = tokio::time::timeout(Duration::from_secs(10), socks_accepts(port(&sbr, "in"), target))
-        .await
-        .unwrap();
+    let r = socks_accepts(port(&sbr, "in"), target).await;
     assert!(!r, "connect must fail when the host key is not the pinned one");
 }
 
