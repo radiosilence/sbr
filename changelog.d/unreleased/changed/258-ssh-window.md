@@ -1,1 +1,0 @@
-- **An app that stops reading no longer stalls the others on its SSH connection.** russh 0.67 returns a channel's receive window as its data is read, so only that channel waits, until its server ends it. The window is 2 MiB, or 128 KiB on iOS to stay within the extension's memory, which limits one stream there to 128 KiB per round trip.

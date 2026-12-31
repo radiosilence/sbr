@@ -1,1 +1,1 @@
-- **Cargo dependencies updated.** `mimalloc`, `russh`, `thiserror`, `uuid`.
+- **Cargo dependencies updated.** `mimalloc`, `thiserror`, `uuid`.
