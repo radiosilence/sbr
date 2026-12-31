@@ -7,6 +7,7 @@
 //! that limit the connection stops, and every channel on it.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -611,17 +612,19 @@ impl Drop for ChannelGuard {
     }
 }
 
-/// russh's own `ChannelStream` does not tell when it has let go of the data
-/// it took from the channel, which `claim` counts until then.
+/// russh hands over all that a channel has queued, up to a window, in one
+/// buffer. Its own `ChannelStream` keeps that until the last byte is read;
+/// this one cuts it up, so a slow reader frees memory, and gives it back to
+/// `claim`, as it goes.
 struct SshStream {
     read: ChannelReadHalf,
     write: Pin<Box<dyn AsyncWrite + Send>>,
     /// Closes the channel when the stream is dropped.
     channel: Option<ChannelWriteHalf<client::Msg>>,
-    /// What is left of the data taken from the channel last, and how much
-    /// that was: up to a window, in one buffer.
-    data: Bytes,
-    taken: usize,
+    /// The data taken from the channel, and how much of the first piece has
+    /// been read.
+    data: VecDeque<Bytes>,
+    at: usize,
     eof: bool,
     claim: Claim,
     /// Set once the stream has a caller.
@@ -635,8 +638,8 @@ impl SshStream {
             read,
             write: Box::pin(channel.make_writer()),
             channel: Some(channel),
-            data: Bytes::new(),
-            taken: 0,
+            data: VecDeque::new(),
+            at: 0,
             eof: false,
             claim,
             guard: None,
@@ -659,27 +662,34 @@ impl Drop for SshStream {
 impl AsyncRead for SshStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let me = &mut *self;
-        while me.data.is_empty() {
+        let piece = loop {
+            if let Some(piece) = me.data.front() {
+                break piece;
+            }
             if me.eof {
                 return Poll::Ready(Ok(()));
             }
             let msg = ready!(pin!(me.read.wait()).poll(cx));
             match msg {
+                Some(ChannelMsg::Data { data }) if data.len() <= MAX_PACKET as usize => me.data.push_back(data),
                 Some(ChannelMsg::Data { data }) => {
-                    me.taken = data.len();
-                    me.data = data;
+                    me.data
+                        .extend(data.chunks(MAX_PACKET as usize).map(Bytes::copy_from_slice));
                 }
                 // Not part of a forwarded connection.
                 Some(ChannelMsg::ExtendedData { data, .. }) => me.claim.read(data.len()),
                 Some(ChannelMsg::Eof) | None => me.eof = true,
                 Some(_) => {}
             }
-        }
-        let n = me.data.len().min(buf.remaining());
-        buf.put_slice(&me.data.split_to(n));
-        if me.data.is_empty() {
-            me.data = Bytes::new();
-            me.claim.read(me.taken);
+        };
+        let len = piece.len();
+        let n = (len - me.at).min(buf.remaining());
+        buf.put_slice(&piece[me.at..me.at + n]);
+        me.at += n;
+        if me.at == len {
+            me.at = 0;
+            me.data.pop_front();
+            me.claim.read(len);
         }
         Poll::Ready(Ok(()))
     }
