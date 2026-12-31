@@ -1,0 +1,1 @@
+- **An app that stops reading no longer stops its SSH connection at once.** russh 0.67 returns a channel's receive window as its data is read, so a stalled stream holds up only itself. All streams of an outbound together may leave 4 MiB unread on iOS and 16 MiB elsewhere (up to 8 and 64 MiB before); at that limit their connection stops, and new streams go to another.
