@@ -1,32 +1,40 @@
 //! SSH client (sing-box `ssh` outbound): one SSH connection per outbound,
 //! one `direct-tcpip` channel per stream.
 //!
-//! russh's flow control is its per-channel message queue, not the SSH window:
-//! it adjusts the window as packets arrive, then blocks the whole connection
-//! when a channel's queue is full. `CHANNEL_QUEUE` therefore bounds memory
-//! per channel, `max_channels` bounds it per outbound, and one stalled
-//! reader stalls every channel on the connection.
+//! russh returns a channel's receive window (`WINDOW`) as its stream is read,
+//! so a stream that stops reading stops only itself. What such streams hold
+//! together is bounded by `unread`, over all connections of the outbound. At
+//! that limit the connection stops, and every channel on it.
 
 use std::borrow::Cow;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::Shared;
 use russh::client::{self, Handle};
 use russh::keys::{Algorithm, EcdsaCurve, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
-use russh::{Disconnect, Limits, Preferred, SshId, cipher, compression, kex, mac};
+use russh::{
+    ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Limits, Preferred, SshId, cipher,
+    compression, kex, mac,
+};
 use sbr_config::SshOutbound;
 use sbr_core::{BoxFuture, Destination, Host, Outbound, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use self::unread::{Claim, Unread};
 use super::idle::Idle;
 use super::{BuildContext, Upstream};
+
+#[cfg(test)]
+mod tests;
+mod unread;
 
 /// What sbr announces unless `client_version` says otherwise.
 const DEFAULT_CLIENT_VERSION: &str = "SSH-2.0-OpenSSH_9.9";
@@ -42,13 +50,19 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a refusal by the server (authentication, host key) is returned
 /// without dialing again.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-/// Messages (up to `MAX_PACKET` each) queued per channel before russh stops
-/// reading the connection.
-const CHANNEL_QUEUE: usize = 2;
+/// What the server may send on a channel ahead of its reader, OpenSSH's own
+/// default: 160 Mbit/s for one stream at 100 ms. A stream that stops reading
+/// is sent no more than this.
+const WINDOW: u32 = 2 * 1024 * 1024;
 const MAX_PACKET: u32 = 32768;
+/// Messages queued per channel before russh stops reading the connection.
+/// Consecutive data is one message, and the end of a stream takes two more.
+/// russh gives the connection's queue of outgoing messages, of up to
+/// `MAX_PACKET` each, the same length.
+const CHANNEL_QUEUE: usize = 8;
 
-/// Concurrent channels per outbound, sized so that full queues stay within
-/// the iOS extension's memory budget (`CHANNEL_QUEUE * MAX_PACKET` each).
+/// Concurrent channels per outbound. Each costs a task and the buffers of
+/// the connection it relays; `unread` bounds what they hold unread.
 fn max_channels() -> usize {
     if crate::MOBILE { 128 } else { 1024 }
 }
@@ -115,6 +129,9 @@ enum State {
 }
 
 struct Conn {
+    /// Tells its channels from other connections' in `unread`.
+    id: u64,
+    unread: Arc<Unread>,
     handle: Handle<Client>,
     /// Open channels.
     idle: Arc<Idle>,
@@ -141,6 +158,9 @@ struct Dialer {
     key: Option<Arc<PrivateKey>>,
     password: Option<String>,
     pins: Arc<[PublicKey]>,
+    unread: Arc<Unread>,
+    /// The next connection's `Conn::id`.
+    next: AtomicU64,
 }
 
 struct Inner {
@@ -157,6 +177,17 @@ pub struct Ssh {
 
 impl Ssh {
     pub fn new(tag: String, c: &SshOutbound, upstream: Upstream, ctx: &BuildContext) -> Result<Self, String> {
+        Self::with_limit(tag, c, upstream, ctx, unread::LIMIT)
+    }
+
+    /// `limit` is the bytes that streams may leave unread.
+    fn with_limit(
+        tag: String,
+        c: &SshOutbound,
+        upstream: Upstream,
+        ctx: &BuildContext,
+        limit: usize,
+    ) -> Result<Self, String> {
         let pem = match (&c.private_key, &c.private_key_path) {
             (Some(k), _) => Some(k.clone()),
             (None, Some(p)) => {
@@ -185,28 +216,27 @@ impl Ssh {
             .map(|line| parse_host_key(line))
             .collect::<Result<Vec<_>, _>>()?;
         let host_keys = host_key_algorithms(&c.host_key_algorithms, &pins)?;
-        let config = client::Config {
-            client_id: SshId::Standard(Cow::Owned(
-                c.client_version
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_CLIENT_VERSION.into()),
-            )),
-            // OpenSSH rekeys on volume only; a time limit would also wake every idle connection.
-            limits: Limits::new(1 << 30, 1 << 30, Duration::MAX),
-            maximum_packet_size: MAX_PACKET,
-            channel_buffer_size: CHANNEL_QUEUE,
-            preferred: Preferred {
-                kex: Cow::Borrowed(KEX),
-                key: Cow::Owned(host_keys),
-                cipher: Cow::Borrowed(CIPHERS),
-                mac: Cow::Borrowed(MACS),
-                compression: Cow::Borrowed(COMPRESSION),
-                ..Preferred::DEFAULT
-            },
-            inactivity_timeout: None,
-            keepalive_interval: None,
-            ..Default::default()
+        let mut config = client::Config::default();
+        config.client_id = SshId::Standard(Cow::Owned(
+            c.client_version
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CLIENT_VERSION.into()),
+        ));
+        // OpenSSH rekeys on volume only; a time limit would also wake every idle connection.
+        config.limits = Limits::new(1 << 30, 1 << 30, Duration::MAX);
+        config.window_size = WINDOW;
+        config.maximum_packet_size = MAX_PACKET;
+        config.channel_buffer_size = CHANNEL_QUEUE;
+        config.preferred = Preferred {
+            kex: Cow::Borrowed(KEX),
+            key: Cow::Owned(host_keys),
+            cipher: Cow::Borrowed(CIPHERS),
+            mac: Cow::Borrowed(MACS),
+            compression: Cow::Borrowed(COMPRESSION),
+            ..Preferred::DEFAULT
         };
+        config.inactivity_timeout = None;
+        config.keepalive_interval = None;
         Ok(Self {
             tag,
             inner: Arc::new(Inner {
@@ -218,6 +248,8 @@ impl Ssh {
                     key,
                     password: c.password.clone(),
                     pins: pins.into(),
+                    unread: Arc::new(Unread::new(limit)),
+                    next: AtomicU64::new(0),
                 }),
                 state: Mutex::new(State::Down),
                 generation: AtomicU64::new(0),
@@ -275,8 +307,11 @@ impl Dialer {
     async fn dial(&self) -> Result<Conn, (io::Error, bool)> {
         let net = |e: io::Error| (e, false);
         let stream = self.upstream.connect(&self.server).await.map_err(net)?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let handler = Client {
             pins: self.pins.clone(),
+            unread: self.unread.clone(),
+            conn: id,
         };
         let mut handle = client::connect_stream(self.config.clone(), stream, handler)
             .await
@@ -309,6 +344,8 @@ impl Dialer {
             ));
         }
         Ok(Conn {
+            id,
+            unread: self.unread.clone(),
             handle,
             idle: Arc::default(),
         })
@@ -457,12 +494,10 @@ impl Inner {
             }
             let opened = open_channel(&conn, host.clone(), dest.port).await;
             match opened {
-                Ok(Ok(ch)) => {
+                Ok(Ok(mut stream)) => {
                     guard._permit = Some(permit);
-                    return Ok(Box::new(SshStream {
-                        s: ch.into_stream(),
-                        _guard: guard,
-                    }));
+                    stream.guard = Some(guard);
+                    return Ok(Box::new(stream));
                 }
                 // The server refused this destination; the connection is fine.
                 Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
@@ -472,8 +507,9 @@ impl Inner {
                     ));
                 }
                 Ok(Err(e)) if attempt == 1 => return Err(ssh_err(e)),
-                // Unanswered keepalive: dead, or wedged by a full channel
-                // queue. Its channels keep it; new ones go to a fresh one.
+                // Unanswered keepalive: dead, or stopped by streams that do
+                // not read (`unread`). Its channels keep it; new ones go to
+                // a fresh one.
                 Err(_) if attempt == 1 => {
                     self.retire(&conn);
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh: channel open timed out"));
@@ -505,17 +541,19 @@ async fn open_channel(
     conn: &Arc<Conn>,
     host: String,
     port: u16,
-) -> Result<Result<russh::Channel<client::Msg>, russh::Error>, tokio::time::error::Elapsed> {
+) -> Result<Result<SshStream, russh::Error>, tokio::time::error::Elapsed> {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let c = conn.clone();
     tokio::spawn(async move {
         let r = c
             .handle
             .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
-            .await;
-        if let Err(Ok(ch)) = tx.send(r) {
-            let _ = ch.close().await;
-        }
+            .await
+            .map(|ch| {
+                let claim = c.unread.claim((c.id, ch.id()));
+                SshStream::new(ch, claim)
+            });
+        let _ = tx.send(r);
     });
     let gone = |_| Err(russh::Error::Disconnect);
     if let Ok(r) = tokio::time::timeout(OPEN_TIMEOUT, &mut rx).await {
@@ -573,31 +611,97 @@ impl Drop for ChannelGuard {
     }
 }
 
+/// russh's own `ChannelStream` does not tell when it has let go of the data
+/// it took from the channel, which `claim` counts until then.
 struct SshStream {
-    s: russh::ChannelStream<client::Msg>,
-    _guard: ChannelGuard,
+    read: ChannelReadHalf,
+    write: Pin<Box<dyn AsyncWrite + Send>>,
+    /// Closes the channel when the stream is dropped.
+    channel: Option<ChannelWriteHalf<client::Msg>>,
+    /// What is left of the data taken from the channel last, and how much
+    /// that was: up to a window, in one buffer.
+    data: Bytes,
+    taken: usize,
+    eof: bool,
+    claim: Claim,
+    /// Set once the stream has a caller.
+    guard: Option<ChannelGuard>,
+}
+
+impl SshStream {
+    fn new(channel: russh::Channel<client::Msg>, claim: Claim) -> Self {
+        let (read, channel) = channel.split();
+        Self {
+            read,
+            write: Box::pin(channel.make_writer()),
+            channel: Some(channel),
+            data: Bytes::new(),
+            taken: 0,
+            eof: false,
+            claim,
+            guard: None,
+        }
+    }
+}
+
+impl Drop for SshStream {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
 }
 
 impl AsyncRead for SshStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.s).poll_read(cx, buf)
+        let me = &mut *self;
+        while me.data.is_empty() {
+            if me.eof {
+                return Poll::Ready(Ok(()));
+            }
+            let msg = ready!(pin!(me.read.wait()).poll(cx));
+            match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    me.taken = data.len();
+                    me.data = data;
+                }
+                // Not part of a forwarded connection.
+                Some(ChannelMsg::ExtendedData { data, .. }) => me.claim.read(data.len()),
+                Some(ChannelMsg::Eof) | None => me.eof = true,
+                Some(_) => {}
+            }
+        }
+        let n = me.data.len().min(buf.remaining());
+        buf.put_slice(&me.data.split_to(n));
+        if me.data.is_empty() {
+            me.data = Bytes::new();
+            me.claim.read(me.taken);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncWrite for SshStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.s).poll_write(cx, buf)
+        self.write.as_mut().poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.s).poll_flush(cx)
+        self.write.as_mut().poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.s).poll_shutdown(cx)
+        self.write.as_mut().poll_shutdown(cx)
     }
 }
 
 struct Client {
     pins: Arc<[PublicKey]>,
+    unread: Arc<Unread>,
+    /// `Conn::id`.
+    conn: u64,
 }
 
 impl client::Handler for Client {
@@ -608,6 +712,34 @@ impl client::Handler for Client {
             return Ok(false);
         };
         Ok(self.pins.is_empty() || self.pins.iter().any(|p| p.key_data() == key.key_data()))
+    }
+
+    async fn channel_open_confirmation(
+        &mut self,
+        id: ChannelId,
+        _max_packet_size: u32,
+        _window_size: u32,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.unread.confirmed((self.conn, id));
+        Ok(())
+    }
+
+    /// russh reads nothing more from the connection until this returns.
+    async fn data(&mut self, id: ChannelId, data: &[u8], _session: &mut client::Session) -> Result<(), Self::Error> {
+        self.unread.received((self.conn, id), data.len()).await;
+        Ok(())
+    }
+
+    async fn extended_data(
+        &mut self,
+        id: ChannelId,
+        _ext: u32,
+        data: &[u8],
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.unread.received((self.conn, id), data.len()).await;
+        Ok(())
     }
 }
 
