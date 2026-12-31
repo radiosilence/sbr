@@ -508,8 +508,10 @@ jobs:
   # on a runner of the feed's CPU: from the opkg feed into 24.10 and the apk
   # one into 25.12, pulling `kmod-tun` from OpenWrt's feeds. arm64 also
   # installs into 21.02, which GL.iNet's firmware is built on, with its
-  # feeds pointed at OpenWrt's archive, where the release has moved. There
-  # are no 32-bit ARM runners, so the ARMv7 feed is only built.
+  # feeds pointed at the last release, 21.02.7, on OpenWrt's download server
+  # or, if that does not answer, its archive: either may be away, and an old
+  # release may be on only one of them. There are no 32-bit ARM runners, so
+  # the ARMv7 feed is only built.
   openwrt-install:
     name: OpenWrt install (${{ matrix.cpu }})
     runs-on: ${{ matrix.runner }}
@@ -544,10 +546,14 @@ jobs:
           docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" \
             "$IMAGE-openwrt-25.12" sh /openwrt/test-feed.sh apk "http://127.0.0.1:8000/apk/$CPU" /feed/sbr.pem
           if [ -n "$LEGACY" ]; then
+            for host in downloads archive; do
+              release="https://$host.openwrt.org/releases/21.02.7"
+              curl -fsSL --max-time 10 -o /dev/null "$release/targets/armvirt/64/packages/Packages.gz" && break
+            done
             docker run --rm --network host -v "$PWD/openwrt:/openwrt:ro" -v "$PWD/feed:/feed:ro" "$LEGACY" sh -euc '
-              sed -i "s#https://downloads.openwrt.org/releases/21.02-SNAPSHOT#https://archive.openwrt.org/releases/21.02.7#" /etc/opkg/distfeeds.conf
+              sed -i "s#https://downloads.openwrt.org/releases/21.02-SNAPSHOT#$1#" /etc/opkg/distfeeds.conf
               sh /openwrt/test-feed.sh opkg "http://127.0.0.1:8000/opkg/$0" /feed/sbr.pub
-            ' "$CPU"
+            ' "$CPU" "$release"
           fi
 
   # The one status a ruleset needs to require.
