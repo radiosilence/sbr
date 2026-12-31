@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs sbr from a feed the way site/public/openwrt/ does, inside an OpenWrt
-# image (24.10 for opkg, 25.12 for apk), checks the binary runs and the
-# service is enabled, then removes it.
+# image (24.10 for opkg, 25.12 for apk), checks the binary runs, the service
+# is enabled and it limits SSH channels on a small router, then removes it.
 #
 #   test-feed.sh opkg|apk FEED_URL PUBLIC_KEY
 set -eu
@@ -31,6 +31,27 @@ esac
 sbr version
 [ -x /etc/init.d/sbr ]
 ls /etc/rc.d/S*sbr > /dev/null
+
+# What the service passes to sbr on a router with $1 KiB of memory, and with
+# $2 as its ssh_channels option. Anything on stderr is part of the answer.
+service_env() {
+	(
+		. /etc/init.d/sbr
+		CONFIG=/etc/init.d/sbr
+		awk() { echo "$memory"; }
+		uci() { echo "$option"; }
+		procd_open_instance() { :; }
+		procd_close_instance() { :; }
+		procd_set_param() { [ "$1" != env ] || echo "$2"; }
+		memory=$1 option=$2
+		start_service
+	) 2>&1
+}
+[ "$(service_env 246000 '')" = SBR_SSH_CHANNELS=256 ]
+[ -z "$(service_env 497000 '')" ]
+[ -z "$(service_env '' '')" ]
+[ "$(service_env 246000 600)" = SBR_SSH_CHANNELS=600 ]
+[ "$(service_env 497000 2000)" = SBR_SSH_CHANNELS=2000 ]
 
 case $format in
 opkg) opkg remove sbr ;;

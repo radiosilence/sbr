@@ -137,6 +137,7 @@ fn outbound(json: &str) -> Arc<dyn Outbound> {
         base_dir: None,
         default_resolver: None,
         groups: Arc::default(),
+        ssh_channels: None,
     };
     build_all(&o.outbounds, &ctx).unwrap().remove(0)
 }

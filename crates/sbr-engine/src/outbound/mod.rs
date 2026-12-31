@@ -25,6 +25,7 @@ mod wireguard;
 
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use sbr_config::{Dial, DomainResolver, Outbound as OutboundConfig, OutboundKind};
@@ -48,6 +49,8 @@ pub struct BuildContext {
     pub groups: Arc<GroupEnv>,
     /// `route.default_domain_resolver`.
     pub default_resolver: Option<DomainResolver>,
+    /// `Settings::ssh_channels`.
+    pub ssh_channels: Option<NonZeroUsize>,
 }
 
 impl BuildContext {
@@ -274,6 +277,7 @@ impl Builder<'_> {
             default_resolver: None,
             groups: self.ctx.groups.clone(),
             base_dir: self.ctx.base_dir.clone(),
+            ssh_channels: self.ctx.ssh_channels,
         };
         Ok(Upstream::new(d, &ctx, detour))
     }

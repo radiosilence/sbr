@@ -4,14 +4,19 @@
 
 mod common;
 
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{bulk_echo, echo, free_port, port, socks_connect, start};
+use sbr_engine::sbr_config::Options;
+use sbr_engine::{Instance, Settings};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 fn sshd_bin() -> Option<PathBuf> {
@@ -172,6 +177,80 @@ async fn ssh_ed25519_pinned_bulk() {
     }
 }
 
+/// Over the channel limit a stream waits for another to end, and fails when
+/// none does. The streams already open are not disturbed.
+#[tokio::test]
+async fn ssh_channel_limit_queues_then_refuses() {
+    let bin = need_sshd!();
+    let d = sshd(&bin).await;
+    let ob = ssh_outbound(&d, &d.user_key, &d.host_pub);
+    let json = format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],"outbounds":[{ob}]}}"#
+    );
+    let settings = Settings {
+        ssh_channels: NonZeroUsize::new(2),
+        ..Settings::default()
+    };
+    let sbr = Instance::start(&Options::parse(&json).unwrap(), settings)
+        .await
+        .unwrap();
+    let (proxy, target) = (port(&sbr, "in"), echo().await);
+    let mut first = socks_connect(proxy, target).await;
+    let second = socks_connect(proxy, target).await;
+
+    let start = Instant::now();
+    assert!(
+        !socks_accepts(proxy, target).await,
+        "a third stream over a limit of two"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(4), "refused without waiting");
+    first.write_all(b"still").await.unwrap();
+    let mut b = [0u8; 5];
+    first.read_exact(&mut b).await.unwrap();
+    assert_eq!(&b, b"still");
+
+    let waiting = tokio::spawn(async move { socks_accepts(proxy, target).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished(), "neither waiting nor refused");
+    drop(second);
+    assert!(
+        waiting.await.unwrap(),
+        "a stream ended, but the waiting one was refused"
+    );
+}
+
+/// A limit no semaphore can hold is lowered to one it can.
+#[test]
+fn ssh_channel_limit_has_no_upper_bound() {
+    let json = r#"{"outbounds":[{"type":"ssh","tag":"ssh","server":"127.0.0.1","user":"u","password":"p"}]}"#;
+    let settings = Settings {
+        ssh_channels: Some(NonZeroUsize::MAX),
+        ..Settings::default()
+    };
+    sbr_engine::Engine::check(&Options::parse(json).unwrap(), &settings).unwrap();
+}
+
+/// Whether a SOCKS5 CONNECT to `target` succeeds.
+async fn socks_accepts(proxy: u16, target: SocketAddr) -> bool {
+    let connect = async {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+        s.write_all(&[5, 1, 0]).await.unwrap();
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).await.unwrap();
+        let SocketAddr::V4(a) = target else { unreachable!() };
+        let mut req = vec![5, 1, 0, 1];
+        req.extend_from_slice(&a.ip().octets());
+        req.extend_from_slice(&a.port().to_be_bytes());
+        s.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        let n = s.read(&mut rep).await.unwrap_or(0);
+        n >= 2 && rep[1] == 0
+    };
+    tokio::time::timeout(Duration::from_secs(15), connect)
+        .await
+        .expect("no answer to a SOCKS5 CONNECT")
+}
+
 #[tokio::test]
 async fn ssh_rsa_keys_are_refused() {
     let _ = need_sshd!();
@@ -208,27 +287,7 @@ async fn ssh_wrong_pin_is_refused() {
     let other = sshd(&bin).await;
     let sbr = sbr_via(&ssh_outbound(&d, &d.user_key, &other.host_pub)).await;
     let target = echo().await;
-    let r = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port(&sbr, "in")))
-            .await
-            .unwrap();
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        s.write_all(&[5, 1, 0]).await.unwrap();
-        let mut b = [0u8; 2];
-        s.read_exact(&mut b).await.unwrap();
-        let std::net::SocketAddr::V4(a) = target else {
-            unreachable!()
-        };
-        let mut req = vec![5, 1, 0, 1];
-        req.extend_from_slice(&a.ip().octets());
-        req.extend_from_slice(&a.port().to_be_bytes());
-        s.write_all(&req).await.unwrap();
-        let mut rep = [0u8; 10];
-        let n = s.read(&mut rep).await.unwrap_or(0);
-        n >= 2 && rep[1] == 0
-    })
-    .await
-    .unwrap();
+    let r = socks_accepts(port(&sbr, "in"), target).await;
     assert!(!r, "connect must fail when the host key is not the pinned one");
 }
 
